@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.2.5](https://github.com/telemetry-dev/telemetry/compare/otel-v0.2.4...otel-v0.2.5) (2026-12-01)
+
+
+### Features
+
+* **sdk:** record which sandbox each span ran in ([#239](https://github.com/telemetry-dev/telemetry/issues/239)) ([91bdc4c](https://github.com/telemetry-dev/telemetry/commit/91bdc4c43276be6d68d29e26b5d4bae2be083ca9))
+
+
+### Bug Fixes
+
+* **sdk:** keep a span's own sandbox inside a sandbox scope ([#242](https://github.com/telemetry-dev/telemetry/issues/242)) ([4783567](https://github.com/telemetry-dev/telemetry/commit/4783567ecb87b9f5ebc58533fc391125ff18e0f5))
+
 ## [0.2.4](https://github.com/telemetry-dev/telemetry/compare/otel-v0.2.3...otel-v0.2.4) (2026-11-10)
 
 

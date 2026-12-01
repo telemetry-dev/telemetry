@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.2.10](https://github.com/telemetry-dev/telemetry/compare/cursor-v0.2.9...cursor-v0.2.10) (2026-12-01)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @telemetry-dev/sdk bumped to 0.2.10
+
 ## [0.2.9](https://github.com/telemetry-dev/telemetry/compare/cursor-v0.2.8...cursor-v0.2.9) (2026-11-26)
 
 

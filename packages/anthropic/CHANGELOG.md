@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.2.11](https://github.com/telemetry-dev/telemetry/compare/anthropic-v0.2.10...anthropic-v0.2.11) (2026-12-01)
+
+
+### Features
+
+* **sdk:** record which sandbox each span ran in ([#239](https://github.com/telemetry-dev/telemetry/issues/239)) ([91bdc4c](https://github.com/telemetry-dev/telemetry/commit/91bdc4c43276be6d68d29e26b5d4bae2be083ca9))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * devDependencies
+    * @telemetry-dev/sdk bumped to 0.2.10
+  * peerDependencies
+    * @telemetry-dev/sdk bumped to 0.2.10
+
 ## [0.2.10](https://github.com/telemetry-dev/telemetry/compare/anthropic-v0.2.9...anthropic-v0.2.10) (2026-11-26)
 
 

@@ -24,7 +24,7 @@ from openai.resources.images import AsyncImages, Images
 from openai.resources.responses.responses import AsyncResponses, Responses
 from telemetry_dev._serialize import json_dumps
 
-__version__ = "0.2.8"
+__version__ = "0.2.9"
 
 ProviderResolver = Callable[[object | None], str]
 RequestMapper = Callable[[Mapping[str, Any]], tuple[str, dict[str, Any]]]

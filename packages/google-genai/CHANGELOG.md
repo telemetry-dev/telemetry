@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.2.10](https://github.com/telemetry-dev/telemetry/compare/google-genai-v0.2.9...google-genai-v0.2.10) (2026-12-01)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * devDependencies
+    * @telemetry-dev/sdk bumped to 0.2.10
+  * peerDependencies
+    * @telemetry-dev/sdk bumped to 0.2.10
+
 ## [0.2.9](https://github.com/telemetry-dev/telemetry/compare/google-genai-v0.2.8...google-genai-v0.2.9) (2026-11-26)
 
 

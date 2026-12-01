@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.10](https://github.com/telemetry-dev/telemetry/compare/python-litellm-v0.2.9...python-litellm-v0.2.10) (2026-12-01)
+
+
+### Bug Fixes
+
+* **sdk:** keep a span's own sandbox inside a sandbox scope ([#242](https://github.com/telemetry-dev/telemetry/issues/242)) ([4783567](https://github.com/telemetry-dev/telemetry/commit/4783567ecb87b9f5ebc58533fc391125ff18e0f5))
+
 ## [0.2.9](https://github.com/telemetry-dev/telemetry/compare/python-litellm-v0.2.8...python-litellm-v0.2.9) (2026-11-26)
 
 
