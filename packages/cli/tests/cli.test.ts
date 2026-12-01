@@ -799,21 +799,15 @@ test("durations and times with a zone go to telemetry.dev as typed, and --json k
   expect(Date.parse(window.until) - Date.parse(window.since)).toBe(60 * 60_000);
   expect(window.capped_by_retention).toBe(false);
 
-  // 09:00 UTC is before 06:00 in New York, which is 10:00 UTC.
+  // 09:00 UTC is before 06:00 at UTC-4, which is 10:00 UTC. The day is yesterday, because the
+  // server rejects a window that ends before the project's retention.
+  const day = new Date(Date.now() - 24 * 60 * 60_000).toISOString().slice(0, 10);
+  const since = `${day}T09:00:00Z`;
+  const until = `${day}T06:00:00-04:00`;
   calls.length = 0;
-  const zoned = await run(
-    "sessions",
-    "--since",
-    "2026-10-30T09:00:00Z",
-    "--until",
-    "2026-10-30T06:00:00-04:00",
-    "--json",
-  );
+  const zoned = await run("sessions", "--since", since, "--until", until, "--json");
   expect(zoned.code).toBe(0);
-  expect(argsOf("search_sessions")).toMatchObject({
-    since: "2026-10-30T09:00:00Z",
-    until: "2026-10-30T06:00:00-04:00",
-  });
+  expect(argsOf("search_sessions")).toMatchObject({ since, until });
 });
 
 test("a --since past the project's retention is noted, and the default whole-retention window isn't", async () => {
