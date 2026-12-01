@@ -747,6 +747,37 @@ test("stream capture retains no output when output capture is disabled", async (
   expect((await exportedSpan(spans)).attributes["gen_ai.output.messages"]).toBeUndefined();
 });
 
+test("records the code execution container with output capture off, with and without a stream", async () => {
+  const spans = setupSpans(undefined, false);
+  const container = { id: "container_011", expires_at: "2026-12-01T10:00:00Z" };
+  const events = streamEvents();
+  // message_start reports no container yet; the delta that ends the message reports it.
+  const delta = events.find((event) => event.type === "message_delta")!;
+  delta.delta = { ...(delta.delta as JsonRecord), container };
+
+  const fake = createFakeFetch(
+    jsonResponse(messagePayload({ container })),
+    namedSseResponse(events),
+    jsonResponse(messagePayload({ container: null })),
+  );
+
+  const client = clientWith(fake.fetch);
+  const request = { model: "claude-sonnet-4-6", max_tokens: 64, messages: [] };
+  await client.messages.create(request);
+  await collectStream(await client.messages.create({ ...request, stream: true }));
+  await client.messages.create(request);
+
+  const [plain, streamed, none] = await finishedSpans(spans, 3);
+
+  for (const span of [plain, streamed]) {
+    expect(span?.attributes["sandbox.provider"]).toBe("anthropic");
+    expect(span?.attributes["sandbox.id"]).toBe("container_011");
+  }
+
+  expect(none?.attributes["sandbox.id"]).toBeUndefined();
+  expect(none?.attributes["sandbox.provider"]).toBeUndefined();
+});
+
 test("wrapAnthropic observes a CommonJS client subclass stream", async () => {
   const spans = setupSpans();
   const fake = createFakeFetch(namedSseResponse(streamEvents()));

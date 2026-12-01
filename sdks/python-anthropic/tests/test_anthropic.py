@@ -830,6 +830,37 @@ def test_beta_create_records_tool_objects_as_the_definitions_it_sends(
     ]
 
 
+def test_records_the_code_execution_container_with_output_capture_off(make: Any) -> None:
+    memory = make(capture_output=False)
+    container = {"id": "container_011", "expires_at": "2026-12-01T10:00:00Z"}
+    events = stream_events()
+    # message_start reports no container yet; the delta that ends the message reports it.
+    events[-2]["delta"] = {**events[-2]["delta"], "container": container}
+    responses = iter(
+        [
+            json_response(message_payload(container=container)),
+            named_sse_response(events),
+            json_response(message_payload(container=None)),
+        ]
+    )
+    client = wrapped_sync_client(lambda _request: next(responses))
+
+    client.messages.create(model="claude-sonnet-4-6", max_tokens=64, messages=MESSAGES)
+    list(
+        client.messages.create(
+            model="claude-sonnet-4-6", max_tokens=64, messages=MESSAGES, stream=True
+        )
+    )
+    client.messages.create(model="claude-sonnet-4-6", max_tokens=64, messages=MESSAGES)
+
+    plain, streamed, none = (attrs(span) for span in memory.span_exporter.get_finished_spans())
+    for a in (plain, streamed):
+        assert a["sandbox.provider"] == "anthropic"
+        assert a["sandbox.id"] == "container_011"
+    assert "sandbox.id" not in none
+    assert "sandbox.provider" not in none
+
+
 def test_create_streaming_preserves_events_and_records_aggregate(
     memory: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:

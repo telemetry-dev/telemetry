@@ -28,6 +28,8 @@ export {
   type PropagatedAttributes,
   PROPAGATED_KEY,
   propagatedFromContext,
+  sandboxAttributes,
+  type SandboxRef,
   withContext,
 } from "./context.ts";
 

@@ -469,7 +469,19 @@ def _messages_response(response: Any) -> dict[str, Any]:
     )
     if attributes:
         fields["attributes"] = attributes
+    _add_container(fields, _string(_field(_field(response, "container"), "id")))
     return fields
+
+
+def _add_container(fields: dict[str, Any], container_id: str | None) -> None:
+    """The Anthropic-hosted container that ran the code execution tool. Captured or not, the id is
+    not content: it joins the requests that reuse one container."""
+    if container_id:
+        fields["attributes"] = {
+            **fields.get("attributes", {}),
+            "sandbox.provider": "anthropic",
+            "sandbox.id": container_id,
+        }
 
 
 def _is_anthropic_class(client: object | None, name: str) -> bool:
@@ -624,6 +636,7 @@ class _StreamState:
         self.iterations: _IterationsUsage | None = None
         self.finish_reason: str | None = None
         self.response_model: str | None = None
+        self.container_id: str | None = None
         self.metadata_truncated = False
         self.budget = _stream_budget()
         self.block_reservations: dict[int, tuple[int, int]] = {}
@@ -975,6 +988,7 @@ def _stream_partial(
     )
     if attributes:
         fields["attributes"] = attributes
+    _add_container(fields, state.container_id)
     return fields
 
 
@@ -1349,6 +1363,7 @@ def _record_stream_event(event: Any, state: _StreamState) -> dict[str, Any]:
         message = _field(event, "message")
         update["response_id"] = _string(_field(message, "id"))
         update["response_model"] = _string(_field(message, "model"))
+        state.container_id = _string(_field(_field(message, "container"), "id"))
         state.usage = _merge_usage(state.usage, _messages_usage(_field(message, "usage")))
         _record_one_hour_cache_creation(_field(message, "usage"), state)
         # A stream interrupted before message_delta keeps the iterations message_start reported.
@@ -1362,6 +1377,7 @@ def _record_stream_event(event: Any, state: _StreamState) -> dict[str, Any]:
     elif event_type == "message_delta":
         delta = _field(event, "delta")
         state.finish_reason = _string(_field(delta, "stop_reason")) or state.finish_reason
+        state.container_id = _string(_field(_field(delta, "container"), "id")) or state.container_id
         state.usage = _merge_usage(state.usage, _messages_usage(_field(event, "usage")))
         _record_one_hour_cache_creation(_field(event, "usage"), state)
         state.response_model = (

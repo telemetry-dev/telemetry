@@ -85,6 +85,7 @@ interface StreamState {
   iterations?: IterationsUsage;
   finishReason?: string;
   responseModel?: string;
+  containerId?: string;
 }
 
 const STREAM_CAPTURE_MAX_ITEMS = 1_000;
@@ -392,8 +393,17 @@ function messagesResponse<T>(response: T): SpanFields {
   );
 
   if (attributes) fields.attributes = attributes;
+  addContainer(fields, readString(asRecord(record.container)?.id));
 
   return fields;
+}
+
+// The Anthropic-hosted container that ran the code execution tool. Captured or not, the id is not
+// content: it joins the requests that reuse one container.
+function addContainer(fields: SpanFields, id: string | undefined): void {
+  if (!id) return;
+
+  fields.attributes = { ...fields.attributes, "sandbox.provider": "anthropic", "sandbox.id": id };
 }
 
 function constructorName<T>(value: T): string | undefined {
@@ -837,6 +847,7 @@ function streamPartialFields(state: StreamState): SpanFields {
   );
 
   if (attributes) fields.attributes = attributes;
+  addContainer(fields, state.containerId);
 
   return fields;
 }
@@ -1178,6 +1189,7 @@ function recordStreamEvent<T>(event: T, state: StreamState): SpanFields {
     const message: ValueRecord = asRecord(record.message) ?? {};
     fields.responseId = readString(message.id);
     fields.responseModel = readString(message.model);
+    state.containerId = readString(asRecord(message.container)?.id);
     state.usage = mergeUsage(state.usage, messagesUsage(message.usage));
 
     state.oneHourCacheCreationTokens =
@@ -1193,6 +1205,7 @@ function recordStreamEvent<T>(event: T, state: StreamState): SpanFields {
   if (type === "message_delta") {
     const delta = asRecord(record.delta) ?? {};
     state.finishReason = readString(delta.stop_reason) ?? state.finishReason;
+    state.containerId = readString(asRecord(delta.container)?.id) ?? state.containerId;
     state.usage = mergeUsage(state.usage, messagesUsage(record.usage));
 
     state.oneHourCacheCreationTokens =

@@ -2,6 +2,7 @@ import type { Span, SpanData, Trace, TracingProcessor } from "@openai/agents";
 import {
   captureEnabled,
   flush,
+  sandboxAttributes,
   type SpanFields,
   type SpanHandle,
   startSpan,
@@ -14,6 +15,7 @@ import {
   ensureInit,
   type TelemetryDevOpenAIAgentsOptions,
 } from "./config.ts";
+import { sandboxIdOf, sandboxSessions } from "./sandbox.ts";
 
 type AgentsSpan = Span<SpanData>;
 
@@ -38,17 +40,40 @@ const SANDBOX_COMMAND_TOOLS = new Set(["exec_command", "write_stdin"]);
 
 const SANDBOX_SPAN_PREFIX = "sandbox.";
 
+// The spans that open an agent's sandbox session; their data names the agent and the backend.
+const SANDBOX_SESSION_SPANS = new Set(["sandbox.create_session", "sandbox.resume_session"]);
+
 interface TraceState {
   root: SpanHandle;
   ended: boolean;
   /** Latest observed span end, used to timestamp the root when the trace never ends. */
   lastEnd?: Date;
+  /**
+   * The sandbox of each agent of each run, by `sandboxKey`, from its latest create or resume span.
+   * The Agents SDK keeps one session per agent of a run, and one trace can hold several runs of
+   * the same agent, each with its own sandbox.
+   */
+  sandboxes: Map<string, AgentSandbox>;
 }
+
+interface AgentSandbox {
+  provider?: string;
+  /** The session, from whose current state the id is read when each span ends. */
+  session?: object;
+  /** The latest id read: Modal clears its id at shutdown and on an exec timeout. */
+  lastId?: string;
+}
+
+const sandboxKey = (run: string | undefined, agent: string) => `${run ?? ""}\u0000${agent}`;
 
 interface OpenSpan {
   handle: SpanHandle;
   /** The root state the span started under; a later trace can reuse the same trace id. */
   trace?: TraceState;
+  /** The agent the span runs under: its own name for an agent span, else its parent's agent. */
+  agent?: string;
+  /** The run the span is part of: the id of its own or nearest `task` span. */
+  run?: string;
 }
 
 // The top-level spans of a run. Upstream ends them with the run's error even when the trace never
@@ -180,9 +205,13 @@ function endOf(data: SpanData): SpanFields {
     case "response": {
       const response = asRecord(data._response);
       const model = asString(response?.model);
+      const containerId = hostedContainerId(response);
 
       return {
         ...(model ? { name: `chat ${model}`, model } : {}),
+        ...(containerId
+          ? { attributes: { "sandbox.provider": "openai", "sandbox.id": containerId } }
+          : {}),
         responseModel: model,
         responseId: data.response_id ?? asString(response?.id),
         usage: usageOf(response?.usage),
@@ -311,6 +340,22 @@ function exitCodeOf(output: string | undefined): number | undefined {
   return code === undefined ? undefined : Number(code);
 }
 
+// The OpenAI-hosted container that ran the response's hosted tools, such as code_interpreter_call.
+// The SDK keeps the response only with sensitive data on.
+function hostedContainerId(response: unknown): string | undefined {
+  const output = asRecord(response)?.output;
+
+  if (!Array.isArray(output)) return undefined;
+
+  for (const item of output) {
+    const id = asString(asRecord(item)?.container_id);
+
+    if (id) return id;
+  }
+
+  return undefined;
+}
+
 function mergeFields(...parts: SpanFields[]): SpanFields {
   const merged: SpanFields = {};
 
@@ -330,8 +375,10 @@ function mergeFields(...parts: SpanFields[]): SpanFields {
  *
  * Each Agents trace gets one root span, and its spans keep their parents. Model calls are `chat`
  * spans and the only spans with token usage; task, turn, and agent spans repeat the totals of their
- * calls and carry none. Sandbox spans keep their `sandbox.*` names and get `sandbox.operation`; the
- * spans that create or resume a session also get `sandbox.backend`. The `exec_command` and
+ * calls and carry none. Sandbox spans keep their `sandbox.*` names and get `sandbox.operation`.
+ * Once an agent's sandbox session is created or resumed, that span and every later span of the
+ * agent, such as its tool calls, get `sandbox.provider` (the Agents SDK backend, for example `e2b`)
+ * and, for a client wrapped by `instrumentSandboxClient`, `sandbox.id`. The `exec_command` and
  * `write_stdin` tool spans get `process.exit.code` once the command has exited. Command text and
  * working directory are input content: they are sent only when `captureInput` is on, and go
  * through the mask.
@@ -411,14 +458,49 @@ export function telemetryDevProcessor(
     }
   }
 
-  function sandboxSpanEnd(span: AgentsSpan, handle: SpanHandle): SpanFields {
+  /**
+   * The `sandbox.*` attributes of a span: the sandbox of its agent, which a create or resume span
+   * records first, and for the sandbox spans themselves their operation and command.
+   */
+  function sandboxSpanEnd(span: AgentsSpan, open: OpenSpan): SpanFields {
     const data = span.spanData;
+    const { handle, trace: state } = open;
+    const isSandboxSpan = data.type === "custom" && data.name.startsWith(SANDBOX_SPAN_PREFIX);
 
-    if (data.type !== "custom" || !data.name.startsWith(SANDBOX_SPAN_PREFIX)) return {};
-    const backend = asString(data.data.backend_id);
+    // Cleanup spans run under the run's task span, with no agent ancestor; their data names the agent.
+    const owner = open.agent ?? (isSandboxSpan ? asString(data.data.agent_name) : undefined);
+    let sandbox = owner ? state?.sandboxes.get(sandboxKey(open.run, owner)) : undefined;
+
+    if (data.type === "custom" && SANDBOX_SESSION_SPANS.has(data.name)) {
+      const agent = asString(data.data.agent_name) ?? open.agent;
+      sandbox = { provider: asString(data.data.backend_id), session: sandboxSessions.get(span) };
+
+      if (agent) state?.sandboxes.set(sandboxKey(open.run, agent), sandbox);
+    }
+
+    // A session the caller passed to the run opens no create or resume span; its own spans still
+    // name the backend.
+    if (!sandbox && isSandboxSpan) {
+      sandbox = {
+        provider: asString(data.data.backend_id) ?? asString(data.data["sandbox.backend"]),
+      };
+    }
+
+    // A model call that ran a hosted tool records that container instead.
+    const hosted = data.type === "response" && hostedContainerId(data._response) !== undefined;
+
+    if (sandbox) sandbox.lastId = sandboxIdOf(sandbox.session) ?? sandbox.lastId;
+
+    const own =
+      sandbox && !hosted
+        ? sandboxAttributes({ provider: sandbox.provider, id: sandbox.lastId })
+        : {};
+
+    if (!isSandboxSpan) return Object.keys(own).length > 0 ? { attributes: own } : {};
+
     const attributes: Attrs = {
+      ...own,
       "sandbox.operation": data.name.slice(SANDBOX_SPAN_PREFIX.length),
-      ...(backend ? { "sandbox.backend": backend } : {}),
     };
 
     if (data.name === "sandbox.exec" && captureEnabled("input")) {
@@ -468,7 +550,7 @@ export function telemetryDevProcessor(
           attributes,
           metadata: primitiveMetadata(trace.metadata),
         });
-        traces.set(trace.traceId, { root, ended: false });
+        traces.set(trace.traceId, { root, ended: false, sandboxes: new Map() });
       } catch (error) {
         report(error);
       }
@@ -500,14 +582,16 @@ export function telemetryDevProcessor(
         if (state) touch(span.traceId, state);
 
         const { name, options } = startOf(span.spanData);
-        const parent =
-          (span.parentId ? spans.get(span.parentId)?.handle : undefined) ?? state?.root;
+        const parentSpan = span.parentId ? spans.get(span.parentId) : undefined;
+        const parent = parentSpan?.handle ?? state?.root;
         const handle = startSpan(name, {
           ...options,
           parent,
           startTime: toTime(span.startedAt),
         });
-        spans.set(span.spanId, { handle, trace: state });
+        const agent = span.spanData.type === "agent" ? span.spanData.name : parentSpan?.agent;
+        const run = span.spanData.type === "task" ? span.spanId : parentSpan?.run;
+        spans.set(span.spanId, { handle, trace: state, agent, run });
       } catch (error) {
         report(error);
       }
@@ -531,7 +615,7 @@ export function telemetryDevProcessor(
 
         const fields = mergeFields(
           endOf(span.spanData),
-          sandboxSpanEnd(span, handle),
+          sandboxSpanEnd(span, open),
           commandToolEnd(span),
           toolCallId ? { toolCallId } : {},
         );

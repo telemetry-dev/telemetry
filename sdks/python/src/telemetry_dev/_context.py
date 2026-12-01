@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import Any, cast
 
 from opentelemetry import context as otel_context
@@ -30,6 +31,34 @@ from ._semconv import (
 from ._serialize import AttributeValue, coerce_attr_value
 
 _PROPAGATED_KEY = otel_context.create_key("telemetry_dev.propagated")
+
+
+@dataclass(frozen=True)
+class SandboxRef:
+    """A sandbox that agent work runs in, such as an E2B, Modal, or Docker sandbox. The ids are
+    the provider's own, so telemetry.dev can join the provider's events to the spans that ran
+    there."""
+
+    provider: str | None = None
+    """``sandbox.provider``: who runs it, such as ``e2b``, ``daytona``, ``modal``, ``docker``."""
+    id: str | None = None
+    """``sandbox.id``: the provider's id of the sandbox."""
+    session_id: str | None = None
+    """``sandbox.session.id``: one boot of the sandbox, for providers that tell boots apart."""
+    template_id: str | None = None
+    """``sandbox.template.id``: the image, template, or snapshot the sandbox started from."""
+
+
+def sandbox_attributes(sandbox: SandboxRef) -> dict[str, AttributeValue]:
+    """The ``sandbox.*`` attributes of a sandbox, without the fields it leaves out."""
+    pairs = (
+        ("sandbox.provider", sandbox.provider),
+        ("sandbox.id", sandbox.id),
+        ("sandbox.session.id", sandbox.session_id),
+        ("sandbox.template.id", sandbox.template_id),
+    )
+    return {key: value for key, value in pairs if value}
+
 
 _PROPAGATOR = TraceContextTextMapPropagator()
 
@@ -91,9 +120,11 @@ def propagate_attributes(
     user_id: str | None = None,
     session_id: str | None = None,
     metadata: Mapping[str, Any] | None = None,
+    sandbox: SandboxRef | None = None,
 ) -> Generator[None]:
-    """Stamp user.id / gen_ai.conversation.id / td.metadata.* on every span and log record
-    started inside this context. Nestable; inner values win on key conflicts."""
+    """Stamp user.id / gen_ai.conversation.id / td.metadata.* / sandbox.* on every span and log
+    record started inside this context. Nestable; inner values win on key conflicts, and an inner
+    ``sandbox`` replaces the outer one as a whole."""
     attrs = propagated_attributes()
     if user_id is not None:
         attrs[ATTR_USER_ID] = user_id
@@ -111,6 +142,11 @@ def propagate_attributes(
             attr = coerce_attr_value(value, key=f"{METADATA_PREFIX}{key}")
             if attr is not None:
                 attrs[f"{METADATA_PREFIX}{key}"] = attr
+    if sandbox is not None:
+        # A sandbox is one identity: an inner sandbox replaces the outer one instead of keeping the
+        # outer session or template where it leaves them out.
+        attrs = {k: v for k, v in attrs.items() if not k.startswith("sandbox.")}
+        attrs.update(sandbox_attributes(sandbox))
     token = otel_context.attach(otel_context.set_value(_PROPAGATED_KEY, attrs))
     try:
         yield

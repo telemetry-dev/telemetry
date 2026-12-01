@@ -41,6 +41,7 @@ repository, not this SDK workspace. Paths below refer to that product repository
 | `propagateAttributes userId`                                                                                                                                                                                                                                                                                                                                                                                          | `user.id` on EVERY span/log in scope                                                                                                 | stamped by the span processor's onStart                                                                                                                                                                                                                                                                                                            |
 | `propagateAttributes sessionId`                                                                                                                                                                                                                                                                                                                                                                                       | `gen_ai.conversation.id` on EVERY span/log in scope                                                                                  | never `session.id`                                                                                                                                                                                                                                                                                                                                 |
 | `propagateAttributes sessionId` on a span that starts with no active parent                                                                                                                                                                                                                                                                                                                                           | remote parent: trace id = SHA-256(apiKey ‖ 0x00 ‖ sessionId)[0:16], parent span id = digest[16:24]                                   | one trace per session per API key; the parent span is never emitted                                                                                                                                                                                                                                                                                |
+| `propagateAttributes sandbox` / `propagate_attributes(sandbox=SandboxRef(...))`                                                                                                                                                                                                                                                                                                                                       | `sandbox.provider`, `sandbox.id`, `sandbox.session.id`, `sandbox.template.id` on EVERY span/log in scope                             | only the fields given; an inner sandbox replaces the outer one whole                                                                                                                                                                                                                                                                               |
 | `init({sessionMode: "process"})` / `init(session_mode="process")`                                                                                                                                                                                                                                                                                                                                                     | fresh UUID as `gen_ai.conversation.id` on spans/logs without an explicit or propagated session                                       | opt-in per enabled initialization; explicit/propagated sessions win; valid parent trace context is never replaced                                                                                                                                                                                                                                  |
 | error                                                                                                                                                                                                                                                                                                                                                                                                                 | span status ERROR + `error.type` + `exception` event (`exception.type/message/stacktrace`, `log.severity_number: 17`)                |                                                                                                                                                                                                                                                                                                                                                    |
 | `log()`                                                                                                                                                                                                                                                                                                                                                                                                               | OTLP log record to `/v1/logs` (always; never span events)                                                                            | severity debug=5/info=9/warn=13/error=17; trace-correlated via active context                                                                                                                                                                                                                                                                      |
@@ -105,6 +106,12 @@ omit that attribute, retain the counters, and set `telemetry.dev.capture.truncat
 Counters sum advisor entries in the last 1,000 iterations; longer lists also set the truncation flag.
 Streaming replaces cumulative usage snapshots rather than adding them. Absent counters stay absent;
 zero counters remain zero. Advisor tokens do not change executor usage or its model.
+
+A model span whose response ran a provider-hosted tool in a container records that container as
+its sandbox: `sandbox.provider` is `openai` with `sandbox.id` from the first output item with a
+`container_id` (such as a `code_interpreter_call`), or `anthropic` with `sandbox.id` from the
+response's `container.id` (a stream reads it from `message_start` or the last `message_delta` that
+has one). The id is recorded with output capture off. Requests that reuse a container share its id.
 
 Model spans list the tools offered to the model in `gen_ai.tool.definitions`, a JSON array of
 `{type, name, description, parameters}`: `type` is `function` for a tool the app defines and the
@@ -196,7 +203,7 @@ is unknown.
 | `handoff`                | `handoff {from} -> {to}` | `span`       | `openai_agents.handoff.{from,to}`                                                                                                              |
 | `guardrail`              | `guardrail {name}`       | `span`       | `openai_agents.guardrail.{name,triggered}`                                                                                                     |
 | `mcp_tools`              | `mcp_tools {server}`     | `span`       | `openai_agents.mcp.tool_count`                                                                                                                 |
-| `custom` `sandbox.*`     | its name                 | `span`       | `sandbox.operation`; `sandbox.backend` when the Agents SDK records it; see below for `sandbox.exec`                                            |
+| `custom` `sandbox.*`     | its name                 | `span`       | `sandbox.operation`; see below for `sandbox.exec` and for the `sandbox.*` identity of an agent's spans                                         |
 | other `custom`           | its name                 | `span`       | string, number, and boolean values of its data as metadata                                                                                     |
 
 Only `chat` spans carry usage: task, turn, and agent spans repeat the totals of their calls.
@@ -209,8 +216,25 @@ span failed.
 The two Agents SDKs record `sandbox.exec` differently. In TypeScript its data holds the command and
 working directory, sent as `process.command_line` and `process.working_directory` input content. In
 Python its data holds the exit code, sent as `process.exit.code`; the Agents SDK marks a non-zero
-exit as an error, and the span is not marked failed. In Python every session operation records
-its backend; in TypeScript only session create and resume do.
+exit as an error, and the span is not marked failed.
+
+The `sandbox.create_session` or `sandbox.resume_session` span of an agent, and every span of that
+agent that ends after it, such as its tool calls, its `sandbox.exec` spans, and its own `agent`
+span, get `sandbox.provider` (the Agents SDK backend id, such as `e2b` or `unix_local`). A span
+belongs to the agent of its nearest `agent` ancestor, or for a `sandbox.*` span without one, such as
+`sandbox.shutdown`, to the agent its data names, in the run of its nearest `task` ancestor, so runs
+of the same agent in one trace keep their own sandboxes. A `sandbox.*` span with no such session, as
+for a session the caller passed to the run, takes `sandbox.provider` from its own data
+(`backend_id`, else the Python Agents SDK's `sandbox.backend`). When the sandbox client is wrapped
+by `instrumentSandboxClient` / `instrument_sandbox_client`, the spans also get `sandbox.id`: the
+`sandboxId` / `sandbox_id` of the session's current state, else its `containerId` / `container_id`
+(Docker), else its `sandboxName` / `sandbox_name` (Blaxel), read when each span ends; a backend
+whose state has none of these, such as Unix-local, sends no id. Modal and Vercel set the id when the
+session starts, after the create span ends, so there only the later spans have it. The id is never
+written into the Agents span data, which other trace processors also read. A `chat` span whose
+response ran a hosted tool in a container gets `sandbox.provider` `openai` and the container's
+`sandbox.id` instead of the agent's sandbox; the Agents SDK keeps that response only with sensitive
+data on.
 
 The root ends when the trace ends, or, for a trace with no open span, at a flush or shutdown, at
 the end of its last span. The TypeScript Agents SDK does not end the trace of a run that throws, so

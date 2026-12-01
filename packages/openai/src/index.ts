@@ -371,11 +371,32 @@ function responsesResponse<T>(
       status === "completed" ? "stop" : (readString(incompleteDetails?.reason) ?? status),
   };
 
-  if (capture?.truncated) fields.attributes = { "telemetry.dev.capture.truncated": true };
+  const containerId = hostedContainerId(r.output);
+
+  if (capture?.truncated || containerId) {
+    fields.attributes = {
+      ...(capture?.truncated ? { "telemetry.dev.capture.truncated": true } : undefined),
+      ...(containerId ? { "sandbox.provider": "openai", "sandbox.id": containerId } : undefined),
+    };
+  }
 
   if (status === "failed") fields.error = responseFailedError(response);
 
   return fields;
+}
+
+// The OpenAI-hosted container that ran the response's hosted tools, such as code_interpreter_call.
+// Captured or not, the id is not content: it joins the calls that reuse one container.
+function hostedContainerId(output: unknown): string | undefined {
+  if (!Array.isArray(output)) return undefined;
+
+  for (const item of output) {
+    const id = readString(asRecord(item)?.container_id);
+
+    if (id) return id;
+  }
+
+  return undefined;
 }
 
 // A failure that OpenAI reports in a response body or a stream event, not as an HTTP error. It

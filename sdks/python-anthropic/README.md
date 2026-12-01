@@ -78,8 +78,9 @@ or exceeds a capture bound sets `telemetry.dev.capture.truncated`. With a mask c
 incomplete output is omitted because the mask cannot inspect the complete value. When output
 capture is disabled, response IDs and models, finish reasons, usage, timing, and errors may still
 be recorded.
-Capture flags do not gate stop sequences or caller-supplied metadata or raw attributes; redact those
-separately when needed. Exception messages and stack traces are recorded only when both
+Capture flags do not gate stop sequences, the `sandbox.provider` (`anthropic`) and `sandbox.id` of
+the container that ran a code execution tool, or caller-supplied metadata or raw attributes; redact
+those separately when needed. Exception messages and stack traces are recorded only when both
 `capture_input` and `capture_output` are on, and pass through `mask`. Request tools and `tool_choice` are part of the captured input, so `capture_input=False` removes them. Each tool's type and name are still recorded in `gen_ai.tool.definitions`. With `capture_input` on, that attribute also holds each custom tool's description and input schema (as `parameters`), and passes through `mask`; with it off, it holds only the types and names.
 
 `messages.stream()` starts the span when the context manager is entered, because that is when the Anthropic SDK opens the HTTP stream.

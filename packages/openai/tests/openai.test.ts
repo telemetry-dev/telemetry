@@ -3429,6 +3429,51 @@ test.each([
   ]);
 });
 
+test("responses record the code interpreter container with output capture off, with and without a stream", async () => {
+  const spans = setupSpans(undefined, { captureOutput: false });
+
+  // The container call is not the first output item, so a reader of only the first item misses it.
+  const response = (id: string, containerId?: string) => ({
+    id,
+    object: "response",
+    status: "completed",
+    model: "gpt-4.1-2025-04-14",
+    output: [
+      { id: "rs_1", type: "reasoning", summary: [] },
+      ...(containerId
+        ? [{ id: "ci_1", type: "code_interpreter_call", container_id: containerId, code: "1+1" }]
+        : []),
+    ],
+  });
+
+  const fake = createFakeFetch(
+    jsonResponse(response("resp_plain", "cntr_plain")),
+    sseResponse([
+      { type: "response.created", response: { ...response("resp_stream"), status: "in_progress" } },
+      { type: "response.completed", response: response("resp_stream", "cntr_stream") },
+    ]),
+    jsonResponse(response("resp_none")),
+  );
+
+  const client = clientWith(fake.fetch);
+  await client.responses.create({ model: "gpt-4.1", input: "Compute" });
+  await collectStream(
+    await client.responses.create({ model: "gpt-4.1", input: "Compute", stream: true }),
+  );
+  await client.responses.create({ model: "gpt-4.1", input: "Compute" });
+
+  const finished = await finishedSpans(spans, 3);
+  const byId = (id: string) =>
+    finished.find((span) => span.attributes["gen_ai.response.id"] === id)?.attributes;
+
+  expect(byId("resp_plain")?.["sandbox.provider"]).toBe("openai");
+  expect(byId("resp_plain")?.["sandbox.id"]).toBe("cntr_plain");
+  expect(byId("resp_stream")?.["sandbox.provider"]).toBe("openai");
+  expect(byId("resp_stream")?.["sandbox.id"]).toBe("cntr_stream");
+  expect(byId("resp_none")?.["sandbox.id"]).toBeUndefined();
+  expect(byId("resp_none")?.["sandbox.provider"]).toBeUndefined();
+});
+
 test("responses streams retain the last fitting output when the terminal snapshot truncates", async () => {
   const spans = setupSpans();
 

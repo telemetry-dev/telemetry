@@ -86,11 +86,27 @@ trace's root, but a model call that was in progress at that moment is sent witho
 ## Sandbox agents
 
 Sandbox runs need no extra setup. Each `sandbox.*` span of the Agents SDK, such as
-`sandbox.create_session` and `sandbox.exec`, becomes a span with `sandbox.operation`. The spans that
-create or resume a session also get `sandbox.backend` (for example `e2b` or `modal`). The
-`exec_command` and `write_stdin` tool spans get `process.exit.code` once the command has exited. A
-command that exits with a non-zero code is not marked as an error, because many commands, such as
-`grep`, exit non-zero without failing.
+`sandbox.create_session` and `sandbox.exec`, becomes a span with `sandbox.operation`. Once an agent's
+sandbox session is created or resumed, that span and every later span of the agent, including its
+tool calls, get `sandbox.provider` (for example `e2b` or `modal`), so each tool call shows where it
+ran. The `exec_command` and `write_stdin` tool spans get `process.exit.code` once the command has
+exited. A command that exits with a non-zero code is not marked as an error, because many commands,
+such as `grep`, exit non-zero without failing.
+
+To also send the provider's id of the sandbox as `sandbox.id`, wrap the sandbox client:
+
+```ts
+import { instrumentSandboxClient } from "@telemetry-dev/openai-agents";
+import { E2BSandboxClient } from "@openai/agents-extensions/sandbox/e2b";
+
+const client = instrumentSandboxClient(new E2BSandboxClient());
+```
+
+The id is the `sandboxId` of the session (`containerId` for Docker, `sandboxName` for Blaxel;
+Unix-local has none), read when each span ends. Modal and Vercel set it when the session starts, so
+the `sandbox.create_session` span itself has no id with them. It goes only to telemetry.dev: the
+processor keeps it out of the Agents SDK's span data, which other trace processors, such as OpenAI's
+exporter, also read.
 
 ## Tool call ids
 
@@ -111,7 +127,7 @@ output, which the Agents SDK records only with `traceIncludeSensitiveData` on.
   `setTraceProcessors` to stop that.
 - With capture off, telemetry.dev still receives span names and timing, model names, token usage,
   agent, tool, handoff, and guardrail names, tool call ids, the MCP server of a tool call, exit codes, sandbox
-  backends, error types, the session id (such as the trace's `groupId`, a
+  providers and ids, error types, the session id (such as the trace's `groupId`, a
   `propagateAttributes()` session, or the process session), the user id and metadata of
   `propagateAttributes()`, and the string, number, and boolean values of trace metadata and of the
   data of custom spans. Metadata does not go through `mask`.

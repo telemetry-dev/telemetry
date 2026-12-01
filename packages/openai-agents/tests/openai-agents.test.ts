@@ -19,7 +19,7 @@ import OpenAI from "openai";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import { resetForTesting } from "../src/config.ts";
-import { telemetryDevProcessor } from "../src/index.ts";
+import { instrumentSandboxClient, telemetryDevProcessor } from "../src/index.ts";
 
 type Json = Record<string, unknown>;
 
@@ -184,6 +184,7 @@ async function runCommand(
   options: {
     workflowName?: string;
     model?: Model;
+    client?: UnixLocalSandboxClient;
   } = {},
 ): Promise<void> {
   const agent = new SandboxAgent({
@@ -194,7 +195,7 @@ async function runCommand(
   });
 
   await new Runner({ workflowName: options.workflowName ?? "workflow" }).run(agent, "go", {
-    sandbox: { client: new UnixLocalSandboxClient() },
+    sandbox: { client: options.client ?? new UnixLocalSandboxClient() },
   });
 }
 
@@ -234,14 +235,108 @@ test("a sandbox command becomes a tool span with its exit code, nested under its
   expect(tool.status.code).not.toBe(2);
   expect(parentOf(exec)).toBe(tool.spanContext().spanId);
   expect(exec.attributes["sandbox.operation"]).toBe("exec");
-  expect(only(spans, named("sandbox.create_session")).attributes["sandbox.backend"]).toBe(
-    "unix_local",
-  );
+
+  // Every span of the agent from its sandbox session on says where it ran.
+  for (const span of [only(spans, named("sandbox.create_session")), tool, exec, agent]) {
+    expect(span.attributes["sandbox.provider"]).toBe("unix_local");
+  }
+
+  expect(root.attributes["sandbox.provider"]).toBeUndefined();
+  expect(exec.attributes["sandbox.id"]).toBeUndefined();
   expect(exec.attributes["process.command_line"]).toBe("sh -c 'exit 3'");
   expect(turn.name).toMatch(/^turn /);
   expect(agent.attributes["gen_ai.operation.name"]).toBe("invoke_agent");
   expect(agent.attributes["gen_ai.agent.name"]).toBe("coder");
   expect(spans.every((span) => span === root || parentOf(span) !== undefined)).toBe(true);
+});
+
+type AgentsSpanLike = Parameters<TracingProcessor["onSpanEnd"]>[0];
+
+/** A client whose sandbox gets its id only when the session starts, as Modal's and Vercel's do. */
+class IdClient extends UnixLocalSandboxClient {
+  constructor(private readonly sandboxId = "sbx_test") {
+    super();
+  }
+
+  override async create(...args: Parameters<UnixLocalSandboxClient["create"]>) {
+    // The local session has no start hook; the runtime calls one when a session defines it.
+    const session: Awaited<ReturnType<UnixLocalSandboxClient["create"]>> & {
+      start?: () => Promise<void>;
+    } = await super.create(...args);
+    session.start = async () => {
+      session.state.sandboxId = this.sandboxId;
+    };
+    const shutdown = session.shutdown?.bind(session);
+    // Modal clears its id when it shuts down, inside the sandbox.shutdown span.
+    session.shutdown = async () => {
+      session.state.sandboxId = undefined;
+      await shutdown?.();
+    };
+
+    return session;
+  }
+}
+
+test("an instrumented client's sandbox id reaches the agent's spans but not the Agents span data", async () => {
+  // Kept and read after the run, as an exporter that batches spans reads them, so a write to the
+  // span data by any processor, including ours after this one, would show.
+  const ended: AgentsSpanLike[] = [];
+  const spy: TracingProcessor = {
+    async onTraceStart() {},
+    async onTraceEnd() {},
+    async onSpanStart() {},
+    async onSpanEnd(span) {
+      ended.push(span);
+    },
+    async shutdown() {},
+    async forceFlush() {},
+  };
+  makeProcessor({}, [spy]);
+  await runCommand("true", { client: instrumentSandboxClient(new IdClient()) });
+  const spans = await exported();
+
+  // The create span ends before the session starts, so only the spans after it know the id.
+  for (const name of [
+    "execute_tool exec_command",
+    "sandbox.exec",
+    "invoke_agent coder",
+    "sandbox.shutdown",
+  ]) {
+    expect(only(spans, named(name)).attributes["sandbox.id"]).toBe("sbx_test");
+  }
+
+  const seen = ended.map((span) => JSON.stringify(span.spanData));
+  expect(seen.length).toBeGreaterThan(0);
+  expect(seen.some((data) => data.includes("sbx_test"))).toBe(false);
+});
+
+test("runs of one agent in one trace each keep their own sandbox id", async () => {
+  makeProcessor();
+  const run = (command: string, sandboxId: string) =>
+    new Runner().run(
+      new SandboxAgent({
+        name: "coder",
+        instructions: "Run the command.",
+        model: responsesModel(command),
+        capabilities: [shell()],
+      }),
+      "go",
+      { sandbox: { client: instrumentSandboxClient(new IdClient(sandboxId)) } },
+    );
+
+  // The first command ends after the second run has opened its sandbox, so a sandbox kept per
+  // agent name for the whole trace would give it the second run's id.
+  await withTrace("two runs", () =>
+    Promise.all([run("sleep 0.3; echo a", "sbx_a"), run("echo b", "sbx_b")]),
+  );
+  const spans = await exported();
+
+  const idByCommand = Object.fromEntries(
+    spans
+      .filter(named("sandbox.exec"))
+      .map((exec) => [exec.attributes["process.command_line"], exec.attributes["sandbox.id"]]),
+  );
+  expect(idByCommand).toEqual({ "sleep 0.3; echo a": "sbx_a", "echo b": "sbx_b" });
 });
 
 test("a command that exits 0 records exit code 0", async () => {
@@ -427,7 +522,7 @@ test("a span whose parent is unknown nests under its trace root", async () => {
   expect(step.attributes["td.metadata.attempt"]).toBe("2");
 });
 
-test("a resumed session's span records its backend", async () => {
+test("a resumed session's span records its provider", async () => {
   const processor = makeProcessor();
   const trace = new Trace({ traceId: "trace_77777777777777777777777777777777", name: "resume" });
   await processor.onTraceStart(trace);
@@ -449,8 +544,51 @@ test("a resumed session's span records its backend", async () => {
   const resumed = only(await exported(), named("sandbox.resume_session"));
   expect(resumed.attributes).toMatchObject({
     "sandbox.operation": "resume_session",
-    "sandbox.backend": "unix_local",
+    "sandbox.provider": "unix_local",
   });
+});
+
+test("a model call that ran a hosted tool records its container, not the agent's sandbox", async () => {
+  const processor = makeProcessor();
+  const trace = new Trace({ traceId: "trace_88888888888888888888888888888888", name: "hosted" });
+  await processor.onTraceStart(trace);
+  const agent = new Span(
+    { traceId: trace.traceId, data: { type: "agent", name: "coder" } },
+    processor,
+  );
+  agent.start();
+  const child = (data: ConstructorParameters<typeof Span>[0]["data"]) => {
+    const span = new Span({ traceId: trace.traceId, parentId: agent.spanId, data }, processor);
+    span.start();
+    span.end();
+  };
+  child({
+    type: "custom",
+    name: "sandbox.create_session",
+    data: { agent_name: "coder", backend_id: "unix_local" },
+  });
+  child({
+    type: "response",
+    response_id: "resp_ci",
+    _response: {
+      id: "resp_ci",
+      output: [
+        { type: "reasoning", id: "rs_1", summary: [] },
+        { type: "code_interpreter_call", id: "ci_1", container_id: "cntr_1" },
+      ],
+    },
+  } as ConstructorParameters<typeof Span>[0]["data"]);
+  agent.end();
+  await processor.onTraceEnd(trace);
+
+  const spans = await exported();
+  expect(only(spans, named("chat")).attributes).toMatchObject({
+    "sandbox.provider": "openai",
+    "sandbox.id": "cntr_1",
+  });
+  expect(only(spans, named("invoke_agent coder")).attributes["sandbox.provider"]).toBe(
+    "unix_local",
+  );
 });
 
 test("a mask applies to the command before it is sent", async () => {

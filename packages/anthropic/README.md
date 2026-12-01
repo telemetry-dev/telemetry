@@ -71,8 +71,9 @@ Reconstructed output is kept up to 16 MiB, and all streams in flight share the `
 exceeds a capture bound sets `telemetry.dev.capture.truncated`. With a mask configured, incomplete
 output is omitted because the mask cannot inspect the complete value. When output capture is
 disabled, response IDs and models, finish reasons, usage, timing, and errors may still be recorded.
-Capture flags do not gate stop sequences or caller-supplied metadata or raw attributes; redact those
-separately when needed. Exception messages and stack traces are recorded only when both
+Capture flags do not gate stop sequences, the `sandbox.provider` (`anthropic`) and `sandbox.id` of
+the container that ran a code execution tool, or caller-supplied metadata or raw attributes; redact
+those separately when needed. Exception messages and stack traces are recorded only when both
 `captureInput` and `captureOutput` are on, and pass through `mask`. Request tools and `tool_choice` are part of the captured input, so `captureInput: false` removes them. Each tool's type and name are still recorded in `gen_ai.tool.definitions`. With `captureInput` on, that attribute also holds each custom tool's description and input schema (as `parameters`), and passes through `mask`; with it off, it holds only the types and names.
 
 ## Native Claude SDK spans

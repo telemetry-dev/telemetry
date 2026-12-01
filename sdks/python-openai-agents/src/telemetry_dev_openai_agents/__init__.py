@@ -13,15 +13,15 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import lru_cache
-from typing import Any, cast
+from typing import Any, TypeVar, cast
 
 import telemetry_dev
-from agents.tracing import Span, Trace, TracingProcessor
+from agents.tracing import Span, Trace, TracingProcessor, get_current_span
 from opentelemetry import trace as otel_trace
 
 __version__ = "0.1.0"
 
-__all__ = ["TelemetryDevProcessor", "__version__"]
+__all__ = ["TelemetryDevProcessor", "__version__", "instrument_sandbox_client"]
 
 # Bounds the processor's memory when a host never ends its spans; past the cap new spans are
 # dropped, not exported.
@@ -40,8 +40,39 @@ _OUTPUT_MARKER = "\nOutput:"
 
 _SANDBOX_COMMAND_TOOLS = frozenset({"exec_command", "write_stdin"})
 _SANDBOX_SPAN_PREFIX = "sandbox."
+# The spans that open an agent's sandbox session; their data names the agent and the backend.
+_SANDBOX_SESSION_SPANS = frozenset({"sandbox.create_session", "sandbox.resume_session"})
+
+# The session of each sandbox, by the Agents span id of the span that created or resumed it. The id
+# stays out of the span's own data, because every trace processor reads that data, including the
+# default exporter that sends it to OpenAI. The processor takes each session when its span ends;
+# past the cap, the oldest entry, of a span that no processor ended, makes room.
+_sandbox_sessions: dict[str, Any] = {}
+_sandbox_sessions_lock = threading.Lock()
 
 _Attributes = dict[str, Any]
+
+
+@dataclass
+class _AgentSandbox:
+    provider: str | None
+    # The session, from whose current state the id is read when each span ends. The Agents SDK can
+    # replace the state object after create, so the session is kept, not its first state.
+    session: Any = None
+    # The latest id read: Modal clears its id at shutdown and on an exec timeout.
+    last_id: str | None = None
+
+
+def _sandbox_id_of(session: Any) -> str | None:
+    """The provider's id in a session's current state: ``sandbox_id``, else ``container_id``
+    (Docker), else ``sandbox_name`` (Blaxel). Read it when a span ends, not when the session is
+    created: Modal and Vercel set the id only when the session starts."""
+    state = getattr(session, "state", None)
+    for name in ("sandbox_id", "container_id", "sandbox_name"):
+        sandbox_id = _str(getattr(state, name, None))
+        if sandbox_id:
+            return sandbox_id
+    return None
 
 
 @dataclass(eq=False)
@@ -50,6 +81,12 @@ class _TraceState:
     ended: bool = False
     # Latest observed span end, used to timestamp the root when the trace never ends.
     last_end: datetime | None = None
+    # The sandbox of each agent of each run, by (run, agent name), from its latest create or resume
+    # span. The Agents SDK keeps one session per agent of a run, and one trace can hold several runs
+    # of the same agent, each with its own sandbox.
+    sandboxes: dict[tuple[str | None, str], _AgentSandbox] = field(
+        default_factory=lambda: dict[tuple[str | None, str], _AgentSandbox]()
+    )
 
 
 @dataclass(eq=False)
@@ -57,6 +94,10 @@ class _OpenSpan:
     handle: telemetry_dev.SpanHandle
     # The root state the span started under; a later trace can reuse the same trace id.
     trace: _TraceState | None
+    # The agent the span runs under: its own name for an agent span, else its parent's agent.
+    agent: str | None = None
+    # The run the span is part of: the id of its own or nearest ``task`` span.
+    run: str | None = None
 
 
 @dataclass
@@ -202,6 +243,9 @@ def _end_of(data: Any) -> _Fields:
             usage=_usage(data.usage),
         )
         fields.content(data.input, _get(response, "output"))
+        container_id = _hosted_container_id(_get(response, "output"))
+        if container_id:
+            fields.attributes.update({"sandbox.provider": "openai", "sandbox.id": container_id})
     elif kind == "generation":
         # The Chat Completions model records the usage with the same token details as a Responses
         # call. Its output is the assistant message, or, for a streamed call, the Responses API
@@ -299,14 +343,59 @@ def _error_of(span: Span[Any]) -> Exception | None:
     return _error_class(sandbox_type or "Error")(_str(error.get("message")) or "")
 
 
-def _sandbox_span_end(data: Any) -> _Fields:
+def _hosted_container_id(output: Any) -> str | None:
+    """The OpenAI-hosted container that ran the response's hosted tools, such as a
+    code_interpreter_call. The SDK keeps the response only with sensitive data on."""
+    for item in _list(output):
+        container_id = _str(_get(item, "container_id"))
+        if container_id:
+            return container_id
+    return None
+
+
+_Client = TypeVar("_Client")
+
+
+def instrument_sandbox_client(client: _Client) -> _Client:
+    """Records the provider's id of each sandbox that ``client`` creates or resumes, such as E2B's
+    or Modal's ``sandbox_id`` or Docker's ``container_id``, so ``TelemetryDevProcessor`` sends it
+    as ``sandbox.id`` on the spans that run there. Patches ``create`` and ``resume`` on this client
+    instance and returns the same instance."""
+    for method in ("create", "resume"):
+        original = getattr(client, method, None)
+        if original is None:
+            continue
+
+        def wrapper(*args: Any, __original: Any = original, **kwargs: Any) -> Any:
+            async def run() -> Any:
+                session = await __original(*args, **kwargs)
+                try:
+                    span = get_current_span()
+                    if session is not None and span is not None:
+                        with _sandbox_sessions_lock:
+                            if len(_sandbox_sessions) >= MAX_OPEN_SPANS:
+                                del _sandbox_sessions[next(iter(_sandbox_sessions))]
+                            _sandbox_sessions[span.span_id] = session
+                except Exception:
+                    # Telemetry must never fail creating or resuming a sandbox.
+                    pass
+                return session
+
+            return run()
+
+        setattr(client, method, wrapper)
+    return client
+
+
+def _sandbox_span_end(data: Any, sandbox: _Attributes | None) -> _Fields:
+    """The ``sandbox.*`` attributes of a span: the sandbox of its agent, and for the sandbox spans
+    themselves their operation and exit code."""
     fields = _Fields()
+    if sandbox is not None:
+        fields.attributes.update(sandbox)
     if data.type != "custom" or not data.name.startswith(_SANDBOX_SPAN_PREFIX):
         return fields
     fields.attributes["sandbox.operation"] = data.name[len(_SANDBOX_SPAN_PREFIX) :]
-    backend = _str(_get(data.data, "backend_id")) or _str(_get(data.data, "sandbox.backend"))
-    if backend:
-        fields.attributes["sandbox.backend"] = backend
     exit_code = _int(_get(data.data, "process.exit.code"))
     if data.name == "sandbox.exec" and exit_code is not None:
         fields.attributes["process.exit.code"] = exit_code
@@ -342,7 +431,10 @@ class TelemetryDevProcessor(TracingProcessor):
     Each Agents trace gets one root span, and its spans keep their parents. Model calls are
     ``chat`` spans and the only spans with token usage; task, turn, and agent spans repeat the
     totals of their calls and carry none. Sandbox spans keep their ``sandbox.*`` names and get
-    ``sandbox.operation`` and, when the SDK records it, ``sandbox.backend``. ``sandbox.exec`` spans
+    ``sandbox.operation``. Once an agent's sandbox session is created or resumed, that span and
+    every later span of the agent, such as its tool calls, get ``sandbox.provider`` (the Agents SDK
+    backend, for example ``e2b``) and, for a client wrapped by ``instrument_sandbox_client``,
+    ``sandbox.id``. ``sandbox.exec`` spans
     and the ``exec_command`` and ``write_stdin`` tool spans get ``process.exit.code`` once the
     command has exited; a non-zero exit is not an error.
 
@@ -385,6 +477,40 @@ class TelemetryDevProcessor(TracingProcessor):
         for state in list(self._traces.values()):
             if id(state) not in busy:
                 self._end_root(state, state.last_end)
+
+    def _sandbox_of(
+        self, span: Span[Any], open_span: _OpenSpan, session: Any
+    ) -> _Attributes | None:
+        """The sandbox of the span's agent; a create or resume span records its own first."""
+        data = span.span_data
+        state = open_span.trace
+        run = open_span.run
+        is_sandbox_span = data.type == "custom" and data.name.startswith(_SANDBOX_SPAN_PREFIX)
+        # Cleanup spans run under the run's task span, with no agent ancestor; their data names
+        # the agent.
+        owner = open_span.agent or (
+            _str(_get(data.data, "agent_name")) if is_sandbox_span else None
+        )
+        sandbox = state.sandboxes.get((run, owner)) if owner and state is not None else None
+        if is_sandbox_span and data.name in _SANDBOX_SESSION_SPANS:
+            sandbox = _AgentSandbox(_str(_get(data.data, "backend_id")), session)
+            agent = _str(_get(data.data, "agent_name")) or open_span.agent
+            if agent and state is not None:
+                state.sandboxes[(run, agent)] = sandbox
+        # A session the caller passed to the run opens no create or resume span; its own spans
+        # still name the backend.
+        if sandbox is None and is_sandbox_span:
+            provider = _str(_get(data.data, "backend_id")) or _str(
+                _get(data.data, "sandbox.backend")
+            )
+            sandbox = _AgentSandbox(provider) if provider else None
+        if sandbox is None:
+            return None
+        # Built here rather than with telemetry_dev.sandbox_attributes, which telemetry-dev 0.3.8,
+        # the oldest core this package supports, does not have.
+        sandbox.last_id = _sandbox_id_of(sandbox.session) or sandbox.last_id
+        attributes = {"sandbox.provider": sandbox.provider, "sandbox.id": sandbox.last_id}
+        return {key: value for key, value in attributes.items() if value}
 
     def _claim_call(self, span: Span[Any]) -> str | None:
         """Takes the call a tool span ran: the first with its name and arguments, else its name."""
@@ -459,7 +585,17 @@ class TelemetryDevProcessor(TracingProcessor):
                     start_time=_time(span.started_at),
                     **options,
                 )
-                self._spans[span.span_id] = _OpenSpan(handle, state)
+                agent = (
+                    _str(span.span_data.name)
+                    if span.span_data.type == "agent"
+                    else (parent_span.agent if parent_span else None)
+                )
+                run = (
+                    span.span_id
+                    if span.span_data.type == "task"
+                    else (parent_span.run if parent_span else None)
+                )
+                self._spans[span.span_id] = _OpenSpan(handle, state, agent, run)
         except Exception as exc:
             _report(exc)
 
@@ -468,6 +604,9 @@ class TelemetryDevProcessor(TracingProcessor):
             with self._lock:
                 # A turn or agent span ends after the tools it ran; its unclaimed calls are done.
                 self._pending_calls.pop(span.span_id, None)
+                # Taken before the check below, so a span this processor does not track frees it.
+                with _sandbox_sessions_lock:
+                    session = _sandbox_sessions.pop(span.span_id, None)
                 open_span = self._spans.pop(span.span_id, None)
                 if open_span is None:
                     return
@@ -478,7 +617,11 @@ class TelemetryDevProcessor(TracingProcessor):
                 tool_call_id = self._claim_call(span)
 
                 fields = _end_of(data)
-                fields.merge(_sandbox_span_end(data))
+                sandbox = self._sandbox_of(span, open_span, session)
+                # A model call that ran a hosted tool records that container instead.
+                if "sandbox.provider" in fields.attributes:
+                    sandbox = None
+                fields.merge(_sandbox_span_end(data, sandbox))
                 fields.merge(_command_tool_end(data))
                 if tool_call_id:
                     fields.values["tool_call_id"] = tool_call_id
