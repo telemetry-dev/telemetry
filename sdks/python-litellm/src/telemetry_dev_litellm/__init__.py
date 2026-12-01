@@ -825,10 +825,25 @@ def _responses_response(response: Any) -> dict[str, Any]:
         "attributes": {
             **({"gen_ai.response.status": status} if status is not None else {}),
             **({"telemetry.dev.capture.truncated": True} if output_budget.truncated else {}),
+            **_hosted_container(response),
         }
         or None,
         "error": _response_error(response),
     }
+
+
+def _hosted_container(response: Any) -> dict[str, str]:
+    """The OpenAI-hosted container that ran the response's hosted tools, such as a
+    code_interpreter_call. Captured or not, the id is not content: it joins the calls that reuse
+    one container. A response whose output cannot be read keeps its other fields."""
+    try:
+        for item in _sequence_items(_field(response, "output")):
+            container_id = _string(_field(item, "container_id"))
+            if container_id:
+                return {"sandbox.provider": "openai", "sandbox.id": container_id}
+    except Exception:
+        pass
+    return {}
 
 
 def _responses_response_without_output(response: Any) -> dict[str, Any]:
@@ -840,7 +855,11 @@ def _responses_response_without_output(response: Any) -> dict[str, Any]:
         "cost_usd": _cost_from(response),
         "provider": _provider_name(_field(_hidden_params(response), "custom_llm_provider")),
         "finish_reason": status,
-        "attributes": {"gen_ai.response.status": status} if status is not None else None,
+        "attributes": {
+            **({"gen_ai.response.status": status} if status is not None else {}),
+            **_hosted_container(response),
+        }
+        or None,
         "error": _response_error(response),
     }
 

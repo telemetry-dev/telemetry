@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-from collections.abc import Callable
-from typing import Literal
+import weakref
+from collections.abc import Callable, Mapping
+from typing import Any, Literal
 
 from opentelemetry.context import Context
 from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor
@@ -17,10 +18,36 @@ from ._context import propagated_attributes
 from ._export import (
     DEFAULT_MAX_QUEUE_BYTES,
     ExportQueueBudget,
+    _span_with_attributes,  # pyright: ignore[reportPrivateUsage]
     after_export,
     resolve_byte_bound,
 )
 from ._metrics import MetricsRecorder
+
+_SANDBOX_KEYS = ("sandbox.provider", "sandbox.id", "sandbox.session.id", "sandbox.template.id")
+
+
+def _without_replaced_scope_sandbox(span: ReadableSpan, scope: Mapping[str, Any]) -> ReadableSpan:
+    """A span that names a sandbox of its own, such as a model call that ran OpenAI's hosted
+    container inside an E2B scope, ran there and not in the scope's sandbox. A sandbox is one
+    identity, so the export drops the scope's ids whose values the span kept, as an inner
+    ``propagate_attributes`` sandbox replaces the outer one; the provider stays, since the span's
+    provider is its own either way. A span that only adds the id the scope lacked keeps the scope's
+    sandbox. The ended span is shared with the host's other processors, so the export gets a copy
+    instead of an edit."""
+    attributes = span.attributes or {}
+    replaced = attributes.get("sandbox.provider") != scope.get("sandbox.provider") or (
+        "sandbox.id" in scope and attributes.get("sandbox.id") != scope["sandbox.id"]
+    )
+    if not replaced:
+        return span
+    kept = {
+        key: value
+        for key, value in attributes.items()
+        if key == "sandbox.provider" or key not in scope or value != scope[key]
+    }
+    return _span_with_attributes(span, kept)
+
 
 ExportMode = Literal["batched", "immediate"]
 
@@ -53,6 +80,10 @@ class StampingSpanProcessor(SpanProcessor):
         self._metrics_recorder = metrics_recorder
         self._on_error = on_error
         self._budget: ExportQueueBudget | None = None
+        # The ``sandbox.*`` attributes each open span got from its scope, by trace and span id: the
+        # ReadableSpan that ``on_end`` receives is not the span that started. A span dropped without
+        # ending removes its entry when it is collected.
+        self._scope_sandboxes: dict[tuple[int, int], dict[str, Any]] = {}
         if export_mode == "immediate":
             self._inner: SpanProcessor = SimpleSpanProcessor(span_exporter)
         else:
@@ -70,11 +101,28 @@ class StampingSpanProcessor(SpanProcessor):
             attrs = propagated_attributes(parent_context)
             if attrs:
                 span.set_attributes(attrs)
+                sandbox = {k: attrs[k] for k in _SANDBOX_KEYS if k in attrs}
+                context = span.get_span_context()
+                if sandbox:
+                    key = (context.trace_id, context.span_id)
+                    self._scope_sandboxes[key] = sandbox
+                    weakref.finalize(span, self._scope_sandboxes.pop, key, None)
         except BaseException as exc:
             report_error(self._on_error, "failed to stamp propagated attributes", exc)
         self._inner.on_start(span, parent_context)
 
     def on_end(self, span: ReadableSpan) -> None:
+        try:
+            context = span.context
+            scope = (
+                self._scope_sandboxes.pop((context.trace_id, context.span_id), None)
+                if context
+                else None
+            )
+            if scope is not None:
+                span = _without_replaced_scope_sandbox(span, scope)
+        except BaseException as exc:
+            report_error(self._on_error, "failed to drop a replaced sandbox", exc)
         if self._span_filter is not None:
             try:
                 if not self._span_filter(span):

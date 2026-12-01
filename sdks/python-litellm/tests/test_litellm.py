@@ -2606,29 +2606,34 @@ async def test_responses_streams_use_events_and_close_early(
     ]
 
 
-def test_responses_stream_capture_disabled_does_not_read_terminal_output(
+def test_responses_stream_capture_disabled_keeps_terminal_output_and_records_its_container(
     make: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    class TerminalResponse:
-        id = "resp_disabled"
-        model = "gpt-4.1-mini"
-        status = "completed"
-        usage = None
-        error = None
-        _hidden_params = None
-
-        @property
-        def output(self) -> object:
-            raise AssertionError("capture-disabled output was read")
-
+    terminal = SimpleNamespace(
+        id="resp_disabled",
+        model="gpt-4.1-mini",
+        status="completed",
+        usage=None,
+        error=None,
+        _hidden_params=None,
+        # The container call is not the first output item, so a reader of only the first misses it.
+        output=[
+            {"type": "message", "content": [{"type": "output_text", "text": "secret"}]},
+            {"type": "code_interpreter_call", "container_id": "cntr_1", "code": "secret()"},
+        ],
+    )
     env = make(capture_output=False)
-    events = [SimpleNamespace(type="response.completed", response=TerminalResponse())]
+    events = [SimpleNamespace(type="response.completed", response=terminal)]
     monkeypatch.setattr(litellm, "responses", fake_responses_stream(events))
     instrument_litellm()
 
     list(llm.responses(input="hi", model="gpt-4.1-mini", stream=True))
 
-    assert "gen_ai.output.messages" not in attrs(only_span(env))
+    span = attrs(only_span(env))
+    assert "gen_ai.output.messages" not in span
+    assert "secret" not in json.dumps(span)
+    # The OpenAI-hosted container id is not content, so it is recorded with capture off too.
+    assert (span["sandbox.provider"], span["sandbox.id"]) == ("openai", "cntr_1")
 
 
 def test_responses_stream_retains_added_items_and_sanitized_distinct_partial_shapes(
