@@ -75,6 +75,41 @@ def test_an_inner_sandbox_replaces_the_outer_one_as_a_whole(memory: SimpleNamesp
     assert "sandbox.template.id" not in replaced
 
 
+def test_a_span_that_names_its_own_sandbox_drops_the_ids_of_the_scopes_sandbox(
+    memory: SimpleNamespace,
+) -> None:
+    scope = telemetry_dev.SandboxRef(
+        provider="e2b", id="sbx_1", session_id="run_1", template_id="base"
+    )
+    with telemetry_dev.propagate_attributes(sandbox=scope):
+        # An OpenAI hosted container that a model call ran inside the E2B scope.
+        telemetry_dev.start_span(
+            "hosted", attributes={"sandbox.provider": "openai", "sandbox.id": "cntr_1"}
+        ).end()
+        # Another E2B sandbox, as the OpenAI Agents integration records an agent's own sandbox.
+        telemetry_dev.start_span("other e2b").end(
+            attributes={"sandbox.provider": "e2b", "sandbox.id": "sbx_2"}
+        )
+        telemetry_dev.start_span("in scope").end()
+    with telemetry_dev.propagate_attributes(
+        sandbox=telemetry_dev.SandboxRef(provider="modal", template_id="im-1")
+    ):
+        # The id the scope lacked, as an integration learns it later: still the scope's sandbox.
+        telemetry_dev.start_span("id added").end(attributes={"sandbox.id": "sb-1"})
+    by_name = spans_by_name(memory)
+    hosted = attrs(by_name["hosted"])
+    assert (hosted["sandbox.provider"], hosted["sandbox.id"]) == ("openai", "cntr_1")
+    assert "sandbox.session.id" not in hosted
+    assert "sandbox.template.id" not in hosted
+    other = attrs(by_name["other e2b"])
+    assert (other["sandbox.provider"], other["sandbox.id"]) == ("e2b", "sbx_2")
+    assert "sandbox.session.id" not in other
+    assert attrs(by_name["in scope"])["sandbox.session.id"] == "run_1"
+    added = attrs(by_name["id added"])
+    assert (added["sandbox.provider"], added["sandbox.id"]) == ("modal", "sb-1")
+    assert added["sandbox.template.id"] == "im-1"
+
+
 def test_not_stamped_outside_context(memory: SimpleNamespace) -> None:
     with telemetry_dev.propagate_attributes(user_id="u1"):
         pass

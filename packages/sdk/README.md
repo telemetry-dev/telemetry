@@ -418,7 +418,9 @@ await score({
   `gen_ai.conversation.id`, and `td.metadata.*` on every span and log record in scope. `sandbox`
   (`{ provider, id, sessionId, templateId }`) names the sandbox the work in scope runs in, such as
   `{ provider: "e2b", id: sandbox.sandboxId }`, and stamps `sandbox.provider`, `sandbox.id`,
-  `sandbox.session.id`, and `sandbox.template.id`.
+  `sandbox.session.id`, and `sandbox.template.id`. A span in scope that names another sandbox,
+  such as a model call that ran in OpenAI's hosted container, keeps its own provider and id and
+  drops the scope's other ids.
 - `getPrompt(name, options?)` — fetch a prompt by label or version; see [Prompts](#prompts).
 - `withPrompt(prompt, fn)` — record the prompt on each model call in `fn`.
 - `runExperiment(options)` — run your code on a dataset as an experiment; see

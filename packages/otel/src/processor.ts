@@ -32,6 +32,46 @@ export interface StampingProcessorOptions {
   exporterTimesEachRequest?: boolean;
 }
 
+const SANDBOX_KEYS = [
+  "sandbox.provider",
+  "sandbox.id",
+  "sandbox.session.id",
+  "sandbox.template.id",
+] as const;
+
+function scopeSandbox(propagated: Attributes): Attributes | undefined {
+  const out: Attributes = {};
+
+  for (const key of SANDBOX_KEYS) if (propagated[key] !== undefined) out[key] = propagated[key];
+
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/**
+ * A span that names a sandbox of its own, such as a model call that ran OpenAI's hosted container
+ * inside an E2B scope, ran there and not in the scope's sandbox. A sandbox is one identity, so the
+ * export drops the scope's ids whose values the span kept, as an inner `propagateAttributes`
+ * sandbox replaces the outer one; the provider stays, since the span's provider is its own either
+ * way. A span that only adds the id the scope lacked keeps the scope's sandbox. The ended span is
+ * shared with the host's other processors, so the export gets a copy instead of an edit.
+ */
+function withoutReplacedScopeSandbox(span: ReadableSpan, scope: Attributes): ReadableSpan {
+  const attributes = span.attributes;
+  const replaced =
+    attributes["sandbox.provider"] !== scope["sandbox.provider"] ||
+    (scope["sandbox.id"] !== undefined && attributes["sandbox.id"] !== scope["sandbox.id"]);
+
+  if (!replaced) return span;
+
+  const kept = { ...attributes };
+
+  for (const key of SANDBOX_KEYS) {
+    if (key !== "sandbox.provider" && kept[key] === scope[key]) delete kept[key];
+  }
+
+  return Object.create(span, { attributes: { value: kept } }) as ReadableSpan;
+}
+
 /**
  * The vendor span processor: stamps propagated correlation attributes onto every span at start,
  * then filters, records auto-metrics, and delegates to a Batch/SimpleSpanProcessor at end.
@@ -39,6 +79,7 @@ export interface StampingProcessorOptions {
 export class StampingSpanProcessor implements SpanProcessor {
   private readonly inner: SpanProcessor;
   private readonly budget?: ExportQueueBudget;
+  private readonly scopeSandboxes = new WeakMap<object, Attributes>();
 
   constructor(private readonly options: StampingProcessorOptions) {
     const batch = {
@@ -81,7 +122,12 @@ export class StampingSpanProcessor implements SpanProcessor {
         (parentContext.getValue(PROPAGATED_KEY) as Attributes | undefined) ??
         propagatedFromContext(activeContext());
 
-      if (propagated) span.setAttributes(propagated);
+      if (propagated) {
+        span.setAttributes(propagated);
+        const sandbox = scopeSandbox(propagated);
+
+        if (sandbox) this.scopeSandboxes.set(span, sandbox);
+      }
     } catch (error) {
       reportError(this.options.onError, error);
     }
@@ -89,7 +135,17 @@ export class StampingSpanProcessor implements SpanProcessor {
     this.inner.onStart(span, parentContext);
   }
 
-  onEnd(span: ReadableSpan): void {
+  onEnd(ended: ReadableSpan): void {
+    let span = ended;
+
+    try {
+      const sandbox = this.scopeSandboxes.get(ended);
+
+      if (sandbox) span = withoutReplacedScopeSandbox(ended, sandbox);
+    } catch (error) {
+      reportError(this.options.onError, error);
+    }
+
     try {
       if (this.options.spanFilter && !this.options.spanFilter(span)) return;
     } catch (error) {

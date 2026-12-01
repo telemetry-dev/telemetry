@@ -90,6 +90,41 @@ test("an inner sandbox replaces the outer one as a whole", async () => {
   expect(byName.replaced).not.toHaveProperty("sandbox.template.id");
 });
 
+test("a span that names its own sandbox drops the ids of the scope's sandbox", async () => {
+  const { spans } = setup();
+  const scope = { provider: "e2b", id: "sbx_1", sessionId: "run_1", templateId: "base" };
+
+  propagateAttributes({ sandbox: scope }, () => {
+    // An OpenAI hosted container that a model call ran inside the E2B scope.
+    startSpan("hosted", {
+      attributes: { "sandbox.provider": "openai", "sandbox.id": "cntr_1" },
+    }).end();
+    // Another E2B sandbox, as the OpenAI Agents integration records an agent's own sandbox.
+    startSpan("other e2b").end({
+      attributes: { "sandbox.provider": "e2b", "sandbox.id": "sbx_2" },
+    });
+    startSpan("in scope").end();
+  });
+  propagateAttributes({ sandbox: { provider: "modal", templateId: "im-1" } }, () =>
+    // The id the scope lacked, as an integration learns it later: still the scope's sandbox.
+    startSpan("id added").end({ attributes: { "sandbox.id": "sb-1" } }),
+  );
+  await flush();
+  const byName = Object.fromEntries(spans.getFinishedSpans().map((s) => [s.name, s.attributes]));
+
+  expect(byName.hosted).toMatchObject({ "sandbox.provider": "openai", "sandbox.id": "cntr_1" });
+  expect(byName.hosted).not.toHaveProperty("sandbox.session.id");
+  expect(byName.hosted).not.toHaveProperty("sandbox.template.id");
+  expect(byName["other e2b"]).toMatchObject({ "sandbox.provider": "e2b", "sandbox.id": "sbx_2" });
+  expect(byName["other e2b"]).not.toHaveProperty("sandbox.session.id");
+  expect(byName["in scope"]).toMatchObject({ "sandbox.session.id": "run_1" });
+  expect(byName["id added"]).toMatchObject({
+    "sandbox.provider": "modal",
+    "sandbox.id": "sb-1",
+    "sandbox.template.id": "im-1",
+  });
+});
+
 test("propagation survives await boundaries", async () => {
   const { spans } = setup();
   await propagateAttributes({ userId: "u_async" }, async () => {
