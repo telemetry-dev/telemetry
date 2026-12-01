@@ -3840,6 +3840,58 @@ def test_chat_stream_close_marks_truncation_when_output_capture_is_disabled(make
     assert a["telemetry.dev.capture.truncated"] is True
 
 
+def test_responses_record_the_code_interpreter_container_with_output_capture_off(
+    make: Any,
+) -> None:
+    memory = make(capture_output=False)
+
+    def payload(response_id: str, container_id: str | None) -> dict[str, Any]:
+        body = response_payload(response_id=response_id)
+        # The container call is not the first output item, so a reader of only the first misses it.
+        if container_id:
+            body["output"].append(
+                {
+                    "id": "ci_1",
+                    "type": "code_interpreter_call",
+                    "status": "completed",
+                    "container_id": container_id,
+                    "code": "1+1",
+                    "outputs": [],
+                }
+            )
+        return body
+
+    streamed = {
+        "type": "response.completed",
+        "sequence_number": 0,
+        "response": payload("resp_stream", "cntr_stream"),
+    }
+    responses = iter(
+        [
+            json_response(payload("resp_plain", "cntr_plain")),
+            named_sse_response([("response.completed", streamed)]),
+            json_response(payload("resp_none", None)),
+        ]
+    )
+    client = wrap_openai(sync_client(lambda _request: next(responses)))
+    create = cast(Any, client.responses.create)
+
+    create(model="gpt-4o-mini", input="Compute")
+    list(create(model="gpt-4o-mini", input="Compute", stream=True))
+    create(model="gpt-4o-mini", input="Compute")
+
+    by_id = {
+        attrs(span)["gen_ai.response.id"]: attrs(span)
+        for span in memory.span_exporter.get_finished_spans()
+    }
+    assert by_id["resp_plain"]["sandbox.provider"] == "openai"
+    assert by_id["resp_plain"]["sandbox.id"] == "cntr_plain"
+    assert by_id["resp_stream"]["sandbox.provider"] == "openai"
+    assert by_id["resp_stream"]["sandbox.id"] == "cntr_stream"
+    assert "sandbox.id" not in by_id["resp_none"]
+    assert "sandbox.provider" not in by_id["resp_none"]
+
+
 def test_responses_create_and_stream_map_instructions_and_completed_event(
     memory: SimpleNamespace,
 ) -> None:

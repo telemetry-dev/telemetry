@@ -38,7 +38,10 @@ def attrs(span: ReadableSpan) -> dict[str, object]:
 
 def test_every_nested_span_is_stamped(memory: SimpleNamespace) -> None:
     with telemetry_dev.propagate_attributes(
-        user_id="u1", session_id="s1", metadata={"plan": "pro"}
+        user_id="u1",
+        session_id="s1",
+        metadata={"plan": "pro"},
+        sandbox=telemetry_dev.SandboxRef(provider="modal", id="sb-1", template_id="im-1"),
     ):
         with telemetry_dev.start_span("root"):
             with telemetry_dev.start_span("child"):
@@ -50,6 +53,26 @@ def test_every_nested_span_is_stamped(memory: SimpleNamespace) -> None:
         assert a["user.id"] == "u1", name
         assert a["gen_ai.conversation.id"] == "s1", name
         assert a["td.metadata.plan"] == "pro", name
+        assert a["sandbox.provider"] == "modal", name
+        assert a["sandbox.id"] == "sb-1", name
+        assert a["sandbox.template.id"] == "im-1", name
+        assert "sandbox.session.id" not in a, name
+
+
+def test_an_inner_sandbox_replaces_the_outer_one_as_a_whole(memory: SimpleNamespace) -> None:
+    outer = telemetry_dev.SandboxRef(provider="e2b", id="sbx_1", template_id="base")
+    with telemetry_dev.propagate_attributes(sandbox=outer):
+        # A scope without a sandbox keeps the outer one.
+        with telemetry_dev.propagate_attributes(user_id="u1"):
+            telemetry_dev.start_span("kept").end()
+        inner = telemetry_dev.SandboxRef(provider="docker", id="c_1")
+        with telemetry_dev.propagate_attributes(sandbox=inner):
+            telemetry_dev.start_span("replaced").end()
+    by_name = spans_by_name(memory)
+    assert attrs(by_name["kept"])["sandbox.template.id"] == "base"
+    replaced = attrs(by_name["replaced"])
+    assert (replaced["sandbox.provider"], replaced["sandbox.id"]) == ("docker", "c_1")
+    assert "sandbox.template.id" not in replaced
 
 
 def test_not_stamped_outside_context(memory: SimpleNamespace) -> None:

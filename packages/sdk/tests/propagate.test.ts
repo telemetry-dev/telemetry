@@ -34,7 +34,7 @@ afterEach(async () => {
   await shutdown();
 });
 
-test("stamps user.id, gen_ai.conversation.id, and td.metadata.* on every span in scope", async () => {
+test("stamps user.id, gen_ai.conversation.id, td.metadata.*, and sandbox.* on every span in scope", async () => {
   const { spans } = setup();
 
   const traced = observe(function worker() {
@@ -44,7 +44,12 @@ test("stamps user.id, gen_ai.conversation.id, and td.metadata.* on every span in
   });
 
   propagateAttributes(
-    { userId: "u_1", sessionId: "conv_9", metadata: { plan: "pro", flags: { beta: true } } },
+    {
+      userId: "u_1",
+      sessionId: "conv_9",
+      metadata: { plan: "pro", flags: { beta: true } },
+      sandbox: { provider: "e2b", id: "sbx_1", templateId: "base" },
+    },
     () => {
       startActiveSpan("outer", () => {
         traced();
@@ -60,7 +65,29 @@ test("stamps user.id, gen_ai.conversation.id, and td.metadata.* on every span in
     expect(span.attributes["gen_ai.conversation.id"]).toBe("conv_9");
     expect(span.attributes["td.metadata.plan"]).toBe("pro");
     expect(span.attributes["td.metadata.flags"]).toBe(JSON.stringify({ beta: true }));
+    expect(span.attributes["sandbox.provider"]).toBe("e2b");
+    expect(span.attributes["sandbox.id"]).toBe("sbx_1");
+    expect(span.attributes["sandbox.template.id"]).toBe("base");
+    expect(span.attributes).not.toHaveProperty("sandbox.session.id");
   }
+});
+
+test("an inner sandbox replaces the outer one as a whole", async () => {
+  const { spans } = setup();
+
+  propagateAttributes({ sandbox: { provider: "e2b", id: "sbx_1", templateId: "base" } }, () => {
+    // A scope without a sandbox keeps the outer one.
+    propagateAttributes({ userId: "u_1" }, () => startSpan("kept").end());
+    propagateAttributes({ sandbox: { provider: "docker", id: "c_1" } }, () =>
+      startSpan("replaced").end(),
+    );
+  });
+  await flush();
+  const byName = Object.fromEntries(spans.getFinishedSpans().map((s) => [s.name, s.attributes]));
+
+  expect(byName.kept).toMatchObject({ "sandbox.id": "sbx_1", "sandbox.template.id": "base" });
+  expect(byName.replaced).toMatchObject({ "sandbox.provider": "docker", "sandbox.id": "c_1" });
+  expect(byName.replaced).not.toHaveProperty("sandbox.template.id");
 });
 
 test("propagation survives await boundaries", async () => {

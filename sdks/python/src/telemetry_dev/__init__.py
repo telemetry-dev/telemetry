@@ -16,7 +16,7 @@ from ._capture import CaptureBudget
 from ._client import Client, flush, get_client, init, shutdown
 from ._config import SDK_VERSION as __version__
 from ._config import LogLevelOption
-from ._context import get_traceparent, propagate_attributes
+from ._context import SandboxRef, get_traceparent, propagate_attributes, sandbox_attributes
 from ._experiments import (
     AsyncScorer,
     DatasetItem,
@@ -75,6 +75,7 @@ __all__ = [
     "Prompt",
     "PromptError",
     "PromptModel",
+    "SandboxRef",
     "ScoreError",
     "Scorer",
     "ScorerResult",
@@ -96,6 +97,7 @@ __all__ = [
     "propagate_attributes",
     "run_experiment",
     "run_experiment_async",
+    "sandbox_attributes",
     "score",
     "score_async",
     "shutdown",

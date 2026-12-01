@@ -4,7 +4,7 @@ import asyncio
 import json
 import threading
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, cast
 
 import httpx2 as httpx
 import pytest
@@ -13,16 +13,20 @@ from agents import (
     OpenAIChatCompletionsModel,
     OpenAIResponsesModel,
     Runner,
+    add_trace_processor,
+    agent_span,
     custom_span,
     function_span,
     function_tool,
+    response_span,
+    task_span,
     trace,
 )
 from agents.run_config import RunConfig
 from agents.sandbox import SandboxAgent, SandboxRunConfig
 from agents.sandbox.capabilities import Shell
 from agents.sandbox.sandboxes.unix_local import UnixLocalSandboxClient
-from agents.tracing import SpanError
+from agents.tracing import SpanError, TracingProcessor
 from conftest import MakeProcessor
 from openai import AsyncOpenAI
 from opentelemetry.sdk.trace import ReadableSpan
@@ -253,7 +257,147 @@ async def test_a_sandbox_command_records_its_exit_code_without_an_error(
     assert attrs(tool)["gen_ai.tool.call.id"] == "call_1"
     created = attrs(one(spans, "sandbox.create_session"))
     assert created["sandbox.operation"] == "create_session"
-    assert created["sandbox.backend"] == "unix_local"
+    # Every span of the agent from its sandbox session on says where it ran.
+    for name in ("sandbox.create_session", "execute_tool exec_command", "invoke_agent coder"):
+        assert attrs(one(spans, name))["sandbox.provider"] == "unix_local", name
+    assert "sandbox.id" not in attrs(tool)
+
+
+class _IdClient(UnixLocalSandboxClient):
+    """A local client whose sandbox gets its id only when the session starts, as Modal's and
+    Vercel's do."""
+
+    def __init__(self, sandbox_id: str = "sbx_test") -> None:
+        super().__init__()
+        self._sandbox_id = sandbox_id
+
+    async def create(self, *args: Any, **kwargs: Any) -> Any:
+        session = await super().create(*args, **kwargs)
+        start = session.start
+
+        async def started() -> None:
+            await start()
+            # Replaces the state object, as the Agents SDK does for a run_as user, so only a
+            # reader of the session's current state sees the id.
+            state = session.state.model_copy()
+            object.__setattr__(state, "sandbox_id", self._sandbox_id)
+            session.state = state
+
+        object.__setattr__(session, "start", started)
+        shutdown = session.shutdown
+
+        async def shut_down() -> None:
+            # Modal clears its id when it shuts down, inside the sandbox.shutdown span.
+            object.__setattr__(session.state, "sandbox_id", None)
+            await shutdown()
+
+        object.__setattr__(session, "shutdown", shut_down)
+        return session
+
+
+class _DataSpy(TracingProcessor):
+    """Records the data of every Agents span, as another trace processor sees it."""
+
+    def __init__(self) -> None:
+        # Kept and read after the run, as an exporter that batches spans reads them, so a write
+        # to the span data by any processor, including ours after this one, would show.
+        self.ended: list[Any] = []
+
+    def on_trace_start(self, trace: Any) -> None: ...
+    def on_trace_end(self, trace: Any) -> None: ...
+    def on_span_start(self, span: Any) -> None: ...
+    def on_span_end(self, span: Any) -> None:
+        self.ended.append(span)
+
+    def shutdown(self) -> None: ...
+    def force_flush(self) -> None: ...
+
+
+async def test_an_instrumented_clients_sandbox_id_reaches_spans_but_not_the_agents_data(
+    make: MakeProcessor,
+) -> None:
+    _, exporter = make()
+    spy = _DataSpy()
+    add_trace_processor(spy)
+    model = responses_model([function_call("exec_command", {"cmd": "true"}, "call_1")], [MESSAGE])
+    agent = SandboxAgent(name="coder", model=model, instructions="run", capabilities=[Shell()])
+    sandbox_client = telemetry_dev_openai_agents.instrument_sandbox_client(_IdClient())
+
+    await Runner.run(
+        agent, "go", run_config=RunConfig(sandbox=SandboxRunConfig(client=sandbox_client))
+    )
+
+    spans = exporter.get_finished_spans()
+    # The create span ends before the session starts, so only the spans after it know the id.
+    for name in ("execute_tool exec_command", "invoke_agent coder", "sandbox.shutdown"):
+        assert attrs(one(spans, name))["sandbox.id"] == "sbx_test", name
+    seen = [json.dumps(span.export(), default=str) for span in spy.ended]
+    assert seen
+    assert not any("sbx_test" in data for data in seen)
+
+
+async def test_runs_of_one_agent_in_one_trace_each_keep_their_own_sandbox_id(
+    make: MakeProcessor,
+) -> None:
+    _, exporter = make()
+
+    async def run(command: str, call_id: str, sandbox_id: str) -> None:
+        model = responses_model(
+            [function_call("exec_command", {"cmd": command}, call_id)], [MESSAGE]
+        )
+        agent = SandboxAgent(name="coder", model=model, instructions="run", capabilities=[Shell()])
+        client = telemetry_dev_openai_agents.instrument_sandbox_client(_IdClient(sandbox_id))
+        await Runner.run(agent, "go", run_config=RunConfig(sandbox=SandboxRunConfig(client=client)))
+
+    # The first command ends after the second run has opened its sandbox, so a sandbox kept per
+    # agent name for the whole trace would give it the second run's id.
+    with trace("two runs"):
+        await asyncio.gather(run("sleep 0.3", "call_a", "sbx_a"), run("true", "call_b", "sbx_b"))
+
+    tools = named(exporter.get_finished_spans(), "execute_tool exec_command")
+    assert {attrs(t)["gen_ai.tool.call.id"]: attrs(t)["sandbox.id"] for t in tools} == {
+        "call_a": "sbx_a",
+        "call_b": "sbx_b",
+    }
+
+
+def test_a_model_call_that_ran_a_hosted_tool_records_its_container(make: MakeProcessor) -> None:
+    _, exporter = make()
+    output: list[dict[str, Any]] = [
+        {"type": "reasoning", "id": "rs_1", "summary": []},
+        {"type": "code_interpreter_call", "id": "ci_1", "container_id": "cntr_1"},
+    ]
+    with trace("hosted"):
+        with agent_span(name="coder"):
+            with custom_span(
+                "sandbox.create_session", data={"agent_name": "coder", "backend_id": "unix_local"}
+            ):
+                pass
+            with response_span(response=cast(Any, {"id": "resp_ci", "output": output})):
+                pass
+
+    spans = exporter.get_finished_spans()
+    assert attrs(one(spans, "chat"))["sandbox.provider"] == "openai"
+    assert attrs(one(spans, "chat"))["sandbox.id"] == "cntr_1"
+    assert attrs(one(spans, "invoke_agent coder"))["sandbox.provider"] == "unix_local"
+
+
+def test_a_cleanup_span_without_an_agent_ancestor_gets_its_agents_sandbox(
+    make: MakeProcessor,
+) -> None:
+    _, exporter = make()
+    with trace("cleanup"):
+        with task_span("run"):
+            with custom_span(
+                "sandbox.create_session", data={"agent_name": "coder", "backend_id": "unix_local"}
+            ):
+                pass
+            # Cleanup runs under the run's task span after the agent span ended.
+            with custom_span("sandbox.shutdown", data={"agent_name": "coder"}):
+                pass
+
+    shutdown = attrs(one(exporter.get_finished_spans(), "sandbox.shutdown"))
+    assert shutdown["sandbox.provider"] == "unix_local"
 
 
 def test_a_sandbox_exec_that_exits_non_zero_is_not_an_error(make: MakeProcessor) -> None:
@@ -261,13 +405,17 @@ def test_a_sandbox_exec_that_exits_non_zero_is_not_an_error(make: MakeProcessor)
     # The sandbox session marks an exec that exits non-zero as failed; one that raised has no
     # exit code and stays an error.
     with trace("sandbox"):
-        with custom_span("sandbox.exec", data={"process.exit.code": 1}) as exited:
+        with custom_span(
+            "sandbox.exec", data={"process.exit.code": 1, "sandbox.backend": "unix_local"}
+        ) as exited:
             exited.set_error(SpanError(message="unsuccessful result", data={"exit_code": 1}))
         with custom_span("sandbox.exec", data={"error.type": "ExecTimeoutError"}) as raised:
             raised.set_error(SpanError(message="timed out", data={}))
 
     exited_span, raised_span = named(exporter.get_finished_spans(), "sandbox.exec")
     assert attrs(exited_span)["process.exit.code"] == 1
+    # No create span came first, as for a session the caller passed to the run.
+    assert attrs(exited_span)["sandbox.provider"] == "unix_local"
     assert exited_span.status.status_code != StatusCode.ERROR
     assert raised_span.status.status_code == StatusCode.ERROR
     assert attrs(raised_span)["error.type"] == "ExecTimeoutError"

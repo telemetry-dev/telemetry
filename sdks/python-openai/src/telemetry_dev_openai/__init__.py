@@ -731,14 +731,31 @@ def _responses_response(
         if status == "completed"
         else _string(_field(incomplete_details, "reason")) or status,
     }
+    container_id = _hosted_container_id(_field(response, "output"))
+    if container_id:
+        fields["attributes"] = {"sandbox.provider": "openai", "sandbox.id": container_id}
     if include_output:
         output, truncated = _bounded_responses_capture(_field(response, "output"))
         fields["output"] = output
         if truncated:
-            fields["attributes"] = {"telemetry.dev.capture.truncated": True}
+            fields["attributes"] = {
+                **fields.get("attributes", {}),
+                "telemetry.dev.capture.truncated": True,
+            }
     if include_error and status == "failed":
         fields["error"] = _response_failed_error(response)
     return fields
+
+
+def _hosted_container_id(output: Any) -> str | None:
+    """The OpenAI-hosted container that ran the response's hosted tools, such as a
+    code_interpreter_call. Captured or not, the id is not content: it joins the calls that reuse
+    one container."""
+    for item in _sequence_items(output):
+        container_id = _string(_field(item, "container_id"))
+        if container_id:
+            return container_id
+    return None
 
 
 def _embeddings_request(params: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:

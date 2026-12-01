@@ -414,8 +414,11 @@ await score({
   missing method as a configured mask.
 - `startActiveSpan(name, options?, fn)` — callback-scoped; activates context, auto-ends.
 - `updateActiveSpan(fields)` — update the innermost active span.
-- `propagateAttributes({ userId, sessionId, metadata }, fn)` — stamps `user.id`,
-  `gen_ai.conversation.id`, and `td.metadata.*` on every span and log record in scope.
+- `propagateAttributes({ userId, sessionId, metadata, sandbox }, fn)` — stamps `user.id`,
+  `gen_ai.conversation.id`, and `td.metadata.*` on every span and log record in scope. `sandbox`
+  (`{ provider, id, sessionId, templateId }`) names the sandbox the work in scope runs in, such as
+  `{ provider: "e2b", id: sandbox.sandboxId }`, and stamps `sandbox.provider`, `sandbox.id`,
+  `sandbox.session.id`, and `sandbox.template.id`.
 - `getPrompt(name, options?)` — fetch a prompt by label or version; see [Prompts](#prompts).
 - `withPrompt(prompt, fn)` — record the prompt on each model call in `fn`.
 - `runExperiment(options)` — run your code on a dataset as an experiment; see

@@ -65,6 +65,41 @@ export interface PropagatedAttributes<MetadataValue = unknown> {
   sessionId?: string;
   /** Stamped as td.metadata.<key> on every span and log record in scope. */
   metadata?: Record<string, MetadataValue>;
+  /**
+   * The sandbox the work in scope runs in, stamped as `sandbox.*` on every span and log record. It
+   * replaces the sandbox of an outer scope as a whole.
+   */
+  sandbox?: SandboxRef;
+}
+
+/**
+ * A sandbox that agent work runs in, such as an E2B, Modal, or Docker sandbox. The ids are the
+ * provider's own, so telemetry.dev can join the provider's events to the spans that ran there.
+ */
+export interface SandboxRef {
+  /** `sandbox.provider`: who runs it, such as `e2b`, `daytona`, `modal`, `vercel`, `docker`. */
+  provider?: string;
+  /** `sandbox.id`: the provider's id of the sandbox. */
+  id?: string;
+  /** `sandbox.session.id`: one boot of the sandbox, for providers that tell boots apart. */
+  sessionId?: string;
+  /** `sandbox.template.id`: the image, template, or snapshot the sandbox started from. */
+  templateId?: string;
+}
+
+/** The `sandbox.*` attributes of a sandbox, without the fields it leaves out. */
+export function sandboxAttributes(sandbox: SandboxRef): Record<string, string> {
+  const out: Record<string, string> = {};
+
+  if (sandbox.provider) out["sandbox.provider"] = sandbox.provider;
+
+  if (sandbox.id) out["sandbox.id"] = sandbox.id;
+
+  if (sandbox.sessionId) out["sandbox.session.id"] = sandbox.sessionId;
+
+  if (sandbox.templateId) out["sandbox.template.id"] = sandbox.templateId;
+
+  return out;
 }
 
 const RESERVED_METADATA_KEYS = new Set(["userId", "sessionId", "user_id", "session_id"]);
@@ -91,6 +126,8 @@ export function buildPropagatedAttributes(attrs: PropagatedAttributes): Attribut
     }
   }
 
+  if (attrs.sandbox) Object.assign(out, sandboxAttributes(attrs.sandbox));
+
   return out;
 }
 
@@ -104,7 +141,15 @@ export function propagatedFromContext(ctx: Context): Attributes | undefined {
  */
 export function propagateAttributes<T>(attributes: PropagatedAttributes, fn: () => T): T {
   const base = activeContext();
-  const merged = { ...propagatedFromContext(base), ...buildPropagatedAttributes(attributes) };
+  const outer = { ...propagatedFromContext(base) };
+
+  // A sandbox is one identity: an inner sandbox replaces the outer one instead of keeping the
+  // outer session or template where it leaves them out.
+  if (attributes.sandbox) {
+    for (const key of Object.keys(outer)) if (key.startsWith("sandbox.")) delete outer[key];
+  }
+
+  const merged = { ...outer, ...buildPropagatedAttributes(attributes) };
 
   return withContext(base.setValue(PROPAGATED_KEY, merged), fn);
 }

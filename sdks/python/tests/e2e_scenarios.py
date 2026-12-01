@@ -30,6 +30,7 @@ from typing import Any
 import telemetry_dev
 from telemetry_dev import (
     MaskContext,
+    SandboxRef,
     get_prompt,
     get_traceparent,
     log,
@@ -135,7 +136,12 @@ def main() -> int:
 
     # C6: stamped on every span and log record emitted inside this block.
     agent_traceparent: str | None = None
-    with propagate_attributes(user_id="user_e2e", session_id=session_id, metadata={"plan": "pro"}):
+    with propagate_attributes(
+        user_id="user_e2e",
+        session_id=session_id,
+        metadata={"plan": "pro"},
+        sandbox=SandboxRef(provider="e2b", id="sbx_e2e"),
+    ):
         # C2: agent root span.
         with start_span("support-agent", type="agent", agent_name="support"):
             agent_traceparent = get_traceparent()

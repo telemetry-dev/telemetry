@@ -39,6 +39,8 @@ export {
 export {
   propagateAttributes,
   type PropagatedAttributes,
+  sandboxAttributes,
+  type SandboxRef,
   SCOPE_NAME,
   TelemetrySpanProcessor,
   type TelemetrySpanProcessorOptions,
