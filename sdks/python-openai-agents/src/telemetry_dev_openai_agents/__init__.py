@@ -19,7 +19,7 @@ import telemetry_dev
 from agents.tracing import Span, Trace, TracingProcessor, get_current_span
 from opentelemetry import trace as otel_trace
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 __all__ = ["TelemetryDevProcessor", "__version__", "instrument_sandbox_client"]
 

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.9](https://github.com/telemetry-dev/telemetry/compare/python-openai-v0.2.8...python-openai-v0.2.9) (2026-12-01)
+
+
+### Features
+
+* **sdk:** record which sandbox each span ran in ([#239](https://github.com/telemetry-dev/telemetry/issues/239)) ([91bdc4c](https://github.com/telemetry-dev/telemetry/commit/91bdc4c43276be6d68d29e26b5d4bae2be083ca9))
+
 ## [0.2.8](https://github.com/telemetry-dev/telemetry/compare/python-openai-v0.2.7...python-openai-v0.2.8) (2026-11-26)
 
 

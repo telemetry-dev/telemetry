@@ -1828,7 +1828,7 @@ wheels = [
 
 [[package]]
 name = "telemetry-dev"
-version = "0.3.10"
+version = "0.3.11"
 source = { editable = "../python" }
 dependencies = [
     { name = "googleapis-common-protos" },
@@ -1859,7 +1859,7 @@ dev = [
 
 [[package]]
 name = "telemetry-dev-openai-agents"
-version = "0.1.0"
+version = "0.1.1"
 source = { editable = "." }
 dependencies = [
     { name = "openai-agents" },

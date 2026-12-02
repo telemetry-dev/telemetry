@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.1.3](https://github.com/telemetry-dev/telemetry/compare/openai-agents-v0.1.2...openai-agents-v0.1.3) (2026-12-01)
+
+
+### Features
+
+* **sdk:** record which sandbox each span ran in ([#239](https://github.com/telemetry-dev/telemetry/issues/239)) ([91bdc4c](https://github.com/telemetry-dev/telemetry/commit/91bdc4c43276be6d68d29e26b5d4bae2be083ca9))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @telemetry-dev/sdk bumped to 0.2.10
+
 ## [0.1.2](https://github.com/telemetry-dev/telemetry/compare/openai-agents-v0.1.1...openai-agents-v0.1.2) (2026-11-26)
 
 
