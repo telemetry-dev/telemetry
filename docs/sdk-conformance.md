@@ -172,13 +172,18 @@ Delivery: `flush()` returns `{ ok: true }` / `FlushResult(ok=True)`, or `ok: fal
 `not_initialized`, `disabled` (`enabled: false`), `no_api_key`, `invalid_options`, `shut_down`
 (a disabled client keeps its own reason after shutdown), or `export_failed` with the error of the
 last failed export since an export reached the ingest or during this flush; with `waitUntil`,
-TypeScript adds `pending: true`. In Python, when `timeout_s` runs out before traces, logs, and
+TypeScript adds `pending: true`. A failed export of a span or log exporter override since the
+previous flush, or another failure that no exporter of the SDK reported, fails only the next flush
+and reaches `onError` once; with `waitUntil`, or when shutdown takes it, it only reaches `onError`.
+A failed metric exporter or metric reader override is not observed. In Python, when `timeout_s` runs out before traces, logs, and
 metrics are all flushed, or a provider reports that it did not finish, the flush returns
-`export_failed` with a `TimeoutError` and skips the rest, whose data may still be sent. Without an API key, an enabled init, `TelemetrySpanProcessor`, or
-span exporter with no exporter override warns once per process on stderr, unless the log level is
+`export_failed` with a `TimeoutError` and skips the rest, whose data may still be sent. Without an
+API key, an enabled init, `TelemetrySpanProcessor`, span exporter with no exporter override, or
+standalone integration (`@telemetry-dev/ai-sdk`, `@telemetry-dev/tanstack-ai`) warns once per
+process on stderr, unless the log level is
 `error` or `silent`; `enabled: false` never warns. The first failed export of a series is one line
-that says what to check (the key for a 401, the network and the ingest URL for an unreachable
-ingest or a timeout). OTLP exports retry a 429, 502, 503, 504, or an unreachable ingest twice,
+that says what to check (the key for a 401 or a header value it cannot hold, the network and the
+ingest URL for an unreachable ingest or a timeout). OTLP exports retry a 429, 502, 503, 504, or an unreachable ingest twice,
 after 100 ms and 500 ms or the `Retry-After` delay, end at once when `Retry-After` is over 2 s, and
 stop at the export timeout.
 

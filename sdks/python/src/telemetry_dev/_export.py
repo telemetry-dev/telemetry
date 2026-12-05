@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import atexit
 import copy
+import inspect
 import json
 import logging
 import math
@@ -908,6 +909,45 @@ class ReportingSpanExporter(SpanExporter):
 
     def shutdown(self) -> None:
         self._inner.shutdown()
+
+
+class ObservedExporter:
+    """Wraps a span or log exporter that the application passed instead of this SDK's, so that a
+    flush sees its failed exports: OpenTelemetry's processors drop the result of an export.
+
+    on_failure receives each failed export. It is not a failure of the ingest, so it does not
+    start or end a series of ExportFailures: no export of this exporter says when exports reach
+    the ingest again.
+    """
+
+    def __init__(self, inner: Any, label: str, on_failure: Callable[[BaseException], None]) -> None:
+        self._inner = inner
+        self._label = label
+        self._on_failure = on_failure
+
+    def export(self, batch: Any) -> Any:
+        try:
+            result = self._inner.export(batch)
+        except BaseException as exc:
+            self._on_failure(exc)
+            raise
+        if result in (SpanExportResult.FAILURE, LogRecordExportResult.FAILURE):
+            self._on_failure(
+                RuntimeError(f"telemetry.dev {self._label} exporter override failed to export")
+            )
+        return result
+
+    def force_flush(self, timeout_millis: int = 30000) -> bool:
+        inner_flush = getattr(self._inner, "force_flush", None)
+        return inner_flush(timeout_millis) if inner_flush is not None else True
+
+    def shutdown(self, timeout_millis: float | None = None, **_kwargs: Any) -> None:
+        # A span exporter, and a log exporter of OpenTelemetry before 1.46, takes no deadline.
+        try:
+            accepts = "timeout_millis" in inspect.signature(self._inner.shutdown).parameters
+        except (TypeError, ValueError):  # a builtin or C-extension method has no signature
+            accepts = False
+        shutdown_within(self._inner, timeout_millis if accepts else None)
 
 
 class ReportingLogExporter(LogRecordExporter):

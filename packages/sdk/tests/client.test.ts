@@ -1,5 +1,11 @@
-import { ExportResultCode, loggingErrorHandler, setGlobalErrorHandler } from "@opentelemetry/core";
+import {
+  type ExportResult,
+  ExportResultCode,
+  loggingErrorHandler,
+  setGlobalErrorHandler,
+} from "@opentelemetry/core";
 import { diag, trace } from "@opentelemetry/api";
+import type { LogRecordExporter } from "@opentelemetry/sdk-logs";
 import { InMemorySpanExporter, type SpanExporter } from "@opentelemetry/sdk-trace-base";
 import { afterEach, expect, test, vi } from "vitest";
 
@@ -283,6 +289,87 @@ test("an exporter override enables the client without an api key", async () => {
   } finally {
     if (previous !== undefined) process.env.TELEMETRY_DEV_API_KEY = previous;
   }
+});
+
+const failingOnce = (error?: Error) => {
+  const state = { fail: true };
+  const exporter: SpanExporter & LogRecordExporter = {
+    export(_items: unknown[], callback: (result: ExportResult) => void) {
+      callback(
+        state.fail ? { code: ExportResultCode.FAILED, error } : { code: ExportResultCode.SUCCESS },
+      );
+    },
+    forceFlush: () => Promise.resolve(),
+    shutdown: () => Promise.resolve(),
+  };
+
+  return { state, exporter };
+};
+
+// Immediate mode exports when the span or the record ends, before the flush starts. A result with
+// no error gets one, which the batch processor's rejection then carries too.
+test.each([
+  ["batched", "trace", undefined],
+  ["immediate", "trace", new Error("override exporter down")],
+  ["immediate", "log", new Error("override exporter down")],
+  ["batched", "log", undefined],
+] as const)(
+  "a failed export of an exporter override fails only the next flush (%s %s)",
+  async (exportMode, signal, down) => {
+    vi.stubEnv("TELEMETRY_DEV_API_KEY", undefined);
+    const { state, exporter } = failingOnce(down);
+    const errors: Error[] = [];
+    const send = (name: string) => (signal === "trace" ? startSpan(name).end() : log(name));
+
+    try {
+      init(
+        { exportMode, logLevel: "silent", onError: (error) => errors.push(error) },
+        signal === "trace"
+          ? { spanExporter: exporter }
+          : { spanExporter: new InMemorySpanExporter(), logRecordExporter: exporter },
+      );
+      send("refused");
+      await new Promise((resolve) => setTimeout(resolve));
+      const error = down ?? new Error(`telemetry.dev ${signal} exporter override failed to export`);
+      await expect(flush()).resolves.toEqual({ ok: false, reason: "export_failed", error });
+      expect(errors).toEqual([error]);
+
+      // No ingest can tell this SDK that exports pass again: the next flush stands on its own.
+      state.fail = false;
+      send("delivered");
+      await expect(flush()).resolves.toEqual({ ok: true });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  },
+);
+
+test("a flush reports a failure of an override next to a refusal the ingest exporter reported", async () => {
+  const down = new Error("override exporter down");
+  const { exporter } = failingOnce(down);
+  const errors: Error[] = [];
+  init(
+    {
+      apiKey: "td_live_test",
+      baseUrl: "https://ingest.test",
+      exportMode: "batched",
+      logLevel: "silent",
+      onError: (error) => errors.push(error),
+      fetch: async () => new Response(null, { status: 400 }),
+    },
+    { spanExporter: exporter },
+  );
+
+  startSpan("span").end();
+  log("refused");
+  const result = await flush();
+  // Each failure once: the refusal from the log exporter, and the override's failure.
+  expect(errors).toHaveLength(2);
+  expect(errors).toContain(down);
+  const refusal = errors.find((error) => error !== down);
+  expect(refusal).toMatchObject({ status: 400 });
+  // The ingest's refusal stands until an export passes, so it is the result.
+  expect(result).toEqual({ ok: false, reason: "export_failed", error: refusal });
 });
 
 test("double init replaces the previous client", async () => {

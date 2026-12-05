@@ -37,7 +37,8 @@ export interface ExportFailures {
   /**
    * Marks a point, such as the start of a flush. The returned function gives the last failed
    * export since that point, which an export of another signal that reaches the ingest later does
-   * not clear. Optional, so that an implementation written before it still type-checks.
+   * not clear. Optional, so that an implementation written before it still type-checks; without
+   * it, a flush reports `failure` instead.
    */
   since?(): () => Error | undefined;
   /**

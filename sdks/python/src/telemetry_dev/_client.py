@@ -8,7 +8,7 @@ import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from opentelemetry import trace
 from opentelemetry._logs import Logger as OtelLogger
@@ -50,6 +50,7 @@ from ._export import (
     DEFAULT_MAX_QUEUE_BYTES,
     ExportFailures,
     ExportQueueBudget,
+    ObservedExporter,
     ReportingLogExporter,
     ReportingSpanExporter,
     after_export,
@@ -187,6 +188,10 @@ class Client:
         self._meter_provider: MeterProvider | None = None
         self._output_chunks: OutputChunkAggregation | None = None
         self.export_failures: ExportFailures = ExportFailures(on_error)
+        # The last failed export of an exporter override since the previous flush or shutdown,
+        # which takes it.
+        self._override_lock = ProcessLock(threading.Lock)
+        self._override_failure: BaseException | None = None
 
         if not enabled:
             return
@@ -254,6 +259,12 @@ class Client:
                 failures,
                 on_error,
             )
+        else:
+            # ObservedExporter wraps both kinds of exporter, so it subclasses neither base; it has
+            # the export, force_flush, and shutdown that the processors call.
+            span_exporter = cast(
+                SpanExporter, ObservedExporter(span_exporter, "trace", self._override_failed)
+            )
         if span_filter is None and register_global:
             span_filter = _default_scope_filter
         self.processor = StampingSpanProcessor(
@@ -279,6 +290,10 @@ class Client:
                 failures,
                 on_error,
             )
+        elif log_exporter is not None:
+            log_exporter = cast(
+                LogRecordExporter, ObservedExporter(log_exporter, "log", self._override_failed)
+            )
         if log_exporter is not None:
             self._logger_provider = LoggerProvider(resource=resource, shutdown_on_exit=False)
             if export_mode == "immediate":
@@ -303,6 +318,15 @@ class Client:
 
     def report(self, message: str, exc: BaseException) -> None:
         report_error(self.on_error, message, exc)
+
+    def _override_failed(self, exc: BaseException) -> None:
+        with self._override_lock():
+            self._override_failure = exc
+
+    def _take_override_failure(self) -> BaseException | None:
+        with self._override_lock():
+            exc, self._override_failure = self._override_failure, None
+        return exc
 
     def serialize(self, value: Any, key: str, *, keep_end: bool = False) -> str | None:
         return serialize_content(
@@ -350,7 +374,14 @@ class Client:
             except BaseException as exc:
                 self.report("flush failed", exc)
                 flush_error = exc
-        failure = flush_error or (failed_since and failed_since()) or failures.failure
+        # A failed export of an exporter override fails this flush only: no export of it says
+        # when exports reach the ingest again.
+        failed_override = self._take_override_failure()
+        if failed_override is not None:
+            self.report("exporter override failed", failed_override)
+        failure = (
+            flush_error or (failed_since and failed_since()) or failed_override or failures.failure
+        )
         if failure is not None:
             return FlushResult(ok=False, reason="export_failed", error=failure)
         return FlushResult(ok=True)
@@ -386,6 +417,9 @@ class Client:
                 self._meter_provider.shutdown(timeout_millis=timeout_millis)
         except BaseException as exc:
             self.report("shutdown failed", exc)
+        failed_override = self._take_override_failure()
+        if failed_override is not None:
+            self.report("exporter override failed", failed_override)
 
 
 def init(

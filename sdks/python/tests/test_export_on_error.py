@@ -15,7 +15,7 @@ import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 import requests
@@ -583,6 +583,82 @@ def test_an_ingest_that_does_not_answer_in_time_is_not_reported_as_unreached() -
         result = telemetry_dev.flush()
     assert str(result.error).startswith("telemetry.dev trace export failed (")
     assert "timed out" in str(result.error)
+
+
+# Immediate mode exports when the span ends, before the flush starts.
+@pytest.mark.parametrize("export_mode", ["batched", "immediate"])
+def test_a_failed_export_of_an_exporter_override_fails_only_the_next_flush(
+    monkeypatch: pytest.MonkeyPatch, export_mode: Literal["batched", "immediate"]
+) -> None:
+    monkeypatch.delenv("TELEMETRY_DEV_API_KEY", raising=False)
+    errors: list[BaseException] = []
+    spans = FakeSpanExporter(SpanExportResult.FAILURE)
+    telemetry_dev.init(
+        log_level="silent",
+        disable_atexit=True,
+        on_error=errors.append,
+        span_exporter=spans,
+        export_mode=export_mode,
+    )
+    telemetry_dev.start_span("refused").end()
+    result = telemetry_dev.flush()
+    assert (result.ok, result.reason, str(result.error)) == (
+        False,
+        "export_failed",
+        "telemetry.dev trace exporter override failed to export",
+    )
+    assert errors == [result.error]
+
+    # No ingest can tell this SDK that exports pass again: the next flush stands on its own.
+    spans._outcome = SpanExportResult.SUCCESS
+    telemetry_dev.start_span("delivered").end()
+    assert telemetry_dev.flush().ok
+    telemetry_dev.shutdown()
+
+
+def test_shutdown_reports_a_failed_final_export_of_an_exporter_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("TELEMETRY_DEV_API_KEY", raising=False)
+    errors: list[BaseException] = []
+    telemetry_dev.init(
+        log_level="silent",
+        disable_atexit=True,
+        on_error=errors.append,
+        span_exporter=FakeSpanExporter(SpanExportResult.FAILURE),
+    )
+    # Batched: the span waits in the queue, so shutdown makes the export.
+    telemetry_dev.start_span("queued").end()
+    telemetry_dev.shutdown()
+    assert [str(error) for error in errors] == [
+        "telemetry.dev trace exporter override failed to export"
+    ]
+
+
+def test_a_flush_reports_a_failure_of_an_override_next_to_a_refusal_of_the_ingest() -> None:
+    errors: list[BaseException] = []
+    with otlp_capture_server() as ingest:
+        ingest.path_status["/v1/logs"] = 400
+        telemetry_dev.init(
+            api_key="td_live_test",
+            base_url=ingest.url,
+            log_level="silent",
+            disable_atexit=True,
+            on_error=errors.append,
+            span_exporter=FakeSpanExporter(SpanExportResult.FAILURE),
+            metric_reader=InMemoryMetricReader(),
+        )
+        telemetry_dev.start_span("span").end()
+        telemetry_dev.log("refused")
+        result = telemetry_dev.flush()
+        telemetry_dev.shutdown()
+    # Each failure once: the refusal from the log exporter, and the override's failure.
+    assert sorted(str(error) for error in errors) == [
+        "telemetry.dev log ingest failed: 400",
+        "telemetry.dev trace exporter override failed to export",
+    ]
+    # The ingest's refusal stands until an export passes, so it is the result.
+    assert (result.ok, str(result.error)) == (False, "telemetry.dev log ingest failed: 400")
 
 
 @pytest.mark.parametrize(

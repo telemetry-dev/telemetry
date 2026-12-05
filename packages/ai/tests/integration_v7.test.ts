@@ -393,12 +393,17 @@ test.each([true, false])(
   },
 );
 
-test("no apiKey is a complete no-op (transport never invoked)", async () => {
+test("no apiKey is a complete no-op that warns once (transport never invoked)", async () => {
   vi.stubEnv("TELEMETRY_DEV_API_KEY", undefined);
+  const warned = vi.spyOn(console, "warn").mockImplementation(() => {});
+  // A fresh module, so that no earlier test has spent the warning of the process.
+  vi.resetModules();
+  const { telemetryDev } = await import("../src/index.ts");
 
   try {
     let calls = 0;
 
+    telemetryDev();
     const integ = telemetryDev({
       environment: "test",
       serviceName: "svc",
@@ -435,7 +440,14 @@ test("no apiKey is a complete no-op (transport never invoked)", async () => {
     });
 
     expect(calls).toBe(0);
+    expect(warned.mock.calls).toEqual([
+      [
+        "[telemetry.dev]",
+        'telemetry is off: no API key. Set TELEMETRY_DEV_API_KEY or pass apiKey. Use the integration and its wrappers only when telemetry is on, or call setLogLevel("error") from @telemetry-dev/ai-sdk before you create them, and after any init(), to hide this message.',
+      ],
+    ]);
   } finally {
+    warned.mockRestore();
     vi.unstubAllEnvs();
   }
 });

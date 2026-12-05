@@ -1,6 +1,10 @@
 import { context as apiContext, propagation, trace, type Tracer } from "@opentelemetry/api";
 import type { Logger } from "@opentelemetry/api-logs";
-import { W3CTraceContextPropagator } from "@opentelemetry/core";
+import {
+  type ExportResult,
+  ExportResultCode,
+  W3CTraceContextPropagator,
+} from "@opentelemetry/core";
 import { resourceFromAttributes } from "@opentelemetry/resources";
 import {
   BatchLogRecordProcessor,
@@ -229,8 +233,24 @@ function initInner(options?: TelemetryOptions, overrides?: ClientOverrides): Tel
   });
 
   // A failed flush repeats the failure of its export, so the flush and the exporters share one
-  // failure state.
-  const failures = createExportFailures(config.onError);
+  // failure state. `reported` holds the failures that the exporters reported, which a flush does
+  // not report again.
+  const reported = new WeakSet<object>();
+  const shared = createExportFailures(config.onError);
+  const failures: ExportFailures = {
+    report(cause) {
+      if (typeof cause === "object" && cause !== null) reported.add(cause);
+      shared.report(cause);
+    },
+    clear: () => shared.clear(),
+    since: shared.since?.bind(shared),
+    get rejected() {
+      return shared.rejected;
+    },
+    get failure() {
+      return shared.failure;
+    },
+  };
   const transport: Transport = {
     fetchImpl: config.fetchImpl,
     onError: config.onError,
@@ -239,9 +259,17 @@ function initInner(options?: TelemetryOptions, overrides?: ClientOverrides): Tel
   };
   const headers = config.apiKey ? otlpHeaders(config.apiKey, config.sdkName) : undefined;
 
-  const spanExporter =
-    overrides?.spanExporter ??
-    createTraceExporter({ url: `${config.baseUrl}/v1/traces`, headers: headers! }, transport);
+  // The last failed export of a span or log exporter override since the previous flush or
+  // shutdown, which takes it. It is not a failure of the ingest, so it starts no series.
+  let overrideFailure: Error | undefined;
+  const overrideFailed = (error: Error) => {
+    reported.add(error);
+    overrideFailure = error;
+  };
+
+  const spanExporter = overrides?.spanExporter
+    ? observed(overrides.spanExporter, "trace", overrideFailed)
+    : createTraceExporter({ url: `${config.baseUrl}/v1/traces`, headers: headers! }, transport);
 
   const metricExporter =
     overrides?.metricExporter ??
@@ -310,11 +338,11 @@ function initInner(options?: TelemetryOptions, overrides?: ClientOverrides): Tel
     }
   }
 
-  const logExporter =
-    overrides?.logRecordExporter ??
-    (headers
+  const logExporter = overrides?.logRecordExporter
+    ? observed(overrides.logRecordExporter, "log", overrideFailed)
+    : headers
       ? createLogExporter({ url: `${config.baseUrl}/v1/logs`, headers }, transport)
-      : undefined);
+      : undefined;
 
   // Lazy: the log pipeline only exists once log() is first called.
   let logs: { logger: Logger; forceFlush(): Promise<void>; shutdown(): Promise<void> } | undefined;
@@ -346,27 +374,46 @@ function initInner(options?: TelemetryOptions, overrides?: ClientOverrides): Tel
 
   let torn = false;
 
-  const collect = (op: "forceFlush" | "shutdown"): Promise<void> => {
+  /**
+   * Runs `op` on each provider. Resolves to a failure that no exporter of this SDK reported, such
+   * as a processor timeout or a failed export of an exporter override since the previous flush,
+   * after reporting it. It fails this flush only: only this SDK's exporters learn when an export
+   * reaches the ingest again.
+   */
+  const collect = (op: "forceFlush" | "shutdown"): Promise<Error | undefined> => {
     const parts: Promise<void>[] = [provider[op]()];
 
     if (logs) parts.push(logs[op]());
 
     if (metrics) parts.push(metrics[op]());
 
-    const failedSince = failures.since?.();
+    // Every provider settles before the flush does, also after another one rejected.
+    return Promise.allSettled(parts).then((results) => {
+      // OpenTelemetry's providers reject with the errors of their processors, one or an array.
+      const errors = results.flatMap((result): unknown[] => {
+        if (result.status === "fulfilled") return [];
 
-    return Promise.all(parts)
-      .then(() => undefined)
-      .catch((error: unknown) => {
-        // The exporters report their own failures; OpenTelemetry's providers reject with them
-        // again, as an array of errors, or wrapped in a plain Error without the status.
-        if (failedSince?.()) return;
-        failures.report(Array.isArray(error) ? error[0] : error);
+        return Array.isArray(result.reason) ? result.reason : [result.reason];
       });
+      const index = errors.findIndex(
+        (cause) => !(typeof cause === "object" && cause !== null && reported.has(cause)),
+      );
+
+      const override = overrideFailure;
+      overrideFailure = undefined;
+      if (override) reportError(config.onError, override);
+
+      if (index === -1) return override;
+      const cause = errors[index];
+      const failure = cause instanceof Error ? cause : new Error(String(cause));
+      reportError(config.onError, failure);
+
+      return failure;
+    });
   };
 
   /** Hands the export to `waitUntil`, or awaits it; resolves to whether it is still running. */
-  const handoff = (p: Promise<void>): Promise<boolean> => {
+  const handoff = (p: Promise<unknown>): Promise<boolean> => {
     if (config.waitUntil) {
       try {
         config.waitUntil(p);
@@ -395,8 +442,13 @@ function initInner(options?: TelemetryOptions, overrides?: ClientOverrides): Tel
     flush: () => {
       if (torn) return Promise.resolve({ ok: false, reason: "shut_down" });
       const failedSince = failures.since?.();
+      const collected = collect("forceFlush");
 
-      return handoff(collect("forceFlush")).then((pending) => outcome(pending, failedSince?.()));
+      return handoff(collected).then((pending) =>
+        pending
+          ? outcome(true, failedSince?.())
+          : collected.then((failure) => outcome(false, failedSince?.() ?? failure)),
+      );
     },
     shutdown: () => {
       if (torn) return Promise.resolve();
@@ -417,4 +469,42 @@ function initInner(options?: TelemetryOptions, overrides?: ClientOverrides): Tel
   activeClient = handle;
 
   return handle;
+}
+
+interface Exporter<T> {
+  export(items: T[], resultCallback: (result: ExportResult) => void): void;
+  shutdown(): Promise<void>;
+  forceFlush?(): Promise<void>;
+}
+
+/**
+ * Wraps an exporter that the application passed instead of this SDK's, so that a flush sees its
+ * failed exports: OpenTelemetry's simple processors drop the result of an export. A failed result
+ * always carries the error given to `onFailure`, so a processor that rejects with it rejects with
+ * the same object.
+ */
+function observed<T>(
+  exporter: Exporter<T>,
+  label: string,
+  onFailure: (error: Error) => void,
+): Required<Exporter<T>> {
+  return {
+    export(items, resultCallback) {
+      try {
+        exporter.export(items, (result) => {
+          if (result.code === ExportResultCode.SUCCESS) return resultCallback(result);
+          const error =
+            result.error ?? new Error(`telemetry.dev ${label} exporter override failed to export`);
+          onFailure(error);
+          resultCallback({ ...result, error });
+        });
+      } catch (thrown) {
+        const error = thrown instanceof Error ? thrown : new Error(String(thrown));
+        onFailure(error);
+        throw error;
+      }
+    },
+    shutdown: () => exporter.shutdown(),
+    forceFlush: () => exporter.forceFlush?.() ?? Promise.resolve(),
+  };
 }

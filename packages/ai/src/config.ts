@@ -1,4 +1,5 @@
 import type { Sampler } from "@opentelemetry/sdk-trace-base";
+import { warnMissingApiKey } from "@telemetry-dev/otel";
 
 export type TelemetryError =
   | Error
@@ -12,7 +13,7 @@ export type TelemetryError =
   | TelemetryError[];
 
 export interface TelemetryDevOptions {
-  /** telemetry.dev ingest key (`td_live_…`). Falls back to `TELEMETRY_DEV_API_KEY`. When absent the integration is a no-op. */
+  /** telemetry.dev ingest key (`td_live_…`). Falls back to `TELEMETRY_DEV_API_KEY`. When absent the integration is a no-op that warns once per process. */
   apiKey?: string;
   /** Base URL. Falls back to `TELEMETRY_DEV_BASE_URL`, then `https://api.telemetry.dev`. */
   baseUrl?: string;
@@ -53,6 +54,9 @@ export interface ResolvedConfig {
 
 const DEFAULT_BASE_URL = "https://api.telemetry.dev";
 
+const MISSING_KEY_ADVICE =
+  'Use the integration and its wrappers only when telemetry is on, or call setLogLevel("error") from @telemetry-dev/ai-sdk before you create them, and after any init(), to hide this message.';
+
 export function resolveConfig(options: TelemetryDevOptions = {}): ResolvedConfig {
   const env = globalThis.process?.env ?? {};
 
@@ -61,8 +65,13 @@ export function resolveConfig(options: TelemetryDevOptions = {}): ResolvedConfig
     "",
   );
 
+  const apiKey = options.apiKey ?? env.TELEMETRY_DEV_API_KEY;
+
+  // Every entry point is a no-op without a key.
+  if (!apiKey) warnMissingApiKey(MISSING_KEY_ADVICE);
+
   return {
-    apiKey: options.apiKey ?? env.TELEMETRY_DEV_API_KEY,
+    apiKey,
     baseUrl,
     environment: options.environment ?? env.TELEMETRY_DEV_ENVIRONMENT ?? "production",
     serviceName: options.serviceName ?? env.OTEL_SERVICE_NAME ?? "unknown_service",
