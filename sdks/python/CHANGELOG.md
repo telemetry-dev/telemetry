@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.12](https://github.com/telemetry-dev/telemetry/compare/python-v0.3.11...python-v0.3.12) (2026-12-05)
+
+
+### Features
+
+* **sdk:** report delivery from flush and warn once without an api key ([#243](https://github.com/telemetry-dev/telemetry/issues/243)) ([d20d772](https://github.com/telemetry-dev/telemetry/commit/d20d77248efce3c2c3482889619b3d565eca3272))
+
 ## [0.3.11](https://github.com/telemetry-dev/telemetry/compare/python-v0.3.10...python-v0.3.11) (2026-12-01)
 
 

@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.2.6](https://github.com/telemetry-dev/telemetry/compare/tanstack-ai-v0.2.5...tanstack-ai-v0.2.6) (2026-12-05)
+
+
+### Features
+
+* **sdk:** report delivery from flush and warn once without an api key ([#243](https://github.com/telemetry-dev/telemetry/issues/243)) ([d20d772](https://github.com/telemetry-dev/telemetry/commit/d20d77248efce3c2c3482889619b3d565eca3272))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @telemetry-dev/otel bumped to 0.2.6
+
 ## [0.2.5](https://github.com/telemetry-dev/telemetry/compare/tanstack-ai-v0.2.4...tanstack-ai-v0.2.5) (2026-12-01)
 
 
