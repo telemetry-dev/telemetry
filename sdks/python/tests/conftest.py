@@ -33,6 +33,8 @@ ENV_VARS = (
 def isolate_sdk(monkeypatch: pytest.MonkeyPatch) -> Generator[None]:
     for var in ENV_VARS:
         monkeypatch.delenv(var, raising=False)
+    # Each test sees the missing-key warning as if first in the process.
+    monkeypatch.setattr("telemetry_dev._config._warned_missing_api_key", False)
     yield
     telemetry_dev.shutdown()
 

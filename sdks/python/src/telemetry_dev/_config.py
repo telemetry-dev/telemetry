@@ -69,16 +69,44 @@ def configure_logger(log_level: LogLevelOption) -> None:
         logger.addHandler(handler)
 
 
+_warned_missing_api_key = False
+
+
+def warn_missing_api_key(
+    advice: str = "Pass enabled=False to turn telemetry off without this message.",
+) -> None:
+    """Warn, once per process, that telemetry is off because no API key was found. init(), the
+    TelemetrySpanProcessor, and the exporter share the flag: a serverless handler can call init()
+    on each request. ``enabled=False`` turns telemetry off without the warning."""
+    global _warned_missing_api_key
+    if _warned_missing_api_key or not logger.isEnabledFor(logging.WARNING):
+        return
+    _warned_missing_api_key = True
+    # A log record, not warnings.warn, which `pytest -W error` turns into an exception.
+    logger.warning(
+        "telemetry-dev: telemetry is off: no API key. Set TELEMETRY_DEV_API_KEY or pass "
+        "api_key. %s",
+        advice,
+    )
+
+
 def report_error(
     on_error: Callable[[BaseException], None] | None,
     message: str,
     exc: BaseException,
+    *,
+    traceback_shown: bool = True,
 ) -> None:
-    """Route an internal SDK error to the on_error hook + leveled logger; never raises."""
+    """Route an internal SDK error to the on_error hook + leveled logger; never raises.
+    ``traceback_shown=False`` logs only ``message``, for an expected failure whose traceback says
+    nothing."""
     # Snapshot before callbacks can re-raise exc and attach application exception chains.
     if logger.isEnabledFor(logging.ERROR):
-        trace = "".join(traceback.format_exception(exc)).rstrip()
-        logger.error("telemetry-dev: %s\n%s", message, trace)
+        if traceback_shown:
+            trace = "".join(traceback.format_exception(exc)).rstrip()
+            logger.error("telemetry-dev: %s\n%s", message, trace)
+        else:
+            logger.error("telemetry-dev: %s", message)
     if on_error is not None:
         try:
             on_error(exc)

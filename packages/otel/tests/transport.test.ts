@@ -206,6 +206,8 @@ const PROTOBUF = { "content-type": "application/x-protobuf" };
 const NO_TELEMETRY = "This API key cannot send telemetry. Create a key with Send telemetry access.";
 // Over 127 bytes, so that its length takes two bytes.
 const LONG_MESSAGE = `API key was not accepted. ${"x".repeat(120)}`;
+const CHECK_KEY =
+  "Check TELEMETRY_DEV_API_KEY or apiKey: the key may be mistyped, revoked, or for another server.";
 
 test.each([
   {
@@ -220,6 +222,7 @@ test.each([
     response: () =>
       new Response(protobufStatus(16, LONG_MESSAGE), { status: 401, headers: PROTOBUF }),
     message: `telemetry.dev trace ingest failed: 401 ${LONG_MESSAGE}`,
+    line: `telemetry.dev trace ingest failed: 401 ${LONG_MESSAGE}. ${CHECK_KEY}`,
     rejected: 401,
   },
   {
@@ -246,6 +249,7 @@ test.each([
     response: () =>
       Response.json({ code: 16, message: "API key was not accepted" }, { status: 401 }),
     message: "telemetry.dev trace ingest failed: 401 API key was not accepted",
+    line: `telemetry.dev trace ingest failed: 401 API key was not accepted. ${CHECK_KEY}`,
     rejected: 401,
   },
   {
@@ -256,7 +260,35 @@ test.each([
     message: "telemetry.dev trace ingest failed: 400",
     rejected: undefined,
   },
-])("$name reports the message of the ingest", async ({ response, message, rejected }) => {
+  {
+    name: "an ingest that cannot be reached",
+    response: (): Response => {
+      throw new TypeError("fetch failed", { cause: new Error("connect ECONNREFUSED") });
+    },
+    message: "fetch failed",
+    line: "telemetry.dev export failed: fetch failed (connect ECONNREFUSED). Check the network and the ingest URL (TELEMETRY_DEV_BASE_URL or baseUrl).",
+    rejected: undefined,
+  },
+  {
+    name: "a timeout of a custom fetch",
+    response: (): Response => {
+      throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
+    },
+    message: "The operation was aborted due to timeout",
+    // Not the export timeout of this SDK: exportTimeoutMillis does not help.
+    line: "telemetry.dev export failed: The operation was aborted due to timeout. Check the network and the ingest URL (TELEMETRY_DEV_BASE_URL or baseUrl).",
+    rejected: undefined,
+  },
+  {
+    name: "a bug after the response, such as a custom fetch that returns no headers",
+    response: () => ({}) as Response,
+    message: "Cannot read properties of undefined (reading 'get')",
+    // The error itself, with its stack: it is not a network failure.
+    line: null,
+    rejected: undefined,
+  },
+])("$name reports the message of the ingest", async ({ response, message, line, rejected }) => {
+  const logged = vi.spyOn(console, "error").mockImplementation(() => {});
   const errors: Error[] = [];
   const failures = createExportFailures((error) => errors.push(error));
   let reached = false;
@@ -270,11 +302,44 @@ test.each([
   expect(await exportSpans(exporter, makeSpans(1))).toBe(ExportResultCode.FAILED);
   expect(errors.map((error) => error.message)).toEqual([message]);
   expect(failures.rejected?.status).toBe(rejected);
+  expect(failures.failure).toBe(errors[0]);
+  // A refusal or an unreached ingest logs one line with what to do; another error keeps its stack.
+  expect(logged.mock.calls).toEqual([
+    ["[telemetry.dev]", line === null ? errors[0] : (line ?? message)],
+  ]);
 
   // An export that reaches the ingest ends the rejection.
   reached = true;
   expect(await exportSpans(exporter, makeSpans(1))).toBe(ExportResultCode.SUCCESS);
   expect(failures.rejected).toBeUndefined();
+  expect(failures.failure).toBeUndefined();
+  logged.mockRestore();
+});
+
+test("an API key that is not a valid header value is not reported as an unreached ingest", async () => {
+  const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+  const errors: Error[] = [];
+  const failures = createExportFailures((error) => errors.push(error));
+  const exporter = createTraceExporter(
+    // Headers trims a final newline; a control character inside the value fails.
+    { url: "https://ingest.example/v1/traces", headers: otlpHeaders("td_live_secret\u0000") },
+    { fetchImpl: () => Promise.reject(new Error("not reached")), failures },
+  );
+
+  expect(await exportSpans(exporter, makeSpans(1))).toBe(ExportResultCode.FAILED);
+  expect(errors).toHaveLength(1);
+  // One line with what to check, no network advice, and never the key.
+  expect(logged.mock.calls).toEqual([
+    [
+      "[telemetry.dev]",
+      "telemetry.dev export failed (TypeError). Check TELEMETRY_DEV_API_KEY or apiKey for a line break, a control character, or a character pasted by mistake, such as a zero-width space.",
+    ],
+  ]);
+  expect(failures.failure).toBe(errors[0]);
+  expect(JSON.stringify([errors[0]!.message, String(errors[0]!.cause)])).not.toContain(
+    "td_live_secret",
+  );
+  logged.mockRestore();
 });
 
 describe("retry-after", () => {

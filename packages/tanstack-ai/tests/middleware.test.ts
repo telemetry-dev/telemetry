@@ -543,9 +543,13 @@ test("onAbort closes everything as cancelled", async () => {
   expect(tool.attributes["error.type"]).toBe("cancelled");
 });
 
-test("no apiKey makes chat and generation hooks a complete no-op (transport never invoked)", async () => {
+test("no apiKey makes chat and generation hooks a complete no-op that warns once", async () => {
   // The middleware falls back to this variable, which a developer's shell can export.
   vi.stubEnv("TELEMETRY_DEV_API_KEY", undefined);
+  const warned = vi.spyOn(console, "warn").mockImplementation(() => {});
+  // A fresh module, so that no earlier test has spent the warning of the process.
+  vi.resetModules();
+  const { telemetryDev } = await import("../src/index.ts");
 
   try {
     let calls = 0;
@@ -587,7 +591,15 @@ test("no apiKey makes chat and generation hooks a complete no-op (transport neve
 
     expect(result).toMatchObject({ id: "e1" });
     expect(calls).toBe(0);
+    // The chat and generation parts each read the key: one warning.
+    expect(warned.mock.calls).toEqual([
+      [
+        "[telemetry.dev]",
+        'telemetry is off: no API key. Set TELEMETRY_DEV_API_KEY or pass apiKey. Add the middleware only when telemetry is on, or call setLogLevel("error") from @telemetry-dev/tanstack-ai before you create it, and after any init(), to hide this message.',
+      ],
+    ]);
   } finally {
+    warned.mockRestore();
     vi.unstubAllEnvs();
   }
 });

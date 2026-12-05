@@ -87,12 +87,12 @@ If a results stream is never consumed or cancelled, that retrieval span cannot b
 
 ## Environment
 
-| Variable                    | Required | Default                     | Notes                                                                   |
-| --------------------------- | -------- | --------------------------- | ----------------------------------------------------------------------- |
-| `TELEMETRY_DEV_API_KEY`     | yes      | —                           | Ingest key (`td_live_…`). No key ⇒ the integration is a complete no-op. |
-| `TELEMETRY_DEV_BASE_URL`    | no       | `https://api.telemetry.dev` | Trailing slashes are stripped.                                          |
-| `TELEMETRY_DEV_ENVIRONMENT` | no       | `production`                | Environment label on every trace.                                       |
-| `OTEL_SERVICE_NAME`         | no       | `unknown_service`           | Service name on every trace.                                            |
+| Variable                    | Required | Default                     | Notes                                                                                                                                                                                                                                       |
+| --------------------------- | -------- | --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `TELEMETRY_DEV_API_KEY`     | yes      | —                           | Ingest key (`td_live_…`). No key ⇒ the integration is a complete no-op and warns once per process; `setLogLevel("error")` from `@telemetry-dev/ai-sdk`, called after any `init()` and before you create the integration, hides the warning. |
+| `TELEMETRY_DEV_BASE_URL`    | no       | `https://api.telemetry.dev` | Trailing slashes are stripped.                                                                                                                                                                                                              |
+| `TELEMETRY_DEV_ENVIRONMENT` | no       | `production`                | Environment label on every trace.                                                                                                                                                                                                           |
+| `OTEL_SERVICE_NAME`         | no       | `unknown_service`           | Service name on every trace.                                                                                                                                                                                                                |
 
 All four are also settable via `telemetryDev({ apiKey, baseUrl, environment, serviceName })`, which
 takes precedence over the environment.

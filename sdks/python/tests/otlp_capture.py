@@ -49,7 +49,7 @@ class CaptureServer:
     post_delay: float = 0
     # The location header of GET replies, for a redirect status.
     location: str | None = None
-    # The Retry-After header of GET replies.
+    # The Retry-After header of GET replies and of POST replies with an error status.
     retry_after: str | None = None
 
     def requests_for(self, path: str) -> list[CapturedRequest]:
@@ -95,6 +95,8 @@ def otlp_capture_server() -> Generator[CaptureServer]:
                 "content-type", capture.error_type if status >= 400 else "application/x-protobuf"
             )
             self.send_header("content-length", str(len(body)))
+            if status >= 400 and capture.retry_after is not None:
+                self.send_header("retry-after", capture.retry_after)
             self.end_headers()
             self.wfile.write(body)
 

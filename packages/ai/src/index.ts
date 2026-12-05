@@ -18,4 +18,6 @@ export {
 
 export type { TelemetryDevOptions } from "./config.ts";
 
+export { setLogLevel } from "@telemetry-dev/otel";
+
 export type { TelemetryDevEvent } from "./shared.ts";

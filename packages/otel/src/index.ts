@@ -33,7 +33,7 @@ export {
   withContext,
 } from "./context.ts";
 
-export { diag, reportError, setLogLevel } from "./debug.ts";
+export { diag, reportError, setLogLevel, warnMissingApiKey } from "./debug.ts";
 
 export { errorTypeOf } from "./errors.ts";
 

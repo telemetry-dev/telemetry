@@ -1,16 +1,93 @@
 from __future__ import annotations
 
 import math
+import time
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from opentelemetry import trace
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.util._once import Once
 
 import telemetry_dev
+from telemetry_dev import TelemetrySpanProcessor
 from tests.conftest import MakeClient
+
+_NO_KEY_WARNING = (
+    "telemetry-dev: telemetry is off: no API key. Set TELEMETRY_DEV_API_KEY or pass api_key. "
+    "Pass enabled=False to turn telemetry off without this message."
+)
+
+
+def test_a_missing_api_key_disables_the_client_and_warns_once_per_process(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Nor shut down a client: flush() then says shut_down.
+    monkeypatch.setattr("telemetry_dev._client._shut_down_reason", None)
+
+    def warnings() -> list[str]:
+        return [r.getMessage() for r in caplog.records if "no API key" in r.getMessage()]
+
+    assert telemetry_dev.flush() == telemetry_dev.FlushResult(ok=False, reason="not_initialized")
+    # Turned off on purpose, sent elsewhere, or silenced: no warning, and none spent.
+    telemetry_dev.init(enabled=False, disable_atexit=True)
+    assert telemetry_dev.flush() == telemetry_dev.FlushResult(ok=False, reason="disabled")
+    telemetry_dev.init(span_exporter=InMemorySpanExporter(), disable_atexit=True)
+    telemetry_dev.init(log_level="silent", disable_atexit=True)
+    telemetry_dev.init(session_mode=cast(Any, "bad"), disable_atexit=True)
+    assert telemetry_dev.flush() == telemetry_dev.FlushResult(ok=False, reason="invalid_options")
+    assert warnings() == []
+
+    client = telemetry_dev.init(disable_atexit=True)
+    assert client.enabled is False
+    assert telemetry_dev.flush() == telemetry_dev.FlushResult(ok=False, reason="no_api_key")
+    # A handler that calls init() on each request, and a processor of the same process.
+    telemetry_dev.init(disable_atexit=True)
+    TelemetrySpanProcessor()
+    assert warnings() == [_NO_KEY_WARNING]
+    # As in TS, a disabled client keeps its reason after shutdown().
+    telemetry_dev.shutdown()
+    assert telemetry_dev.flush() == telemetry_dev.FlushResult(ok=False, reason="no_api_key")
+
+
+def test_a_flush_that_raises_is_an_export_failure(
+    make: MakeClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = make()
+    failure = RuntimeError("force_flush failed")
+
+    def raise_failure(*_args: object, **_kwargs: object) -> bool:
+        raise failure
+
+    monkeypatch.setattr(env.client._tracer_provider, "force_flush", raise_failure)
+    assert telemetry_dev.flush() == telemetry_dev.FlushResult(
+        ok=False, reason="export_failed", error=failure
+    )
+
+
+def test_a_flush_that_runs_out_of_time_is_not_a_success(
+    make: MakeClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = make()
+
+    def out_of_time(*_args: object) -> bool:
+        return False
+
+    monkeypatch.setattr(env.client._tracer_provider, "force_flush", out_of_time)
+    result = telemetry_dev.flush(timeout_s=1)
+    assert result.reason == "export_failed" and isinstance(result.error, TimeoutError)
+
+    # Each provider finishes within its own timeout, and together they take longer.
+    def slow(*_args: object, **_kwargs: object) -> bool:
+        time.sleep(0.15)
+        return True
+
+    for provider in (env.client._tracer_provider, env.client._logger_provider):
+        monkeypatch.setattr(provider, "force_flush", slow)
+    result = telemetry_dev.flush(timeout_s=0.2)
+    assert result.reason == "export_failed" and isinstance(result.error, TimeoutError)
 
 
 def test_enabled_false_kill_switch_beats_exporter_seams(make: MakeClient) -> None:
@@ -144,8 +221,11 @@ def env_spans(env: SimpleNamespace) -> int:
 
 def test_shutdown_resets_singleton(make: MakeClient) -> None:
     env = make()
+    assert telemetry_dev.flush() == telemetry_dev.FlushResult(ok=True)
     telemetry_dev.shutdown()
     assert telemetry_dev.get_client() is None
+    assert env.client.flush() == telemetry_dev.FlushResult(ok=False, reason="shut_down")
+    assert telemetry_dev.flush() == telemetry_dev.FlushResult(ok=False, reason="shut_down")
     telemetry_dev.start_span("after").end()
     assert env.span_exporter.get_finished_spans() == ()
 

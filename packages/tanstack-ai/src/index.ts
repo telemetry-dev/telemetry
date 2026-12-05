@@ -55,3 +55,5 @@ export function telemetryDev(
 }
 
 export type { TelemetryDevOptions } from "./config.ts";
+
+export { setLogLevel } from "@telemetry-dev/otel";

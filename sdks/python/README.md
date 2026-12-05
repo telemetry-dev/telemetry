@@ -48,14 +48,31 @@ with propagate_attributes(user_id="user_123", session_id="session_456"):
 telemetry_dev.flush()
 ```
 
-The SDK fails open: without an API key every call is a silent no-op, and internal errors are
-routed to the `on_error` hook / `telemetry_dev` logger — never raised into your code.
+The SDK fails open: without an API key every call is a no-op, and the SDK logs one warning per
+process (pass `enabled=False` to turn telemetry off without it). Internal errors are routed to the
+`on_error` hook / `telemetry_dev` logger — never raised into your code.
+
+`flush()` returns a `FlushResult` that says whether telemetry reaches telemetry.dev:
+
+```python
+result = telemetry_dev.flush()
+if not result.ok:
+    # reason: "no_api_key", "disabled", "export_failed" (with error), ...
+    print(result.reason, result.error)
+```
+
+`export_failed` holds the last failed export of this flush, or since an export last reached the
+ingest. A refusal of the ingest is an `IngestError` with its HTTP `status` and the ingest's
+reason. When `timeout_s` runs out before traces, logs, and metrics are all flushed, or a provider
+reports that it did not finish, the error is a `TimeoutError`: the rest is not flushed, and its
+data may still be sent. `timeout_s` does not cut an export short; each export ends at its own
+timeout.
 
 ## Environment variables
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `TELEMETRY_DEV_API_KEY` | — | Ingest key (`td_live_...`). Absent = SDK is a no-op. |
+| `TELEMETRY_DEV_API_KEY` | — | Ingest key (`td_live_...`). Absent = SDK is a no-op and warns once per process. |
 | `TELEMETRY_DEV_BASE_URL` | `https://api.telemetry.dev` | Base URL for telemetry export and `get_prompt` (trailing slashes stripped). |
 | `TELEMETRY_DEV_ENVIRONMENT` | `production` | Deployment environment label. |
 | `OTEL_SERVICE_NAME` | `unknown_service` | Service name on every trace. |
@@ -96,7 +113,7 @@ environment. Use a key for each environment, or give each environment its own se
 | `with_prompt(prompt)` | Context manager recording the prompt on each model call started inside. |
 | `run_experiment(*, task, dataset=, name=, dataset_version=, split=, evaluators=, scorers=, min_scores=, runs_per_item=1, concurrency=4, metadata=, ci=, api_key=, base_url=)` / `run_experiment_async(...)` | Run your code on a dataset as an experiment; see [Experiments](#experiments). |
 | `score(*, name, trace_id=, span_id=, session_id=, value=, label=, comment=, api_key=, base_url=)` / `score_async(...)` | Record a score on a trace, a span, or a session; see [Scores](#scores). |
-| `flush(timeout_s=10.0)` / `shutdown(timeout_s=10.0)` | Force-flush / tear down traces + logs + metrics. Shutdown also runs atexit unless `disable_atexit=True`. |
+| `flush(timeout_s=10.0)` / `shutdown(timeout_s=10.0)` | Force-flush / tear down traces + logs + metrics. `flush()` returns a `FlushResult` (see above). Shutdown also runs atexit unless `disable_atexit=True`. |
 | `TelemetrySpanProcessor` / `telemetry_dev.otel.create_telemetry_span_exporter` | Bring-your-own-OTel helpers (below). |
 | `MaskContext`, `Usage`, `SpanHandle`, `Client`, `NOT_GIVEN` | Supporting types. |
 
@@ -569,7 +586,7 @@ from telemetry_dev import TelemetrySpanProcessor
 | `span_exporter` | `None` | Advanced/test seam replacing the telemetry.dev OTLP trace exporter. |
 
 Without an API key and without `span_exporter`, `TelemetrySpanProcessor()` is an inert no-op:
-safe to attach unconditionally, with only a debug log. Auto-metrics are on by default for exported
+safe to attach unconditionally, with one warning per process. Auto-metrics are on by default for exported
 GenAI spans, use the `service_name` / `environment` resource settings above, and are skipped
 without an API key.
 

@@ -1,5 +1,11 @@
-import { ExportResultCode, loggingErrorHandler, setGlobalErrorHandler } from "@opentelemetry/core";
+import {
+  type ExportResult,
+  ExportResultCode,
+  loggingErrorHandler,
+  setGlobalErrorHandler,
+} from "@opentelemetry/core";
 import { diag, trace } from "@opentelemetry/api";
+import type { LogRecordExporter } from "@opentelemetry/sdk-logs";
 import { InMemorySpanExporter, type SpanExporter } from "@opentelemetry/sdk-trace-base";
 import { afterEach, expect, test, vi } from "vitest";
 
@@ -9,7 +15,6 @@ import {
   init,
   log,
   MAX_RECORD_BYTES,
-  observe,
   shutdown,
   startSpan,
   StreamCapture,
@@ -23,6 +28,9 @@ afterEach(async () => {
 });
 
 test("primitives are safe no-ops before init", async () => {
+  // A fresh module: after an earlier test's shutdown, flush() reports shut_down.
+  vi.resetModules();
+  const { flush, log, observe, shutdown, startSpan } = await import("../src/index.ts");
   const handle = startSpan("orphan");
   expect(handle.isRecording).toBe(false);
   expect(handle.traceparent).toBeNull();
@@ -30,7 +38,7 @@ test("primitives are safe no-ops before init", async () => {
   log("nobody listening");
   const fn = observe((a: number) => a * 2);
   expect(fn(21)).toBe(42);
-  await expect(flush()).resolves.toBeUndefined();
+  await expect(flush()).resolves.toEqual({ ok: false, reason: "not_initialized" });
   await expect(shutdown()).resolves.toBeUndefined();
 });
 
@@ -230,17 +238,40 @@ test("failed reinitialization preserves a client created by the previous shutdow
   expect(replacementSpans.getFinishedSpans()).toHaveLength(1);
 });
 
-test("missing api key disables the client", () => {
-  const previous = process.env.TELEMETRY_DEV_API_KEY;
-  delete process.env.TELEMETRY_DEV_API_KEY;
+test("a missing api key disables the client and warns once per process", async () => {
+  vi.stubEnv("TELEMETRY_DEV_API_KEY", undefined);
+  const warned = vi.spyOn(console, "warn").mockImplementation(() => {});
+  // A fresh module, so that no earlier test has spent the warning of the process.
+  vi.resetModules();
+  const sdk = await import("../src/index.ts");
 
   try {
-    const client = init({ logLevel: "silent" });
+    // Turned off on purpose, sent elsewhere, or silenced: no warning, and none spent.
+    sdk.init({ enabled: false });
+    sdk.init({ exportMode: "immediate" }, { spanExporter: new InMemorySpanExporter() });
+    sdk.init({ logLevel: "silent" });
+    expect(warned).not.toHaveBeenCalled();
+
+    const client = sdk.init();
     expect(client.enabled).toBe(false);
-    const handle = startSpan("nope");
-    expect(handle.isRecording).toBe(false);
+    expect(sdk.startSpan("nope").isRecording).toBe(false);
+    await expect(sdk.flush()).resolves.toEqual({ ok: false, reason: "no_api_key" });
+
+    // A handler that calls init() on each request, and a processor of the same process.
+    sdk.init();
+    new sdk.TelemetrySpanProcessor();
+    expect(warned.mock.calls).toEqual([
+      [
+        "[telemetry.dev]",
+        "telemetry is off: no API key. Set TELEMETRY_DEV_API_KEY or pass apiKey. Pass enabled: false to turn telemetry off without this message.",
+      ],
+    ]);
+
+    sdk.init({ enabled: false });
+    await expect(sdk.flush()).resolves.toEqual({ ok: false, reason: "disabled" });
   } finally {
-    if (previous !== undefined) process.env.TELEMETRY_DEV_API_KEY = previous;
+    await sdk.shutdown();
+    vi.unstubAllEnvs();
   }
 });
 
@@ -260,6 +291,87 @@ test("an exporter override enables the client without an api key", async () => {
   }
 });
 
+const failingOnce = (error?: Error) => {
+  const state = { fail: true };
+  const exporter: SpanExporter & LogRecordExporter = {
+    export(_items: unknown[], callback: (result: ExportResult) => void) {
+      callback(
+        state.fail ? { code: ExportResultCode.FAILED, error } : { code: ExportResultCode.SUCCESS },
+      );
+    },
+    forceFlush: () => Promise.resolve(),
+    shutdown: () => Promise.resolve(),
+  };
+
+  return { state, exporter };
+};
+
+// Immediate mode exports when the span or the record ends, before the flush starts. A result with
+// no error gets one, which the batch processor's rejection then carries too.
+test.each([
+  ["batched", "trace", undefined],
+  ["immediate", "trace", new Error("override exporter down")],
+  ["immediate", "log", new Error("override exporter down")],
+  ["batched", "log", undefined],
+] as const)(
+  "a failed export of an exporter override fails only the next flush (%s %s)",
+  async (exportMode, signal, down) => {
+    vi.stubEnv("TELEMETRY_DEV_API_KEY", undefined);
+    const { state, exporter } = failingOnce(down);
+    const errors: Error[] = [];
+    const send = (name: string) => (signal === "trace" ? startSpan(name).end() : log(name));
+
+    try {
+      init(
+        { exportMode, logLevel: "silent", onError: (error) => errors.push(error) },
+        signal === "trace"
+          ? { spanExporter: exporter }
+          : { spanExporter: new InMemorySpanExporter(), logRecordExporter: exporter },
+      );
+      send("refused");
+      await new Promise((resolve) => setTimeout(resolve));
+      const error = down ?? new Error(`telemetry.dev ${signal} exporter override failed to export`);
+      await expect(flush()).resolves.toEqual({ ok: false, reason: "export_failed", error });
+      expect(errors).toEqual([error]);
+
+      // No ingest can tell this SDK that exports pass again: the next flush stands on its own.
+      state.fail = false;
+      send("delivered");
+      await expect(flush()).resolves.toEqual({ ok: true });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  },
+);
+
+test("a flush reports a failure of an override next to a refusal the ingest exporter reported", async () => {
+  const down = new Error("override exporter down");
+  const { exporter } = failingOnce(down);
+  const errors: Error[] = [];
+  init(
+    {
+      apiKey: "td_live_test",
+      baseUrl: "https://ingest.test",
+      exportMode: "batched",
+      logLevel: "silent",
+      onError: (error) => errors.push(error),
+      fetch: async () => new Response(null, { status: 400 }),
+    },
+    { spanExporter: exporter },
+  );
+
+  startSpan("span").end();
+  log("refused");
+  const result = await flush();
+  // Each failure once: the refusal from the log exporter, and the override's failure.
+  expect(errors).toHaveLength(2);
+  expect(errors).toContain(down);
+  const refusal = errors.find((error) => error !== down);
+  expect(refusal).toMatchObject({ status: 400 });
+  // The ingest's refusal stands until an export passes, so it is the result.
+  expect(result).toEqual({ ok: false, reason: "export_failed", error: refusal });
+});
+
 test("double init replaces the previous client", async () => {
   const first = setup();
   const second = setup();
@@ -277,6 +389,7 @@ test("flush and shutdown are idempotent", async () => {
   await client.shutdown();
   await client.shutdown();
   expect(client.enabled).toBe(false);
+  await expect(client.flush()).resolves.toEqual({ ok: false, reason: "shut_down" });
   // post-shutdown primitives no-op
   const handle = startSpan("late");
   expect(handle.isRecording).toBe(false);
@@ -341,10 +454,103 @@ test("waitUntil receives the flush promise instead of awaiting", async () => {
     await Promise.resolve();
     expect(flushSettled).toBe(true);
     expect(exportSettled).toBe(false);
+    // The export of this flush is not counted yet.
+    await expect(flushPromise).resolves.toEqual({ ok: true, pending: true });
   } finally {
     callback?.({ code: ExportResultCode.SUCCESS });
     await Promise.all([flushPromise, exportPromise ?? Promise.resolve()]);
   }
+});
+
+test("a flush reports a refused signal even when another signal reaches the ingest after it", async () => {
+  init({
+    apiKey: "td_live_test",
+    baseUrl: "https://ingest.test",
+    logLevel: "silent",
+    onError: () => {},
+    fetch: async (input) => {
+      const path = new URL(new Request(input).url).pathname;
+
+      if (path === "/v1/logs") return new Response(null, { status: 400 });
+      // The span export reaches the ingest after the log export was refused.
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      return new Response(null, { status: 200 });
+    },
+  });
+
+  startSpan("delivered", { type: "tool" }).end();
+  log("refused");
+  await expect(flush()).resolves.toMatchObject({
+    ok: false,
+    reason: "export_failed",
+    error: { status: 400 },
+  });
+});
+
+test.each([
+  // The log processor resolves its flush; only since() keeps the refusal for the first flush.
+  ["/v1/logs", "/v1/traces"],
+  // The tracer provider rejects its flush with the refusal its exporter already reported.
+  ["/v1/traces", "/v1/logs"],
+])(
+  "a flush that starts during another does not hide the first one's refusal of %s",
+  async (refusedPath, heldPath) => {
+    let refused!: () => void;
+    const wasRefused = new Promise<void>((resolve) => (refused = resolve));
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => (release = resolve));
+
+    init({
+      apiKey: "td_live_test",
+      baseUrl: "https://ingest.test",
+      logLevel: "silent",
+      onError: () => refused(),
+      fetch: async (input) => {
+        const path = new URL(new Request(input).url).pathname;
+
+        if (path === refusedPath) return new Response(null, { status: 400 });
+        // The other export reaches the ingest after the second flush started.
+        if (path === heldPath) await released;
+
+        return new Response(null, { status: 200 });
+      },
+    });
+
+    startSpan("span", { type: "tool" }).end();
+    log("log");
+    const first = flush();
+    await wasRefused;
+    const second = flush();
+    release();
+
+    await expect(first).resolves.toMatchObject({ ok: false, error: { status: 400 } });
+    await expect(second).resolves.toEqual({ ok: true });
+  },
+);
+
+test("a waitUntil that throws is reported, and flush reports the export itself", async () => {
+  const thrown = new TypeError("Illegal invocation");
+  const errors: Error[] = [];
+  init({
+    apiKey: "td_live_test",
+    baseUrl: "https://ingest.test",
+    logLevel: "silent",
+    onError: (error) => errors.push(error),
+    waitUntil: () => {
+      throw thrown;
+    },
+    fetch: async () => new Response(null, { status: 401 }),
+  });
+
+  startSpan("refused", { type: "tool" }).end();
+  await expect(flush()).resolves.toMatchObject({
+    ok: false,
+    reason: "export_failed",
+    error: { status: 401 },
+  });
+  expect(errors[0]).toBe(thrown);
+  expect(errors.map((error) => (error as { status?: number }).status)).toContain(401);
 });
 
 test("registerGlobal exports only this SDK's scope by default and cleans up on shutdown", async () => {
@@ -426,21 +632,27 @@ test("an ingest outage reaches onError once until an export gets through again",
     const flushThroughRetries = async () => {
       const flushed = flush();
       await vi.advanceTimersByTimeAsync(1_000);
-      await flushed;
+
+      return flushed;
     };
 
     startSpan("first outage", { type: "tool" }).end();
     log("first outage");
     await flushThroughRetries();
     log("still in the first outage");
-    await flushThroughRetries();
+    const failed = await flushThroughRetries();
+    expect(failed).toMatchObject({
+      ok: false,
+      reason: "export_failed",
+      error: { message: "fetch failed" },
+    });
 
     expect(new Set(requests)).toEqual(new Set(["/v1/traces", "/v1/logs", "/v1/metrics"]));
     expect(errors.map((error) => error.message)).toEqual(["fetch failed"]);
 
     ingestUp = true;
     startSpan("ingest is back", { type: "tool" }).end();
-    await flushThroughRetries();
+    await expect(flushThroughRetries()).resolves.toEqual({ ok: true });
     ingestUp = false;
     startSpan("second outage", { type: "tool" }).end();
     await flushThroughRetries();

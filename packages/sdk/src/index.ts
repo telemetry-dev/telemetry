@@ -11,7 +11,9 @@ export {
   captureEnabled,
   captureMasked,
   type ClientOverrides,
+  type DisabledReason,
   flush,
+  type FlushResult,
   init,
   shutdown,
   type TelemetryClient,
@@ -37,11 +39,13 @@ export {
 } from "./capture.ts";
 
 export {
+  IngestError,
   propagateAttributes,
   type PropagatedAttributes,
   sandboxAttributes,
   type SandboxRef,
   SCOPE_NAME,
+  setLogLevel,
   TelemetrySpanProcessor,
   type TelemetrySpanProcessorOptions,
 } from "@telemetry-dev/otel";

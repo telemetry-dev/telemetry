@@ -174,7 +174,7 @@ def test_no_posts_keyless_even_with_base_url_env(
         finally:
             provider.shutdown()
         assert server.requests == []
-    assert "no-op" in caplog.text
+    assert "telemetry is off: no API key" in caplog.text
 
 
 def test_env_var_fallbacks(monkeypatch: pytest.MonkeyPatch) -> None:

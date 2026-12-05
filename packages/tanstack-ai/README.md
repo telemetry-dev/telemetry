@@ -24,12 +24,12 @@ Requires `@tanstack/ai >= 0.28.0 < 1` for `chat()`. The `decide()` activity requ
 
 ## Environment
 
-| Variable                    | Required | Default                     | Notes                                                                  |
-| --------------------------- | -------- | --------------------------- | ---------------------------------------------------------------------- |
-| `TELEMETRY_DEV_API_KEY`     | yes      | —                           | Ingest key (`td_live_…`). No key ⇒ the middleware is a complete no-op. |
-| `TELEMETRY_DEV_BASE_URL`    | no       | `https://api.telemetry.dev` | Trailing slashes are stripped.                                         |
-| `TELEMETRY_DEV_ENVIRONMENT` | no       | `production`                | Environment label on every trace.                                      |
-| `OTEL_SERVICE_NAME`         | no       | `unknown_service`           | Service name on every trace.                                           |
+| Variable                    | Required | Default                     | Notes                                                                                                                                                                                                                                          |
+| --------------------------- | -------- | --------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `TELEMETRY_DEV_API_KEY`     | yes      | —                           | Ingest key (`td_live_…`). No key ⇒ the middleware is a complete no-op and warns once per process; `setLogLevel("error")` from `@telemetry-dev/tanstack-ai`, called after any `init()` and before you create the middleware, hides the warning. |
+| `TELEMETRY_DEV_BASE_URL`    | no       | `https://api.telemetry.dev` | Trailing slashes are stripped.                                                                                                                                                                                                                 |
+| `TELEMETRY_DEV_ENVIRONMENT` | no       | `production`                | Environment label on every trace.                                                                                                                                                                                                              |
+| `OTEL_SERVICE_NAME`         | no       | `unknown_service`           | Service name on every trace.                                                                                                                                                                                                                   |
 
 All four are also settable via `telemetryDev({ apiKey, baseUrl, environment, serviceName })`, which
 takes precedence over the environment.

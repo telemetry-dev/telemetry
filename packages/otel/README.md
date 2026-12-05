@@ -130,7 +130,7 @@ same service and stays supported: if a firewall allows only it, set `baseUrl` or
 
 ## Missing API key behavior
 
-`new TelemetrySpanProcessor()` never throws. Without an API key, and without a `spanExporter` override, it becomes a no-op processor and emits only a debug-level diagnostic. This makes it safe to construct during local development or in environments where telemetry is disabled.
+`new TelemetrySpanProcessor()` never throws. Without an API key, and without a `spanExporter` override, it becomes a no-op processor and warns once per process on stderr, unless the log level is `error` or `silent` (call `setLogLevel("error")` from this package or `@telemetry-dev/sdk` before you create the processor; with `init()`, pass `logLevel: "error"` instead, because `init()` sets the level from that option). This makes it safe to construct during local development or in environments where telemetry is disabled.
 
 ## Raw span exporter
 

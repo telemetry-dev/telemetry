@@ -15,7 +15,7 @@ import {
   type ExportMode,
   resolveEnv,
 } from "./config.ts";
-import { diag, reportError } from "./debug.ts";
+import { reportError, warnMissingApiKey } from "./debug.ts";
 import {
   BATCHED_METRIC_INTERVAL_MS,
   createMetricsPipeline,
@@ -31,8 +31,12 @@ import {
   type Transport,
 } from "./transport.ts";
 
+// The processor and the exporter have no `enabled` option: the caller decides whether to attach.
+const ATTACH_ADVICE =
+  'Attach it only when telemetry is on, or call setLogLevel("error") from the telemetry.dev package you use before you create it to hide this message.';
+
 export interface TelemetrySpanProcessorOptions {
-  /** telemetry.dev ingest key. Falls back to `TELEMETRY_DEV_API_KEY`; absent ⇒ no-op processor. */
+  /** telemetry.dev ingest key. Falls back to `TELEMETRY_DEV_API_KEY`; absent ⇒ no-op processor, with one warning per process. */
   apiKey?: string;
   /** Falls back to `TELEMETRY_DEV_BASE_URL`, then `https://api.telemetry.dev`. */
   baseUrl?: string;
@@ -98,9 +102,7 @@ export class TelemetrySpanProcessor implements SpanProcessor {
         : undefined);
 
     if (!exporter) {
-      diag.debug(
-        "no api key (apiKey option or TELEMETRY_DEV_API_KEY); TelemetrySpanProcessor is a no-op",
-      );
+      warnMissingApiKey(ATTACH_ADVICE);
 
       return;
     }
@@ -175,7 +177,7 @@ export function createTelemetrySpanExporter(
   );
 
   if (!apiKey) {
-    diag.debug("no api key (apiKey option or TELEMETRY_DEV_API_KEY); exporter is a no-op");
+    warnMissingApiKey(ATTACH_ADVICE);
 
     return {
       export: (_spans, resultCallback) => resultCallback({ code: ExportResultCode.SUCCESS }),
