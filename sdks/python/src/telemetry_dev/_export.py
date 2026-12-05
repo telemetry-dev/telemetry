@@ -931,7 +931,9 @@ class ObservedExporter:
         except BaseException as exc:
             self._on_failure(exc)
             raise
-        if result in (SpanExportResult.FAILURE, LogRecordExportResult.FAILURE):
+        # By name: a log exporter written against OpenTelemetry's deprecated LogExporter returns
+        # LogExportResult, a separate enum whose FAILURE equals no LogRecordExportResult member.
+        if isinstance(result, Enum) and result.name == "FAILURE":
             self._on_failure(
                 RuntimeError(f"telemetry.dev {self._label} exporter override failed to export")
             )
