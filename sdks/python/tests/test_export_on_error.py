@@ -17,6 +17,7 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Literal
 
+import opentelemetry.sdk._logs.export as log_export
 import pytest
 import requests
 from google.rpc.status_pb2 import Status
@@ -614,6 +615,31 @@ def test_a_failed_export_of_an_exporter_override_fails_only_the_next_flush(
     telemetry_dev.start_span("delivered").end()
     assert telemetry_dev.flush().ok
     telemetry_dev.shutdown()
+
+
+def test_a_log_exporter_override_with_the_deprecated_result_fails_the_flush(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    deprecated = getattr(log_export, "LogExportResult", None)
+    if deprecated is None or deprecated is LogRecordExportResult:
+        pytest.skip("this OpenTelemetry has no separate LogExportResult")
+    monkeypatch.delenv("TELEMETRY_DEV_API_KEY", raising=False)
+    errors: list[BaseException] = []
+    telemetry_dev.init(
+        log_level="silent",
+        disable_atexit=True,
+        on_error=errors.append,
+        span_exporter=FakeSpanExporter(SpanExportResult.SUCCESS),
+        log_exporter=FakeLogExporter(deprecated.FAILURE),
+    )
+    telemetry_dev.log("refused")
+    result = telemetry_dev.flush()
+    telemetry_dev.shutdown()
+    assert (result.ok, str(result.error)) == (
+        False,
+        "telemetry.dev log exporter override failed to export",
+    )
+    assert errors == [result.error]
 
 
 def test_shutdown_reports_a_failed_final_export_of_an_exporter_override(
