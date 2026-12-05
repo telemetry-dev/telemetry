@@ -24,8 +24,30 @@ export const diag = {
   error: (...args: unknown[]) => emit("error", args),
 };
 
-/** Fail-open guard: SDK internals report through onError + diagnostics, never into user code. */
-export function reportError(onError: ((error: Error) => void) | undefined, cause: unknown): void {
+let warnedMissingApiKey = false;
+
+/**
+ * Warns, once per process, that telemetry is off because no API key was found. init(), the
+ * TelemetrySpanProcessor, and the exporter share the flag: a serverless handler can call init()
+ * on each request. `enabled: false` turns telemetry off without the warning.
+ */
+export function warnMissingApiKey(
+  advice = "Pass enabled: false to turn telemetry off without this message.",
+): void {
+  if (warnedMissingApiKey || ORDER.warn < ORDER[currentLevel]) return;
+  warnedMissingApiKey = true;
+  diag.warn(`telemetry is off: no API key. Set TELEMETRY_DEV_API_KEY or pass apiKey. ${advice}`);
+}
+
+/**
+ * Fail-open guard: SDK internals report through onError + diagnostics, never into user code.
+ * `line` replaces the error in the console, for an expected failure whose stack says nothing.
+ */
+export function reportError(
+  onError: ((error: Error) => void) | undefined,
+  cause: unknown,
+  line?: string,
+): void {
   let error: Error;
 
   try {
@@ -40,5 +62,5 @@ export function reportError(onError: ((error: Error) => void) | undefined, cause
     // onError itself must never propagate
   }
 
-  diag.error(cause);
+  diag.error(line ?? cause);
 }

@@ -55,7 +55,21 @@ await propagateAttributes({ userId: "user_123", sessionId: "conv_42" }, () =>
 await flush();
 ```
 
-Without an API key every call is a silent no-op — the SDK never throws into your code.
+Without an API key every call is a no-op, and the SDK warns once per process on stderr. Pass
+`enabled: false` to turn telemetry off without the warning. The SDK never throws into your code.
+
+`flush()` resolves to whether telemetry reaches telemetry.dev, and never rejects:
+
+```ts
+const result = await flush();
+
+// reason: "no_api_key", "disabled", "export_failed" (with error), ...
+if (!result.ok) console.error(result.reason, "error" in result ? result.error.message : "");
+```
+
+`export_failed` holds the last failed export of this flush, or since an export last reached the ingest. A refusal
+of the ingest is an `IngestError` with its HTTP `status` and the ingest's reason. With `waitUntil`,
+the result also has `pending: true`: the exports of this flush are not counted yet.
 
 ## Configuration
 
@@ -81,7 +95,7 @@ cap of `0` leaves those whole), `batch`
 (`maxExportBatchSize` 64, `scheduledDelayMillis` 1000, `maxQueueSize` 2048, `maxQueueBytes`
 67108864, `maxStreamBytes` 67108864, and `exportTimeoutMillis` 30000, the timeout of each export
 request), `spanFilter`, `resourceAttributes`, `logLevel` (SDK diagnostics,
-default `"warn"`), `fetch`, `waitUntil`, `onError`.
+default `"warn"`; each `init()` sets it, replacing an earlier `setLogLevel()`), `fetch`, `waitUntil`, `onError`.
 
 Each export request is at most 16 MiB, the ingest's limit, so a larger batch is sent in several
 requests. A span or log record that is larger than 16 MiB by itself is still sent: its longest
@@ -443,7 +457,8 @@ await score({
   function members, and skipped or inherited keys count as visits (`maxItems` sets another). Returns
   `{ value, truncated }`;
   `value` can be partial or `undefined` when a limit, cycle, getter, or skip rule prevents capture.
-- `flush()` / `shutdown()` — export pending data; required before serverless freeze/exit.
+- `flush()` / `shutdown()` — export pending data; required before serverless freeze/exit. `flush()`
+  resolves to a `FlushResult` (see above).
 
 Span types: `span` (default) | `generation` | `tool` | `agent` | `embedding` — mapped to
 `gen_ai.operation.name` `function` / `chat` / `execute_tool` / `invoke_agent` / `embeddings`.

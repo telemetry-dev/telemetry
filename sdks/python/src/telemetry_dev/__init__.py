@@ -13,7 +13,7 @@ Quickstart::
 """
 
 from ._capture import CaptureBudget
-from ._client import Client, flush, get_client, init, shutdown
+from ._client import Client, DisabledReason, FlushResult, flush, get_client, init, shutdown
 from ._config import SDK_VERSION as __version__
 from ._config import LogLevelOption
 from ._context import SandboxRef, get_traceparent, propagate_attributes, sandbox_attributes
@@ -29,7 +29,7 @@ from ._experiments import (
     run_experiment,
     run_experiment_async,
 )
-from ._export import MAX_RECORD_BYTES
+from ._export import MAX_RECORD_BYTES, IngestError
 from ._logs import log
 from ._observe import observe
 from ._prompts import (
@@ -64,10 +64,13 @@ __all__ = [
     "ChatPrompt",
     "Client",
     "DatasetItem",
+    "DisabledReason",
     "ExperimentError",
     "ExperimentItem",
     "ExperimentResult",
     "ExperimentScore",
+    "FlushResult",
+    "IngestError",
     "LogLevel",
     "LogLevelOption",
     "Mask",

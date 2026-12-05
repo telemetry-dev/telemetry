@@ -22,7 +22,7 @@ from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor
 from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
 
 from ._capture import DEFAULT_MAX_STREAM_BYTES
-from ._config import SDK_VERSION, logger, report_error, resolve_config
+from ._config import SDK_VERSION, report_error, resolve_config, warn_missing_api_key
 from ._export import (
     DEFAULT_MAX_QUEUE_BYTES,
     ExportFailures,
@@ -58,9 +58,9 @@ def _otlp_span_exporter(
 ) -> OTLPSpanExporter | None:
     config = resolve_config(api_key=api_key, base_url=base_url)
     if config.api_key is None:
-        logger.debug(
-            "telemetry-dev: no API key (api_key option or TELEMETRY_DEV_API_KEY); "
-            "span exporter is a no-op"
+        warn_missing_api_key(
+            "Attach it only when telemetry is on, or set the telemetry_dev logger to ERROR to "
+            "hide this message."
         )
         return None
     return OTLPSpanExporter(

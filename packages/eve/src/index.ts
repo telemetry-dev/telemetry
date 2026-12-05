@@ -10,3 +10,5 @@ export {
 } from "./instrumentation.ts";
 
 export { telemetryDevOtelIntegration, type TelemetryDevOtelIntegrationOptions } from "./otel.ts";
+
+export { setLogLevel } from "@telemetry-dev/sdk";

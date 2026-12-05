@@ -4,9 +4,11 @@ from __future__ import annotations
 import atexit
 import ctypes
 import json
+import logging
 import os
 import random
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -16,6 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import pytest
+import requests
 from google.rpc.status_pb2 import Status
 from opentelemetry import trace
 from opentelemetry.exporter.otlp.proto.common._log_encoder import encode_logs
@@ -30,6 +33,7 @@ from opentelemetry.sdk._logs.export import (
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import (
     Gauge,
+    InMemoryMetricReader,
     Metric,
     MetricExportResult,
     MetricsData,
@@ -56,6 +60,7 @@ from telemetry_dev._capture import CaptureBudget, stream_budget
 from telemetry_dev._export import (
     ExportFailures,
     ExportQueueBudget,
+    IngestError,
     ReportingLogExporter,
     ReportingSpanExporter,
     _log_bound,
@@ -108,7 +113,7 @@ class FakeLogExporter(LogRecordExporter):
     def force_flush(self, timeout_millis: int = 30000) -> bool:
         return True
 
-    def shutdown(self) -> None:
+    def shutdown(self, **_kwargs: Any) -> None:
         pass
 
 
@@ -157,7 +162,7 @@ def test_span_export_failure_result_reports_error_and_passes_result_through() ->
     assert inner.export_calls == 1
     assert len(errors) == 1
     assert isinstance(errors[0], RuntimeError)
-    assert "span export failed" in str(errors[0])
+    assert str(errors[0]) == "telemetry.dev trace export failed"
 
 
 def test_span_export_exception_reports_original_error_and_returns_failure() -> None:
@@ -193,7 +198,7 @@ def test_log_export_failure_result_reports_error_and_passes_result_through() -> 
     assert inner.export_calls == 1
     assert len(errors) == 1
     assert isinstance(errors[0], RuntimeError)
-    assert "log export failed" in str(errors[0])
+    assert str(errors[0]) == "telemetry.dev log export failed"
 
 
 def test_log_export_exception_reports_original_error_and_returns_failure() -> None:
@@ -246,7 +251,7 @@ def test_metric_export_failure_result_reports_error_and_passes_result_through(
     assert calls == [metrics_data]
     assert len(errors) == 1
     assert isinstance(errors[0], RuntimeError)
-    assert "metric export failed" in str(errors[0])
+    assert str(errors[0]) == "telemetry.dev metric export failed"
 
 
 def test_metric_export_exception_reports_original_error_and_returns_failure(
@@ -350,8 +355,6 @@ def test_an_ingest_outage_is_one_report_until_an_export_reaches_the_ingest_again
             export_mode="immediate",
             log_level="error",
             disable_atexit=True,
-            # Shorter than the first retry delay, so the exporter does not retry a 503.
-            timeout=0.5,
             on_error=errors.append,
         )
 
@@ -359,19 +362,24 @@ def test_an_ingest_outage_is_one_report_until_an_export_reaches_the_ingest_again
         telemetry_dev.start_span("chat", type="generation").end()
         telemetry_dev.log("first outage")
         telemetry_dev.flush()
-        assert sorted(request.path for request in ingest.requests) == [
+        assert {request.path for request in ingest.requests} == {
             "/v1/logs",
             "/v1/metrics",
             "/v1/traces",
-        ]
+        }
         # A flush with no new metrics sends no metric request, and the series continues.
+        metric_requests = len(ingest.requests_for("/v1/metrics"))
         telemetry_dev.flush()
-        assert len(ingest.requests_for("/v1/metrics")) == 1
+        assert len(ingest.requests_for("/v1/metrics")) == metric_requests
         telemetry_dev.log("still in the first outage")
         assert len(errors) == 1
+        outage = telemetry_dev.flush()
+        assert (outage.ok, outage.reason) == (False, "export_failed")
+        assert isinstance(outage.error, IngestError) and outage.error.status == 503
 
         ingest.status = 200
         telemetry_dev.log("the ingest is back")
+        assert telemetry_dev.flush() == telemetry_dev.FlushResult(ok=True)
         ingest.status = 503
         telemetry_dev.log("second outage")
         telemetry_dev.log("still in the second outage")
@@ -409,7 +417,12 @@ _NO_TELEMETRY = "This API key cannot send telemetry. Create a key with Send tele
     ],
 )
 def test_a_refused_export_reports_the_message_of_the_ingest(
-    status: int, content_type: str, body: bytes, message: str, rejected: int | None
+    status: int,
+    content_type: str,
+    body: bytes,
+    message: str,
+    rejected: int | None,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     errors: list[BaseException] = []
 
@@ -421,15 +434,26 @@ def test_a_refused_export_reports_the_message_of_the_ingest(
             api_key="[REDACTED:api-key]",
             base_url=ingest.url,
             export_mode="immediate",
-            log_level="silent",
+            log_level="error",
             disable_atexit=True,
             on_error=errors.append,
         )
         telemetry_dev.start_span("step").end()
-        telemetry_dev.flush()
+        result = telemetry_dev.flush()
         assert [str(error) for error in errors] == [message]
+        assert result == telemetry_dev.FlushResult(
+            ok=False, reason="export_failed", error=errors[0]
+        )
         failures = client.export_failures
         assert (failures.rejected and failures.rejected.status) == rejected
+        # One line with what to do, without a traceback.
+        advice = (
+            ". Check TELEMETRY_DEV_API_KEY or api_key: the key may be mistyped, revoked, or for "
+            "another server."
+        )
+        assert [r.getMessage() for r in caplog.records if r.name == "telemetry_dev"] == [
+            f"telemetry-dev: {message}{advice if status == 401 else ''}"
+        ]
 
         # An export that reaches the ingest ends the rejection.
         ingest.status = 200
@@ -437,6 +461,229 @@ def test_a_refused_export_reports_the_message_of_the_ingest(
         telemetry_dev.flush()
         assert failures.rejected is None
         telemetry_dev.shutdown()
+
+
+def _record_retry_waits(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    waits: list[float] = []
+    monkeypatch.setattr(export_module, "_sleep", waits.append)
+    return waits
+
+
+@pytest.mark.parametrize(
+    ("status", "retry_after", "waits"),
+    [
+        (503, None, [0.1, 0.5]),
+        (429, "1", [1.0, 1.0]),
+        # Past the 2 s cap, as an exhausted monthly quota: the export ends at once.
+        (429, "5", []),
+        (429, "3600", []),
+        (400, None, []),
+    ],
+)
+def test_a_refusal_that_may_pass_soon_is_tried_twice_more_within_seconds(
+    status: int,
+    retry_after: str | None,
+    waits: list[float],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    recorded = _record_retry_waits(monkeypatch)
+    with otlp_capture_server() as ingest:
+        ingest.status = status
+        ingest.retry_after = retry_after
+        telemetry_dev.init(
+            api_key="td_live_test",
+            base_url=ingest.url,
+            log_level="error",
+            disable_atexit=True,
+            metric_reader=InMemoryMetricReader(),
+        )
+        telemetry_dev.start_span("step").end()
+        result = telemetry_dev.flush()
+        assert recorded == waits
+        assert len(ingest.requests_for("/v1/traces")) == len(waits) + 1
+        assert isinstance(result.error, IngestError) and result.error.status == status
+        # As in TS, the error says why the retries were skipped.
+        assert str(result.error).endswith(f"; retry-after {retry_after} exceeds 2s retry cap") == (
+            retry_after is not None and float(retry_after) > 2
+        )
+        telemetry_dev.shutdown()
+    # One line of this SDK, and none of OpenTelemetry's exporter.
+    assert [r.name for r in caplog.records] == ["telemetry_dev"]
+
+
+def test_a_retry_after_date_without_a_zone_is_read_as_gmt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    recorded = _record_retry_waits(monkeypatch)
+    # Read as local time west of GMT, the asctime form of an hour ago would be hours ahead, past
+    # the cap, and the export would end without its retries.
+    monkeypatch.setenv("TZ", "America/New_York")
+    time.tzset()
+    try:
+        with otlp_capture_server() as ingest:
+            ingest.status = 503
+            ingest.retry_after = time.strftime(
+                "%a %b %d %H:%M:%S %Y", time.gmtime(time.time() - 3600)
+            )
+            telemetry_dev.init(
+                api_key="[REDACTED:api-key]",
+                base_url=ingest.url,
+                log_level="silent",
+                disable_atexit=True,
+                metric_reader=InMemoryMetricReader(),
+            )
+            telemetry_dev.start_span("step").end()
+            telemetry_dev.flush()
+            telemetry_dev.shutdown()
+    finally:
+        monkeypatch.delenv("TZ")
+        time.tzset()
+    assert recorded == [0.0, 0.0]
+
+
+def test_an_ingest_that_cannot_be_reached_ends_the_export_within_seconds(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    recorded = _record_retry_waits(monkeypatch)
+    with socket.socket() as closed:
+        closed.bind(("127.0.0.1", 0))
+        port = closed.getsockname()[1]
+    telemetry_dev.init(
+        api_key="td_live_test",
+        base_url=f"http://127.0.0.1:{port}",
+        log_level="error",
+        disable_atexit=True,
+        metric_reader=InMemoryMetricReader(),
+    )
+    telemetry_dev.start_span("step").end()
+    result = telemetry_dev.flush()
+    assert recorded == [0.1, 0.5]
+    assert result.reason == "export_failed"
+    assert str(result.error).startswith(
+        "telemetry.dev trace export did not reach the ingest (HTTPConnectionPool("
+    )
+    assert [r.getMessage() for r in caplog.records] == [f"telemetry-dev: {result.error}"]
+
+
+def test_an_ingest_that_does_not_answer_in_time_is_not_reported_as_unreached() -> None:
+    with socket.socket() as silent:
+        # Connections complete in the backlog, and no answer comes.
+        silent.bind(("127.0.0.1", 0))
+        silent.listen()
+        telemetry_dev.init(
+            api_key="[REDACTED:api-key]",
+            base_url=f"http://127.0.0.1:{silent.getsockname()[1]}",
+            log_level="silent",
+            disable_atexit=True,
+            timeout=0.3,
+            metric_reader=InMemoryMetricReader(),
+        )
+        telemetry_dev.start_span("step").end()
+        result = telemetry_dev.flush()
+    assert str(result.error).startswith("telemetry.dev trace export failed (")
+    assert "timed out" in str(result.error)
+
+
+@pytest.mark.parametrize(
+    ("api_key", "timeout", "key_advice"),
+    [
+        # A key read from a file with its final newline.
+        ("td_live_secret\n", 10.0, True),
+        # A zero-width space pasted with the key, which http.client cannot encode.
+        ("td_live_secret\u200b", 10.0, True),
+        # A valid key: the ValueError of a negative timeout is not about the key.
+        ("td_live_secret", -1.0, False),
+    ],
+)
+def test_an_api_key_that_is_not_a_valid_header_is_not_in_the_failure(
+    caplog: pytest.LogCaptureFixture, api_key: str, timeout: float, key_advice: bool
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    errors: list[BaseException] = []
+    with otlp_capture_server() as ingest:
+        telemetry_dev.init(
+            api_key=api_key,
+            base_url=ingest.url,
+            log_level="silent",
+            disable_atexit=True,
+            on_error=errors.append,
+            timeout=timeout,
+            metric_reader=InMemoryMetricReader(),
+        )
+        telemetry_dev.start_span("step").end()
+        result = telemetry_dev.flush()
+        telemetry_dev.shutdown()
+    assert result.reason == "export_failed" and errors
+    for error in [result.error, *errors]:
+        assert "td_live_secret" not in str(error)
+        assert "network" not in str(error)
+    # The error names its type, and what to check only when the key caused it, on every
+    # OpenTelemetry version.
+    assert str(result.error).startswith("telemetry.dev trace export failed (")
+    assert ("TELEMETRY_DEV_API_KEY" in str(result.error)) is key_advice
+    assert "td_live_secret" not in caplog.text
+
+
+def test_a_retry_that_fails_otherwise_does_not_report_the_earlier_unreached_ingest(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _record_retry_waits(monkeypatch)
+    failures = iter(
+        [requests.exceptions.ConnectionError("refused"), requests.exceptions.ChunkedEncodingError()]
+    )
+
+    def request(*_args: object, **_kwargs: object) -> requests.Response:
+        raise next(failures)
+
+    monkeypatch.setattr(requests.Session, "request", request)
+    telemetry_dev.init(
+        api_key="[REDACTED:api-key]",
+        log_level="silent",
+        disable_atexit=True,
+        metric_reader=InMemoryMetricReader(),
+    )
+    telemetry_dev.start_span("step").end()
+    result = telemetry_dev.flush()
+    assert str(result.error) == "telemetry.dev trace export failed (ChunkedEncodingError)"
+
+
+def test_an_ingest_url_without_a_scheme_names_the_ingest_url() -> None:
+    telemetry_dev.init(
+        api_key="[REDACTED:api-key]",
+        base_url="api.telemetry.dev",
+        log_level="silent",
+        disable_atexit=True,
+        metric_reader=InMemoryMetricReader(),
+    )
+    telemetry_dev.start_span("step").end()
+    result = telemetry_dev.flush()
+    assert "TELEMETRY_DEV_BASE_URL or base_url" in str(result.error)
+
+
+def test_a_retry_wait_that_outlasts_the_timeout_ends_with_the_refusal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The wait fits in the timeout, and the sleep overshoots it.
+    def overshoot(_wait: float) -> None:
+        time.sleep(0.6)
+
+    monkeypatch.setattr(export_module, "_sleep", overshoot)
+    with otlp_capture_server() as ingest:
+        ingest.status = 503
+        telemetry_dev.init(
+            api_key="[REDACTED:api-key]",
+            base_url=ingest.url,
+            log_level="silent",
+            disable_atexit=True,
+            timeout=0.5,
+            metric_reader=InMemoryMetricReader(),
+        )
+        telemetry_dev.start_span("step").end()
+        result = telemetry_dev.flush()
+        assert len(ingest.requests_for("/v1/traces")) == 1
+        telemetry_dev.shutdown()
+    assert isinstance(result.error, IngestError) and result.error.status == 503
 
 
 def test_an_export_with_no_response_does_not_report_an_earlier_refusal_of_its_thread() -> None:
@@ -500,6 +747,46 @@ def test_a_failure_during_a_slow_report_on_another_thread_is_quiet_and_does_not_
     span_thread.join(timeout=5)
 
     assert len(errors) == 1
+
+
+def test_a_flush_reports_a_refused_signal_even_when_another_reaches_the_ingest_after_it() -> None:
+    with otlp_capture_server() as ingest:
+        # A flush exports traces, then logs, then metrics.
+        ingest.path_status["/v1/logs"] = 400
+        telemetry_dev.init(
+            api_key="[REDACTED:api-key]",
+            base_url=ingest.url,
+            log_level="silent",
+            disable_atexit=True,
+        )
+        telemetry_dev.start_span("chat", type="generation", model="gpt-4o").end()
+        telemetry_dev.log("refused")
+        result = telemetry_dev.flush()
+        assert ingest.requests_for("/v1/metrics")
+        telemetry_dev.shutdown()
+    assert isinstance(result.error, IngestError) and result.error.status == 400
+
+
+def test_a_flush_from_on_error_does_not_hide_the_refusal_of_the_flush_that_failed() -> None:
+    def flush_on_error(_error: BaseException) -> None:
+        telemetry_dev.flush()
+
+    with otlp_capture_server() as ingest:
+        ingest.path_status["/v1/traces"] = 400
+        telemetry_dev.init(
+            api_key="[REDACTED:api-key]",
+            base_url=ingest.url,
+            log_level="silent",
+            disable_atexit=True,
+            on_error=flush_on_error,
+        )
+        telemetry_dev.start_span("refused").end()
+        # The log export, after the refused trace export, reaches the ingest.
+        telemetry_dev.log("delivered")
+        result = telemetry_dev.flush()
+        assert ingest.requests_for("/v1/logs")
+        telemetry_dev.shutdown()
+    assert isinstance(result.error, IngestError) and result.error.status == 400
 
 
 def test_an_outage_that_stops_byo_traces_and_metrics_is_one_report() -> None:

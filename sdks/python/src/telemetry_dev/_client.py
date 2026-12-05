@@ -4,9 +4,11 @@ import atexit
 import os
 import sys
 import threading
+import time
 import uuid
 from collections.abc import Callable
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, Literal
 
 from opentelemetry import trace
 from opentelemetry._logs import Logger as OtelLogger
@@ -41,6 +43,7 @@ from ._config import (
     logger,
     report_error,
     resolve_config,
+    warn_missing_api_key,
 )
 from ._context import SessionSampler
 from ._export import (
@@ -52,6 +55,7 @@ from ._export import (
     after_export,
     otlp_session,
     resolve_byte_bound,
+    shutdown_within,
 )
 from ._metrics import (
     GuardedOTLPMetricExporter,
@@ -66,6 +70,30 @@ from ._serialize import Mask, serialize_content
 
 _lock = ProcessLock(threading.RLock)
 _client: Client | None = None
+# What flush() says once the last client was shut down: its disabled reason, or shut_down, as
+# the client that TS keeps after its shutdown says.
+_shut_down_reason: DisabledReason | None = None
+
+DisabledReason = Literal[
+    "not_initialized", "disabled", "no_api_key", "invalid_options", "shut_down"
+]
+"""Why a client sends nothing: ``not_initialized`` (init() was not called), ``disabled``
+(``enabled=False``), ``no_api_key``, ``invalid_options`` (init() reported them through
+on_error), or ``shut_down``."""
+
+
+@dataclass(frozen=True)
+class FlushResult:
+    """Whether telemetry reaches telemetry.dev, as known when a flush returns.
+
+    ``reason`` is a DisabledReason, or ``export_failed`` with ``error``: the last failed export
+    since an export last reached the ingest, such as an IngestError with the status and the reason
+    of a refusal. A flush that sends nothing new keeps that state.
+    """
+
+    ok: bool
+    reason: DisabledReason | Literal["export_failed"] | None = None
+    error: BaseException | None = None
 
 
 def _default_scope_filter(span: ReadableSpan) -> bool:
@@ -94,8 +122,8 @@ class _BoundedLogRecordProcessor(LogRecordProcessor):
         if self._budget.admit(log_record):
             self._inner.on_emit(log_record)
 
-    def shutdown(self) -> None:
-        self._inner.shutdown()
+    def shutdown(self, timeout_millis: float | None = None, **_kwargs: Any) -> None:
+        shutdown_within(self._inner, timeout_millis)
 
     def force_flush(self, timeout_millis: int = 30000) -> bool:
         return self._inner.force_flush(timeout_millis)
@@ -149,6 +177,7 @@ class Client:
         )
         self._shutdown = False
         self._atexit_registered = False
+        self.disabled_reason: DisabledReason | None = None if enabled else "disabled"
 
         self.processor: StampingSpanProcessor | None = None
         self.tracer: Tracer | None = None
@@ -285,29 +314,56 @@ class Client:
             keep_end=keep_end,
         )
 
-    def flush(self, timeout_s: float = 10.0) -> None:
-        if not self.enabled or self._shutdown:
-            return
-        if after_export((self, "flush"), lambda: self.flush(timeout_s)):
-            return
-        timeout_millis = int(timeout_s * 1000)
-        try:
-            if self._tracer_provider is not None:
-                self._tracer_provider.force_flush(timeout_millis)
-            if self._logger_provider is not None:
-                self._logger_provider.force_flush(timeout_millis)
-            if self._meter_provider is not None:
-                self._meter_provider.force_flush(timeout_millis=timeout_millis)
-        except BaseException as exc:
-            self.report("flush failed", exc)
+    def flush(self, timeout_s: float = 10.0) -> FlushResult:
+        """Export pending data and return whether telemetry reaches telemetry.dev. A flush that
+        on_error calls during an export runs later on a new thread, and returns the state before
+        it."""
+        if self.disabled_reason is not None:
+            return FlushResult(ok=False, reason=self.disabled_reason)
+        if self._shutdown:
+            return FlushResult(ok=False, reason="shut_down")
+        flush_error: BaseException | None = None
+        failures = self.export_failures
+        failed_since = None
+        if not after_export((self, "flush"), lambda: self.flush(timeout_s)):
+            failed_since = failures.since()
+            # One deadline for the three providers, each of which takes its own timeout.
+            deadline = time.monotonic() + timeout_s
+            meter = self._meter_provider
+            flushes: list[Callable[[int], bool]] = [
+                provider.force_flush
+                for provider in (self._tracer_provider, self._logger_provider)
+                if provider is not None
+            ]
+            if meter is not None:
+                flushes.append(lambda millis: meter.force_flush(timeout_millis=millis))
+            try:
+                for force_flush in flushes:
+                    remaining_millis = int((deadline - time.monotonic()) * 1000)
+                    # A provider returns False when its exports outlast the timeout.
+                    if remaining_millis <= 0 or not force_flush(remaining_millis):
+                        flush_error = TimeoutError(
+                            f"telemetry.dev flush did not finish in {timeout_s:g}s; data may "
+                            "still be pending"
+                        )
+                        break
+            except BaseException as exc:
+                self.report("flush failed", exc)
+                flush_error = exc
+        failure = flush_error or (failed_since and failed_since()) or failures.failure
+        if failure is not None:
+            return FlushResult(ok=False, reason="export_failed", error=failure)
+        return FlushResult(ok=True)
 
     def shutdown(self, timeout_s: float = 10.0) -> None:
-        global _client
+        global _client, _shut_down_reason
         with _lock():
             if self._shutdown:
                 return
             self._shutdown = True
             if _client is self:
+                # The reason first: flush() reads both without the lock.
+                _shut_down_reason = self.disabled_reason or "shut_down"
                 _client = None
         if self._atexit_registered:
             try:
@@ -357,8 +413,9 @@ def init(
     log_exporter: LogRecordExporter | None = None,
     metric_reader: MetricReader | None = None,
 ) -> Client:
-    """Initialize the telemetry.dev SDK. Fail-open: a missing API key yields a silent no-op
-    client; internal errors are routed to on_error and the 'telemetry_dev' logger, never raised."""
+    """Initialize the telemetry.dev SDK. Fail-open: a missing API key yields a no-op client and
+    one warning per process (``enabled=False`` turns telemetry off without it); internal errors
+    are routed to on_error and the 'telemetry_dev' logger, never raised."""
     global _client
     configure_logger(log_level)
     config = resolve_config(
@@ -369,9 +426,6 @@ def init(
     )
     has_seam = span_exporter is not None or log_exporter is not None or metric_reader is not None
     effective_enabled = enabled and (has_seam or config.api_key is not None)
-    if enabled and not effective_enabled:
-        logger.debug("telemetry-dev disabled: no API key")
-
     try:
         if session_mode not in ("explicit", "process"):
             raise ValueError(f"invalid session_mode: {session_mode!r}")
@@ -410,10 +464,17 @@ def init(
     except BaseException as exc:
         report_error(on_error, "init failed; telemetry disabled", exc)
         client = Client(config=config, enabled=False)
+        client.disabled_reason = "invalid_options"
+    else:
+        if enabled and not effective_enabled:
+            warn_missing_api_key()
+            client.disabled_reason = "no_api_key"
 
+    global _shut_down_reason
     with _lock():
         previous = _client
         _client = client
+        _shut_down_reason = None
     if previous is not None:
         logger.warning("telemetry-dev: init() called again; replacing the previous client")
         try:
@@ -427,11 +488,13 @@ def get_client() -> Client | None:
     return _client
 
 
-def flush(timeout_s: float = 10.0) -> None:
-    """Force-flush pending traces, logs, and metrics (serverless-friendly)."""
+def flush(timeout_s: float = 10.0) -> FlushResult:
+    """Force-flush pending traces, logs, and metrics (serverless-friendly), and return whether
+    telemetry reaches telemetry.dev. Never raises."""
     client = _client
-    if client is not None:
-        client.flush(timeout_s)
+    if client is None:
+        return FlushResult(ok=False, reason=_shut_down_reason or "not_initialized")
+    return client.flush(timeout_s)
 
 
 def shutdown(timeout_s: float = 10.0) -> None:

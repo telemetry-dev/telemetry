@@ -31,12 +31,12 @@ Requires `@openai/agents >=0.22.0 <1` and Node.js 22 or newer, the Agents SDK's 
 
 ## Environment
 
-| Variable                    | Required | Default                     | Notes                                                                   |
-| --------------------------- | -------- | --------------------------- | ----------------------------------------------------------------------- |
-| `TELEMETRY_DEV_API_KEY`     | yes      | —                           | Ingest key (`td_live_…`). No key ⇒ the integration is a complete no-op. |
-| `TELEMETRY_DEV_BASE_URL`    | no       | `https://api.telemetry.dev` | Trailing slashes are stripped.                                          |
-| `TELEMETRY_DEV_ENVIRONMENT` | no       | `production`                | Environment label on every trace.                                       |
-| `OTEL_SERVICE_NAME`         | no       | SDK default                 | Service name on every trace.                                            |
+| Variable                    | Required | Default                     | Notes                                                                                                                                                                                               |
+| --------------------------- | -------- | --------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `TELEMETRY_DEV_API_KEY`     | yes      | —                           | Ingest key (`td_live_…`). No key ⇒ the integration sends nothing and warns once per process on stderr. Pass `enabled: false` to turn it off without the warning, or `logLevel: "error"` to hide it. |
+| `TELEMETRY_DEV_BASE_URL`    | no       | `https://api.telemetry.dev` | Trailing slashes are stripped.                                                                                                                                                                      |
+| `TELEMETRY_DEV_ENVIRONMENT` | no       | `production`                | Environment label on every trace.                                                                                                                                                                   |
+| `OTEL_SERVICE_NAME`         | no       | SDK default                 | Service name on every trace.                                                                                                                                                                        |
 
 All four are also settable through the processor's options.
 

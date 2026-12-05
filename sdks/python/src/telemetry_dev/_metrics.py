@@ -27,7 +27,7 @@ from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.trace import INVALID_SPAN_CONTEXT, NonRecordingSpan, set_span_in_context
 
 from ._config import report_error
-from ._export import ExportFailures, export_error, exporting, otlp_session
+from ._export import ExportFailures, export_error, export_failure, exporting, otlp_session
 from ._process_lock import ProcessLock
 from ._semconv import (
     ATTR_ERROR_TYPE,
@@ -199,7 +199,7 @@ class GuardedOTLPMetricExporter(OTLPMetricExporter):
                     metrics_data, timeout_millis=timeout_millis, **kwargs
                 )
             except BaseException as exc:
-                self._td_failures.report("metric export failed", exc)
+                self._td_failures.report("metric export failed", export_failure("metric", exc))
                 return MetricExportResult.FAILURE
             if result is MetricExportResult.FAILURE:
                 self._td_failures.report("metric export failed", export_error("metric"))

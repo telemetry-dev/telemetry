@@ -35,10 +35,18 @@ export interface ExportFailures {
   /** Records that an export reached the ingest, so that report() sends the next failure. */
   clear(): void;
   /**
+   * Marks a point, such as the start of a flush. The returned function gives the last failed
+   * export since that point, which an export of another signal that reaches the ingest later does
+   * not clear. Optional, so that an implementation written before it still type-checks.
+   */
+  since?(): () => Error | undefined;
+  /**
    * The last export that the ingest refused with 401 (the API key is not valid) or 403 (the key
    * cannot send telemetry) since an export reached the ingest.
    */
   readonly rejected?: IngestError;
+  /** The last failed export since an export reached the ingest. */
+  readonly failure?: Error;
 }
 
 /**
@@ -48,26 +56,80 @@ export interface ExportFailures {
 export function createExportFailures(onError?: (error: Error) => void): ExportFailures {
   let reported = false;
   let rejected: IngestError | undefined;
+  let failure: Error | undefined;
+  let reports = 0;
+  let lastReport: Error | undefined;
 
   return {
     report(cause) {
+      failure = cause instanceof Error ? cause : new Error(String(cause));
+      reports += 1;
+      lastReport = failure;
+
       if (cause instanceof IngestError && (cause.status === 401 || cause.status === 403)) {
         rejected = cause;
       }
 
       if (reported) return;
       reported = true;
-      reportError(onError, cause);
+      reportError(onError, cause, exportFailureLine(failure));
     },
     clear() {
       reported = false;
       rejected = undefined;
+      failure = undefined;
+    },
+    since() {
+      const mark = reports;
+
+      return () => (reports === mark ? undefined : lastReport);
     },
     get rejected() {
       return rejected;
     },
+    get failure() {
+      return failure;
+    },
   };
 }
+
+/**
+ * The console line of an export that the ingest refused or that did not reach it: what failed and
+ * what to do, without a stack. A refusal of the ingest carries its own advice, except for a key
+ * that it does not accept. Undefined for another error, such as a bug, whose stack is kept.
+ */
+function exportFailureLine(error: Error): string | undefined {
+  if (error instanceof IngestError) {
+    return error.status === 401
+      ? `${error.message}. Check TELEMETRY_DEV_API_KEY or apiKey: the key may be mistyped, revoked, or for another server.`
+      : error.message;
+  }
+
+  if (invalidHeader.has(error)) return error.message;
+
+  const advice = "Check the network and the ingest URL (TELEMETRY_DEV_BASE_URL or baseUrl)";
+
+  if (timedOut.has(error)) {
+    return `${error.message}. ${advice}, or raise the export timeout (batch.exportTimeoutMillis, or exportTimeoutMillis of createTelemetrySpanExporter).`;
+  }
+
+  if (!unreached.has(error)) return undefined;
+
+  const cause = error.cause instanceof Error ? ` (${error.cause.message})` : "";
+
+  return `telemetry.dev export failed: ${error.message}${cause}. ${advice}.`;
+}
+
+const EXPORT_TIMEOUT = "TimeoutError";
+
+/** The rejections of fetch itself, as opposed to a bug elsewhere in an export. */
+const unreached = new WeakSet<object>();
+
+/** The export timeouts of this transport, as opposed to a TimeoutError of a fetch option. */
+const timedOut = new WeakSet<object>();
+
+/** The errors of a header value that fetch rejects, with what to check. */
+const invalidHeader = new WeakSet<object>();
 
 export interface OtlpTarget {
   url: string;
@@ -248,16 +310,37 @@ export const postOtlp = async (post: OtlpPost) => {
 
 /** Posts with retries. The body of the last response is left to the caller. */
 const postWithRetries = async ({ fetchImpl, url, headers, body, signal }: OtlpPost) => {
+  // A header value that fetch rejects, such as an API key with a line break, fails here, before
+  // fetch would count it as an unreached ingest. Its error quotes the value, so only its name is
+  // kept.
+  try {
+    new Headers(headers);
+  } catch (error) {
+    const name = error instanceof Error ? error.name : "Error";
+    const invalid = new Error(
+      `telemetry.dev export failed (${name}). Check TELEMETRY_DEV_API_KEY or apiKey for a line break, a control character, or a character pasted by mistake, such as a zero-width space.`,
+    );
+    invalidHeader.add(invalid);
+    throw invalid;
+  }
+
   for (let attempt = 0; ; attempt += 1) {
     let retryAfter: number | undefined;
 
     try {
-      const res = await fetchImpl(url, {
-        method: "POST",
-        headers,
-        body: body as RequestInit["body"],
-        signal,
-      });
+      let res: Response;
+
+      try {
+        res = await fetchImpl(url, {
+          method: "POST",
+          headers,
+          body: body as RequestInit["body"],
+          signal,
+        });
+      } catch (error) {
+        if (typeof error === "object" && error !== null) unreached.add(error);
+        throw error;
+      }
 
       retryAfter = retryAfterMs(res);
 
@@ -492,7 +575,10 @@ const createExportLifecycle = (transport: Transport) => {
     const timeout = new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
         controller.abort();
-        reject(new Error(`telemetry.dev export timed out after ${timeoutMillis}ms`));
+        const error = new Error(`telemetry.dev export timed out after ${timeoutMillis}ms`);
+        error.name = EXPORT_TIMEOUT;
+        timedOut.add(error);
+        reject(error);
       }, timeoutMillis);
     });
 

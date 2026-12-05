@@ -3,12 +3,16 @@ from __future__ import annotations
 import atexit
 import copy
 import json
+import logging
 import math
 import os
 import threading
+import time
 import weakref
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 from enum import Enum
 from typing import Any, TypeVar, cast
 
@@ -430,6 +434,19 @@ class _ReleasingExporter:
         self._exporter.shutdown()
 
 
+def shutdown_within(inner: Any, timeout_millis: float | None) -> None:
+    """Shuts down a wrapped log processor or exporter, passing on the deadline it was given.
+
+    OpenTelemetry 1.46 passes ``timeout_millis`` to log processors and exporters; 1.39, the
+    lowest supported version, passes nothing and its objects take no argument. A wrapper only
+    receives a deadline from a version whose inner objects accept one.
+    """
+    if timeout_millis is None:
+        inner.shutdown()
+    else:
+        inner.shutdown(timeout_millis=timeout_millis)
+
+
 _export_state = threading.local()
 
 
@@ -437,12 +454,39 @@ _export_state = threading.local()
 def exporting() -> Generator[None]:
     """Marks the current thread as inside an export of this SDK while the block runs."""
     if not getattr(_export_state, "depth", 0):
-        _export_state.refused = None
+        _set_outcome()
     _export_state.depth = getattr(_export_state, "depth", 0) + 1
     try:
         yield
     finally:
         _export_state.depth -= 1
+
+
+def _set_outcome(
+    *,
+    refused: requests.Response | None = None,
+    unreached: requests.exceptions.RequestException | None = None,
+    request_error: BaseException | None = None,
+) -> None:
+    """Records how the current request of this thread's export ended; at most one is set. A
+    request error keeps only its type name and whether a header value caused it, because its
+    message can quote the API key."""
+    _export_state.refused = refused
+    _export_state.unreached = unreached
+    _export_state.request_error = (
+        None
+        if request_error is None
+        else (type(request_error).__name__, _is_header_value_error(request_error))
+    )
+
+
+def _is_header_value_error(exc: BaseException) -> bool:
+    # The check of requests, the check of http.client (with older requests), and a character
+    # outside Latin-1, which http.client cannot encode. Other ValueErrors, such as a negative
+    # timeout, are not about the key.
+    return isinstance(exc, requests.exceptions.InvalidHeader | UnicodeEncodeError) or (
+        type(exc) is ValueError and str(exc).startswith("Invalid header value")
+    )
 
 
 class IngestError(RuntimeError):
@@ -453,11 +497,104 @@ class IngestError(RuntimeError):
         self.status = status
 
 
+# The retries of the TypeScript transport: a refusal that may pass soon, or a request that did
+# not reach the ingest, is tried twice more, after 0.1 s and 0.5 s or after a Retry-After of at
+# most 2 s. A longer Retry-After, such as that of an exhausted monthly quota, ends the export at
+# once. Unlike the TypeScript transport, which retries any rejection of fetch, only a request
+# that did not connect, a connect timeout included, is tried again: a read timeout or another
+# request error ends the export.
+_RETRYABLE_STATUSES = frozenset({429, 502, 503, 504})
+_sleep = time.sleep
+_RETRY_DELAYS_S = (0.1, 0.5)
+_MAX_RETRY_AFTER_S = 2.0
+
+
+class _ExportEnded(requests.exceptions.RequestException):
+    """Ends a request after the retries of this SDK. It is not a ConnectionError, so the OTLP
+    exporter of OpenTelemetry, which would retry with backoff for up to its timeout, gives up at
+    once; the exporters of this SDK report it as the failure of their export."""
+
+
+class _OtlpSession(requests.Session):
+    # OpenTelemetry's exporters call post() before 1.45 and request() since; post() calls
+    # request().
+    def request(self, method: str, url: str | bytes, *args: Any, **kwargs: Any) -> Any:
+        if args or method != "POST":
+            return super().request(method, url, *args, **kwargs)
+        timeout = kwargs.get("timeout")
+        deadline = None if not isinstance(timeout, int | float) else time.monotonic() + timeout
+        for attempt in range(len(_RETRY_DELAYS_S) + 1):
+            retry_after: float | None = None
+            try:
+                response = super().request(method, url, **kwargs)
+            except requests.exceptions.ConnectionError as exc:
+                _set_outcome(unreached=exc)
+                ending: requests.exceptions.RequestException = exc
+            except (
+                requests.exceptions.Timeout,
+                requests.exceptions.MissingSchema,
+                requests.exceptions.InvalidSchema,
+                requests.exceptions.InvalidURL,
+            ) as exc:
+                _set_outcome(unreached=exc)
+                raise _ExportEnded(str(exc)) from exc
+            except (requests.exceptions.RequestException, ValueError) as exc:
+                # Another error, such as an API key that is not a valid header value (requests,
+                # or http.client with older requests), can quote the key: only its type is kept,
+                # and it does not count as an unreached ingest.
+                _set_outcome(request_error=exc)
+                raise _ExportEnded(type(exc).__name__) from None
+            else:
+                _set_outcome(refused=None if response.ok else response)
+                if response.ok:
+                    return response
+                ending = _ExportEnded(response=response)
+                if response.status_code not in _RETRYABLE_STATUSES:
+                    raise ending
+                retry_after = _retry_after_s(response)
+            wait = retry_after if retry_after is not None else _RETRY_DELAYS_S[min(attempt, 1)]
+            if (
+                attempt == len(_RETRY_DELAYS_S)
+                or wait > _MAX_RETRY_AFTER_S
+                or (deadline is not None and time.monotonic() + wait >= deadline)
+            ):
+                if isinstance(ending, _ExportEnded):
+                    raise ending
+                raise _ExportEnded(str(ending)) from ending
+            _sleep(wait)
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    # requests rejects a timeout of 0 or less with a ValueError.
+                    if isinstance(ending, _ExportEnded):
+                        raise ending
+                    raise _ExportEnded(str(ending)) from ending
+                kwargs["timeout"] = remaining
+        raise AssertionError("unreachable")  # pragma: no cover
+
+
+def _retry_after_s(response: requests.Response) -> float | None:
+    """The Retry-After of the response in seconds, in its number or HTTP-date form."""
+    value = response.headers.get("retry-after", "").strip()
+    if value.isdigit():
+        return float(value)
+    try:
+        date = parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return None
+    # HTTP dates are in GMT; the asctime form parses without a zone.
+    if date.tzinfo is None:
+        date = date.replace(tzinfo=timezone.utc)
+    return max(0.0, date.timestamp() - time.time())
+
+
 def otlp_session() -> requests.Session:
-    """A session for an OTLP exporter of this SDK. It keeps the last response of an export that
-    the ingest refused, so that the failure names the reason that the ingest gave. The OTLP
-    exporter sends on the thread of the export, thus the response is kept for that thread."""
-    session = requests.Session()
+    """A session for an OTLP exporter of this SDK. It retries as the TypeScript transport does
+    (but among request errors, only a failed connection), and keeps the last response of an
+    export that the ingest refused, so that the failure names the reason that the ingest gave.
+    The OTLP exporter sends on the thread of the export, thus the response is kept for that
+    thread."""
+    session = _OtlpSession()
     session.hooks["response"].append(_keep_refused)
     return session
 
@@ -466,16 +603,82 @@ def _keep_refused(response: requests.Response, *args: Any, **kwargs: Any) -> Non
     _export_state.refused = None if response.ok else response
 
 
+def export_failure(label: str, exc: BaseException) -> BaseException:
+    """The failure to report for an exception that an export raised: the refusal or the
+    unreached ingest of the export when this SDK's session ended it, else the exception."""
+    return export_error(label) if isinstance(exc, _ExportEnded) else exc
+
+
+class _QuietInsideExports(logging.Filter):
+    """Drops the log lines of OpenTelemetry's OTLP exporters on a thread inside an export of this
+    SDK once its session saw the refusal, the unreached ingest, or the request error, which this
+    SDK's exporters report once with what to do. A failure before any request, such as an
+    encoding error, keeps OpenTelemetry's line, and the lines of the same exporters that an
+    application runs itself stay."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return not (
+            getattr(_export_state, "depth", 0)
+            and (
+                getattr(_export_state, "refused", None) is not None
+                or getattr(_export_state, "unreached", None) is not None
+                or getattr(_export_state, "request_error", None) is not None
+            )
+        )
+
+
+# importlib.reload runs this module again; the filter of the first run stays.
+if "_quiet_filter" not in globals():
+    _quiet_filter = _QuietInsideExports()
+    for _name in ("trace_exporter", "_log_exporter", "metric_exporter"):
+        logging.getLogger(f"opentelemetry.exporter.otlp.proto.http.{_name}").addFilter(
+            _quiet_filter
+        )
+
+
 def export_error(label: str) -> RuntimeError:
     """The error of a failed export of this thread: the status and the message of the response
     that the ingest refused it with, when there was one."""
     response: requests.Response | None = getattr(_export_state, "refused", None)
     if response is None:
-        return RuntimeError(f"OTLP {label} export failed (check the API key and ingest URL)")
+        unreached = getattr(_export_state, "unreached", None)
+        request_error: tuple[str, bool] | None = getattr(_export_state, "request_error", None)
+        if request_error is not None:
+            name, header_value = request_error
+            return RuntimeError(
+                f"telemetry.dev {_LABELS.get(label, label)} export failed ({name})"
+                + (
+                    ". Check TELEMETRY_DEV_API_KEY or api_key for a line break, a control "
+                    "character, or a character pasted by mistake, such as a zero-width space."
+                    if header_value
+                    else ""
+                )
+            )
+        if unreached is None:
+            # No request of this SDK's session ended the export: OpenTelemetry's exporter failed
+            # for another reason, such as encoding, and logged why.
+            return RuntimeError(f"telemetry.dev {_LABELS.get(label, label)} export failed")
+        what = (
+            "did not reach the ingest"
+            if isinstance(unreached, requests.exceptions.ConnectionError)
+            else "failed"
+        )
+        return RuntimeError(
+            f"telemetry.dev {_LABELS.get(label, label)} export {what} ({unreached}). Check the "
+            "network and the ingest URL (TELEMETRY_DEV_BASE_URL or base_url)."
+        )
     reason = _status_message(response)
+    retry_after = _retry_after_s(response)
+    retry_detail = (
+        f"; retry-after {response.headers['retry-after'].strip()} exceeds "
+        f"{_MAX_RETRY_AFTER_S:g}s retry cap"
+        if retry_after is not None and retry_after > _MAX_RETRY_AFTER_S
+        else ""
+    )
     return IngestError(
         f"telemetry.dev {_LABELS.get(label, label)} ingest failed: {response.status_code}"
-        + (f" {reason}" if reason else ""),
+        + (f" {reason}" if reason else "")
+        + retry_detail,
         response.status_code,
     )
 
@@ -593,6 +796,14 @@ class ExportFailures:
         self._lock = ProcessLock(threading.Lock)
         self._reported = False
         self._rejected: IngestError | None = None
+        self._failure: BaseException | None = None
+        self._reports = 0
+        self._last_report: BaseException | None = None
+
+    @property
+    def failure(self) -> BaseException | None:
+        """The last failed export since an export reached the ingest."""
+        return self._failure
 
     @property
     def rejected(self) -> IngestError | None:
@@ -602,6 +813,8 @@ class ExportFailures:
 
     def report(self, message: str, exc: BaseException) -> None:
         with self._lock():
+            self._failure = self._last_report = exc
+            self._reports += 1
             if isinstance(exc, IngestError) and exc.status in (401, 403):
                 self._rejected = exc
             if self._reported:
@@ -609,13 +822,46 @@ class ExportFailures:
             self._reported = True
         # report_error runs outside the lock. Thus a slow on_error does not stop other exporters,
         # and an on_error that sends telemetry does not deadlock.
-        report_error(self._on_error, message, exc)
+        # A failure built from the response, or from no response, was never raised: its
+        # traceback would add only its type. A raised exception keeps its traceback.
+        report_error(
+            self._on_error,
+            _failure_line(message, exc),
+            exc,
+            traceback_shown=exc.__traceback__ is not None,
+        )
 
     def clear(self) -> None:
         """Records that an export reached the ingest, so that report() sends the next failure."""
         with self._lock():
             self._reported = False
             self._rejected = None
+            self._failure = None
+
+    def since(self) -> Callable[[], BaseException | None]:
+        """Marks a point, such as the start of a flush. The returned function gives the last
+        failed export since that point, which an export of another signal that reaches the ingest
+        later does not clear."""
+        mark = self._reports
+
+        def failed_since() -> BaseException | None:
+            return None if self._reports == mark else self._last_report
+
+        return failed_since
+
+
+def _failure_line(message: str, exc: BaseException) -> str:
+    """The log line of a failed export. A refusal of the ingest carries its own advice, except
+    for a key that it does not accept (TS parity)."""
+    if isinstance(exc, IngestError):
+        if exc.status == 401:
+            return (
+                f"{exc}. Check TELEMETRY_DEV_API_KEY or api_key: the key may be mistyped, "
+                "revoked, or for another server."
+            )
+        return str(exc)
+    # A raised exception is logged with its traceback, which names it after the message.
+    return message if exc.__traceback__ is not None else str(exc)
 
 
 class ReportingSpanExporter(SpanExporter):
@@ -646,7 +892,7 @@ class ReportingSpanExporter(SpanExporter):
                     on_error=self._on_error,
                 )
             except BaseException as exc:
-                self._failures.report("span export failed", exc)
+                self._failures.report("span export failed", export_failure("span", exc))
                 return SpanExportResult.FAILURE
             if result is _Dropped.DROPPED:
                 # Every record was dropped: the export did not fail, and the series goes on.
@@ -691,7 +937,7 @@ class ReportingLogExporter(LogRecordExporter):
                     on_error=self._on_error,
                 )
             except BaseException as exc:
-                self._failures.report("log export failed", exc)
+                self._failures.report("log export failed", export_failure("log", exc))
                 return LogRecordExportResult.FAILURE
             if result is _Dropped.DROPPED:
                 # Every record was dropped: the export did not fail, and the series goes on.
@@ -706,5 +952,5 @@ class ReportingLogExporter(LogRecordExporter):
         inner_flush = getattr(self._inner, "force_flush", None)
         return inner_flush(timeout_millis) if inner_flush is not None else True
 
-    def shutdown(self) -> None:
-        self._inner.shutdown()
+    def shutdown(self, timeout_millis: float | None = None, **_kwargs: Any) -> None:
+        shutdown_within(self._inner, timeout_millis)
