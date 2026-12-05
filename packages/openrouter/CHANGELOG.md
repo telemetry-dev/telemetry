@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.2.11](https://github.com/telemetry-dev/telemetry/compare/openrouter-v0.2.10...openrouter-v0.2.11) (2026-12-05)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @telemetry-dev/otel bumped to 0.2.6
+  * devDependencies
+    * @telemetry-dev/sdk bumped to 0.2.11
+  * peerDependencies
+    * @telemetry-dev/sdk bumped to 0.2.11
+
 ## [0.2.10](https://github.com/telemetry-dev/telemetry/compare/openrouter-v0.2.9...openrouter-v0.2.10) (2026-12-01)
 
 
