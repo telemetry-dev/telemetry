@@ -448,14 +448,185 @@ def test_a_complete_that_fails_after_a_failed_run_goes_to_on_error(make: MakeCli
     assert [getattr(error, "code", None) for error in errors] == ["invalid_api_key"]
 
 
-def test_an_interrupted_run_completes_the_experiment(api: FakeApi) -> None:
+def test_an_interrupted_run_posts_the_runs_that_finished_and_completes_the_experiment() -> None:
     def task(item: ExperimentItem) -> str:
-        raise KeyboardInterrupt
+        if item.number == 3:
+            raise KeyboardInterrupt
+        return "ok"
 
-    with pytest.raises(KeyboardInterrupt):
-        experiment(api, task=task)
+    with fake_api(items=[dataset_item(n) for n in range(1, 6)]) as api:
+        with pytest.raises(KeyboardInterrupt):
+            experiment(api, task=task, concurrency=1)
 
+    assert len([run for items in api.posts() for run in items]) == 2
+    assert api.routes()[-2:] == [
+        f"POST /v1/experiments/{EXPERIMENT_ID}/items",
+        f"POST /v1/experiments/{EXPERIMENT_ID}/complete",
+    ]
+
+
+@pytest.mark.parametrize("page_fails", [False, True], ids=["cancel", "cancel after a failed page"])
+def test_a_cancelled_async_run_posts_the_runs_that_finished_and_stays_cancelled(
+    make: MakeClient, monkeypatch: pytest.MonkeyPatch, page_fails: bool
+) -> None:
+    errors: list[BaseException] = []
+    make(environment="experiment", on_error=errors.append)
+    second_page = threading.Event()
+    stopped = threading.Event()
+    stop = experiments_module._stop  # pyright: ignore[reportPrivateUsage]
+
+    def recorded_stop(*args: Any) -> None:
+        stop(*args)
+        stopped.set()
+
+    monkeypatch.setattr(experiments_module, "_stop", recorded_stop)
+
+    def page(request: ApiRequest) -> Reply | None:
+        if request.query.get("cursor"):
+            second_page.set()
+            if page_fails:
+                return answer_with(422, {"error": {"code": "invalid_cursor", "message": "gone"}})
+        return None
+
+    async def task(item: ExperimentItem) -> str:
+        if item.number == 2:
+            await asyncio.sleep(30)
+        return "ok"
+
+    async def run(api: FakeApi) -> None:
+        running = asyncio.create_task(
+            run_experiment_async(
+                api_key="td_live_test",
+                base_url=api.url,
+                dataset="support-golden",
+                task=task,
+                concurrency=2,
+            )
+        )
+        # The worker of item 1 asks for the second page only after its result is in the batch,
+        # and records the refusal of that page before the cancel.
+        assert await asyncio.to_thread((stopped if page_fails else second_page).wait, 10)
+        running.cancel()
+        await running
+
+    items = [dataset_item(n) for n in range(1, 6)]
+    with fake_api(items=items, page_size=2, override=page) as api:
+        # The cancel reaches the caller, also after an error of the run.
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(run(api))
+
+    posted = [run["itemId"] for items in api.posts() for run in items]
+    # Without a failed page, the worker of item 1 may run more items before the cancel.
+    assert posted[0] == item_id(1)
+    assert item_id(2) not in posted
     assert api.routes()[-1] == f"POST /v1/experiments/{EXPERIMENT_ID}/complete"
+    # The error that the cancel goes before is reported instead.
+    codes = [getattr(error, "code", None) for error in errors]
+    assert codes == (["invalid_cursor"] if page_fails else [])
+
+
+def test_a_result_that_is_being_added_when_the_run_is_cancelled_is_still_posted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adding = threading.Event()
+    completed = threading.Event()
+    make_batch = experiments_module._batch  # pyright: ignore[reportPrivateUsage]
+
+    def slow_batch(api: Any, created: Any) -> Any:
+        batch = make_batch(api, created)
+        add = batch.add
+
+        def slow_add(result: dict[str, Any]) -> None:
+            adding.set()
+            # Until the complete, which a run that does not wait for the add sends first. A run
+            # that waits gets here after the timeout instead.
+            completed.wait(1)
+            add(result)
+
+        monkeypatch.setattr(batch, "add", slow_add)
+        return batch
+
+    monkeypatch.setattr(experiments_module, "_batch", slow_batch)
+
+    def complete(request: ApiRequest) -> Reply | None:
+        if request.path.endswith("/complete"):
+            completed.set()
+        return None
+
+    # The worker of item 2 ends at once on the cancel, while the result of item 1 is being added.
+    async def task(item: ExperimentItem) -> str:
+        if item.number == 2:
+            await asyncio.sleep(30)
+        return "ok"
+
+    async def run(api: FakeApi) -> None:
+        running = asyncio.create_task(
+            run_experiment_async(
+                api_key="td_live_test",
+                base_url=api.url,
+                dataset="support-golden",
+                task=task,
+                concurrency=2,
+            )
+        )
+        assert await asyncio.to_thread(adding.wait, 10)
+        running.cancel()
+        await running
+
+    with fake_api(items=[dataset_item(1), dataset_item(2)], override=complete) as api:
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(run(api))
+
+    assert [run["itemId"] for items in api.posts() for run in items] == [item_id(1)]
+
+
+def test_a_post_that_fails_after_an_earlier_error_goes_to_on_error(make: MakeClient) -> None:
+    errors: list[BaseException] = []
+    make(environment="experiment", on_error=errors.append)
+
+    def refuse(request: ApiRequest) -> Reply | None:
+        if request.query.get("cursor"):
+            return answer_with(422, {"error": {"code": "invalid_cursor", "message": "refused"}})
+        if request.path.endswith("/items"):
+            return answer_with(422, {"error": {"code": "item_not_found", "message": "refused"}})
+        return None
+
+    items = [dataset_item(n) for n in range(1, 4)]
+    with fake_api(items=items, page_size=2, override=refuse) as api:
+        # The page fetch fails first, then the post of the two runs that finished before it.
+        with pytest.raises(ExperimentError) as caught:
+            experiment(api, concurrency=1)
+
+    assert caught.value.code == "invalid_cursor"
+    assert [getattr(error, "code", None) for error in errors] == ["item_not_found"]
+
+
+def test_the_run_whose_result_sets_off_a_failed_post_of_4_mib_is_posted() -> None:
+    posts = 0
+
+    def fail_once(request: ApiRequest) -> Reply | None:
+        nonlocal posts
+        if request.path.endswith("/items"):
+            posts += 1
+            if posts == 1:
+                return answer_with(400, {"error": {"code": "internal", "message": "down"}})
+        return None
+
+    started = 0
+
+    def task(item: ExperimentItem) -> str:
+        nonlocal started
+        started += 1
+        # About 200 KB of JSON, so that a run of about 21 sets off the post at 4 MiB.
+        return "\U0001f600" * 60_000
+
+    with fake_api(items=[dataset_item(n) for n in range(1, 41)], override=fail_once) as api:
+        with pytest.raises(ExperimentError):
+            experiment(api, task=task, concurrency=1)
+
+    first, later = api.posts()
+    assert len(later) == 1
+    assert len(first) + len(later) == started
 
 
 class UnreadableError(Exception):
@@ -473,22 +644,26 @@ def test_an_output_or_an_error_that_cannot_be_encoded_does_not_stop_the_run(
     def task(item: ExperimentItem) -> object:
         if item.number == 3:
             raise UnreadableError
+        if item.number == 4:
+            return "reply with a NUL \x00 inside"
         # A lone surrogate, which UTF-8 cannot hold, becomes U+FFFD.
         return cycle if item.number == 1 else "\ud83d"
 
-    def tone(output: Any, item: ExperimentItem) -> str:
-        return "\ud83d"
+    # A lone surrogate and U+0000, which the API refuses in any text of a post.
+    def tone(output: Any, item: ExperimentItem) -> dict[str, str]:
+        return {"label": "\ud83d", "reason": "\x00"}
 
-    with fake_api(items=[dataset_item(1), dataset_item(2), dataset_item(3)]) as api:
+    with fake_api(items=[dataset_item(n) for n in range(1, 5)]) as api:
         outcome = run_both(api, asynchronous, task=task, scorers={"tone": tone})
 
     assert outcome.status == "completed"
     posted = sorted((run for items in api.posts() for run in items), key=lambda run: run["itemId"])
-    tones = [{"name": "tone", "label": "\ud83d"}]
+    tones = [{"name": "tone", "label": "\ufffd", "reason": "\ufffd"}]
     assert [(run["output"], run.get("error"), run.get("scores")) for run in posted] == [
         (None, None, tones),
         ("\ufffd", None, tones),
         (None, "UnreadableError", None),
+        ("reply with a NUL \ufffd inside", None, tones),
     ]
     assert f"POST /v1/experiments/{EXPERIMENT_ID}/complete" in api.routes()
 
@@ -1179,6 +1354,8 @@ REJECTED: list[tuple[dict[str, str], dict[str, Any], type[Exception], str]] = [
         TypeError,
         "user_feedback is the score of user feedback. Name the scorer another way.",
     ),
+    # It would go in every item run, and the API refuses each post that holds it.
+    ({}, {"scorers": {"tone\x00": one}}, TypeError, "scorers must map trimmed score names"),
     (
         {},
         {"evaluators": ["correctness"], "scorers": {"Correctness": one}},
@@ -1200,6 +1377,7 @@ REJECTED: list[tuple[dict[str, str], dict[str, Any], type[Exception], str]] = [
         "runs_per_item True",
         "concurrency 0",
         "a scorer named user_feedback",
+        "a scorer name with U+0000",
         "a scorer with the name of an evaluator",
         "evaluators as one string",
     ],

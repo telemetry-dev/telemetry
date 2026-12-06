@@ -61,6 +61,21 @@ function result(overrides: Record<string, unknown> = {}): Record<string, unknown
   };
 }
 
+function unstorable(value: unknown): boolean {
+  if (typeof value === "string") {
+    // UTF-8 cannot hold a lone surrogate, so the round trip changes a text that has one.
+    return (
+      value.includes("\0") || new TextDecoder().decode(new TextEncoder().encode(value)) !== value
+    );
+  }
+
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    Object.entries(value).some(([key, field]) => unstorable(key) || unstorable(field))
+  );
+}
+
 /**
  * The Evals routes of telemetry.dev, in memory: pages of a dataset version with a cursor, an
  * experiment that takes item posts of at most 100 and skips repeats, and its result.
@@ -88,6 +103,19 @@ function fakeApi(
       signal: init?.signal ?? undefined,
     };
     requests.push(request);
+
+    // As the API, which refuses the whole body for one such character, in a key too.
+    if (unstorable(request.body)) {
+      return Response.json(
+        {
+          error: {
+            code: "invalid_request",
+            message: "Text in the body cannot hold U+0000 or a lone surrogate",
+          },
+        },
+        { status: 400 },
+      );
+    }
 
     const overridden = options.override?.(request);
 
@@ -386,7 +414,7 @@ test("a task that throws fails only its item", async () => {
 });
 
 test("an output or an error that cannot be encoded does not stop the run", async () => {
-  const api = fakeApi({ items: [datasetItem(1), datasetItem(2), datasetItem(3)] });
+  const api = fakeApi({ items: [1, 2, 3, 4, 5].map((number) => datasetItem(number)) });
   const cycle: Record<string, unknown> = {};
   cycle.self = cycle;
   const unreadable = Object.defineProperty(new Error(), "message", {
@@ -398,14 +426,18 @@ test("an output or an error that cannot be encoded does not stop the run", async
   const outcome = await experiment(api, {
     task: (item) => {
       if (item.number === 3) throw unreadable;
+      // 120,001 UTF-16 units, so the cut at 100,000 falls inside an emoji.
+      if (item.number === 4) return "a" + "😀".repeat(60_000);
+      if (item.number === 5) return "reply with a NUL \0 inside";
 
       return item.number === 1 ? cycle : 10n;
     },
-    // A lone surrogate, which UTF-8 cannot hold.
-    scorers: { tone: () => "\ud83d" },
+    // A lone surrogate and U+0000, which the API refuses in any text of a post.
+    scorers: { tone: () => ({ label: "\ud83d", reason: "\0" }) },
   });
 
   expect(outcome.status).toBe("completed");
+  const tones = [{ name: "tone", label: "\ufffd", reason: "\ufffd" }];
   expect(
     api
       .posts()
@@ -417,9 +449,11 @@ test("an output or an error that cannot be encoded does not stop the run", async
         run.scores,
       ]),
   ).toEqual([
-    [null, undefined, [{ name: "tone", label: "\ud83d" }]],
-    [null, undefined, [{ name: "tone", label: "\ud83d" }]],
+    [null, undefined, tones],
+    [null, undefined, tones],
     [null, "A value that cannot be converted to a string was thrown", undefined],
+    ["a" + "😀".repeat(49_992) + "...[truncated]", undefined, tones],
+    ["reply with a NUL \ufffd inside", undefined, tones],
   ]);
   expect(routes(api.requests)).toContain(`POST /v1/experiments/${EXPERIMENT_ID}/complete`);
 });
@@ -515,6 +549,69 @@ test("a failed post of items stops new items, completes the experiment, and reje
   ]);
 });
 
+test("after a failed post of items, the runs that finish later are still posted before the complete", async () => {
+  let postSeen!: () => void;
+  const seen = new Promise<void>((resolve) => (postSeen = resolve));
+  let posts = 0;
+  const api = fakeApi({
+    items: Array.from({ length: 300 }, (_, index) => datasetItem(index + 1)),
+    override: (request) => {
+      if (!request.url.pathname.endsWith("/items") || posts++ > 0) return undefined;
+
+      postSeen();
+
+      return Response.json(
+        { error: { code: "item_not_found", message: "support-golden v3 has no item" } },
+        { status: 422 },
+      );
+    },
+  });
+  let started = 0;
+
+  const error = await experiment(api, {
+    concurrency: 2,
+    task: async (item) => {
+      started += 1;
+      // The runs after the first 100 end only once the post of the first 100 has failed.
+      if (item.number > 100) await seen;
+
+      return "ok";
+    },
+  }).catch((caught: unknown) => caught);
+
+  expect(error).toMatchObject({ code: "item_not_found", status: 422 });
+  const [, later] = api.posts();
+  expect(later.length).toBeGreaterThan(0);
+  expect(later.length).toBe(started - 100);
+  expect(routes(api.requests).at(-1)).toBe(`POST /v1/experiments/${EXPERIMENT_ID}/complete`);
+});
+
+test("the run whose result sets off a failed post of 4 MiB is posted before the complete", async () => {
+  let posts = 0;
+  const api = fakeApi({
+    items: Array.from({ length: 40 }, (_, index) => datasetItem(index + 1)),
+    override: (request) =>
+      request.url.pathname.endsWith("/items") && posts++ === 0
+        ? Response.json({ error: { code: "internal", message: "down" } }, { status: 400 })
+        : undefined,
+  });
+  let started = 0;
+
+  await experiment(api, {
+    concurrency: 1,
+    task: () => {
+      started += 1;
+
+      // About 200 KB of JSON, so that a run of about 21 sets off the post at 4 MiB.
+      return "😀".repeat(60_000);
+    },
+  }).catch(() => undefined);
+
+  const [first, later] = api.posts();
+  expect(later).toHaveLength(1);
+  expect(first.length + later.length).toBe(started);
+});
+
 test.each<{ name: string; status: number; key: string; started: number; clientUrl?: string }>([
   {
     name: "a 401 for the key of the run stops new items",
@@ -581,6 +678,8 @@ test.each<{ name: string; status: number; key: string; started: number; clientUr
         message:
           "The API key was not accepted, so no more items run: telemetry.dev trace ingest failed: 401 refused with 401",
       });
+      // The runs that finished are still posted, so the server ends the experiment with them.
+      expect(api.posts().flat()).toHaveLength(2);
       expect(routes(api.requests).at(-1)).toBe(`POST /v1/experiments/${EXPERIMENT_ID}/complete`);
     } else {
       expect(outcome).not.toBeInstanceOf(Error);
@@ -612,6 +711,29 @@ test("a complete that fails after a failed run goes to onError, and the run reje
   });
   expect(routes(api.requests).filter((route) => route.endsWith("/complete"))).toHaveLength(1);
   expect(errors.map((error) => (error as ExperimentError).code)).toEqual(["invalid_api_key"]);
+});
+
+test("a post that fails after an earlier error goes to onError, and the run rejects with the first error", async () => {
+  const errors: Error[] = [];
+  setup({ environment: "experiment", onError: (error) => errors.push(error) });
+  const refused = (code: string) =>
+    Response.json({ error: { code, message: "refused" } }, { status: 422 });
+  const api = fakeApi({
+    items: [1, 2, 3].map((number) => datasetItem(number)),
+    pageSize: 2,
+    override: (request) => {
+      if (request.url.searchParams.has("cursor")) return refused("invalid_cursor");
+      if (request.url.pathname.endsWith("/items")) return refused("item_not_found");
+
+      return undefined;
+    },
+  });
+
+  // The page fetch fails first, then the post of the two runs that finished before it.
+  await expect(experiment(api, { concurrency: 1 })).rejects.toMatchObject({
+    code: "invalid_cursor",
+  });
+  expect(errors.map((error) => (error as ExperimentError).code)).toEqual(["item_not_found"]);
 });
 
 test("an item post that fails with 500 goes again, and the server skips the runs it has", async () => {
@@ -1235,6 +1357,13 @@ test.each([
     {},
     { scorers: { user_feedback: () => 1 } },
     "user_feedback is the score of user feedback. Name the scorer another way.",
+  ],
+  [
+    // It would go in every item run, and the API refuses each post that holds it.
+    "a scorer name with U+0000",
+    {},
+    { scorers: { "tone\0": () => 1 } },
+    "scorers must map trimmed score names of 1 to 64 characters, without U+0000 or a lone surrogate, to functions",
   ],
   [
     "a scorer with the name of an evaluator",

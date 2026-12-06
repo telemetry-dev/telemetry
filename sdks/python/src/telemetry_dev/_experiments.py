@@ -369,8 +369,8 @@ def _prepare(
             or not callable(scorer)
         ):
             raise TypeError(
-                f"scorers must map score names of 1 to {MAX_SCORE_NAME_LENGTH} characters "
-                "to functions"
+                f"scorers must map trimmed score names of 1 to {MAX_SCORE_NAME_LENGTH} characters, "
+                "without U+0000 or a lone surrogate, to functions"
             )
         if not asynchronous and inspect.iscoroutinefunction(scorer):
             raise TypeError(f"The scorer {scorer_name} is async: use run_experiment_async")
@@ -428,8 +428,26 @@ def _prepare(
 
 
 def _valid_score_name(name: str) -> bool:
-    """A trimmed name of 1 to 64 characters, as the API stores score names."""
-    return 0 < utf16_length(name) <= MAX_SCORE_NAME_LENGTH and name.strip() == name
+    """A trimmed name of 1 to 64 characters, as the API stores score names. A name goes in every
+    item run, and the API refuses a whole post for one unstorable character, so a name with one
+    is refused before the run instead of replaced."""
+    return (
+        0 < utf16_length(name) <= MAX_SCORE_NAME_LENGTH
+        and name.strip() == name
+        and not _unstorable(name)
+    )
+
+
+def _unstorable(text: str) -> bool:
+    """Whether the API would refuse ``text``: it holds U+0000 or a surrogate without its pair. A
+    pair held as two code points goes as one character, so it is storable."""
+    if "\x00" in text:
+        return True
+    try:
+        text.encode("utf-16-le", "surrogatepass").decode("utf-16-le")
+    except UnicodeDecodeError:
+        return True
+    return False
 
 
 def _is_int(value: object) -> TypeGuard[int]:
@@ -577,9 +595,14 @@ class _Batch:
         size = len(json_dumps(result, default=None).encode())
         with self._lock:
             if self._pending and self._bytes + size > _MAX_BATCH_BYTES:
-                self._send()
-            self._pending.append(result)
-            self._bytes += size
+                # The result is kept before the earlier ones go, so a failed post does not lose it.
+                earlier = self._pending
+                self._pending = [result]
+                self._bytes = size
+                self._post(earlier)
+            else:
+                self._pending.append(result)
+                self._bytes += size
             if len(self._pending) >= _MAX_BATCH_ITEMS:
                 self._send()
 
@@ -629,7 +652,7 @@ def _run_items(api: Api, run: _Run, created: _Created, runs: _Runs) -> None:
                 # A copy for each item: one Context cannot run in two threads at the same time.
                 batch.add(caller.copy().run(_run_item, run, created, item, api.on_error))
             except Exception as exc:
-                failures.append(exc)
+                _stop(api, failures, exc)
 
     with ThreadPoolExecutor(run.concurrency, thread_name_prefix="telemetry-dev-experiment") as pool:
         futures = [pool.submit(worker) for _ in range(run.concurrency)]
@@ -637,10 +660,10 @@ def _run_items(api: Api, run: _Run, created: _Created, runs: _Runs) -> None:
             for future in futures:
                 future.result()
         except BaseException as exc:
-            # Stops the workers, for example after Ctrl-C.
+            # Stops the workers, for example after Ctrl-C. Leaving the with waits for the running
+            # items, and _end_items then sends their results too.
             failures.append(exc)
-            raise
-    _end_items(batch, runs, failures)
+    _end_items(api, batch, runs, failures)
 
 
 async def _run_items_async(api: Api, run: _Run, created: _Created, runs: _Runs) -> None:
@@ -648,20 +671,42 @@ async def _run_items_async(api: Api, run: _Run, created: _Created, runs: _Runs) 
     failures: list[BaseException] = []
 
     async def worker() -> None:
-        while not failures:
-            try:
-                _check_key(api)
-                item = await asyncio.to_thread(runs.next)
-                if item is None:
-                    return
-                result = await _run_item_async(run, created, item, api.on_error)
-                await asyncio.to_thread(batch.add, result)
-            except Exception as exc:
-                failures.append(exc)
+        try:
+            while not failures:
+                try:
+                    _check_key(api)
+                    item = await asyncio.to_thread(runs.next)
+                    if item is None:
+                        return
+                    result = await _run_item_async(run, created, item, api.on_error)
+                    add = asyncio.ensure_future(asyncio.to_thread(batch.add, result))
+                    try:
+                        await asyncio.shield(add)
+                    except asyncio.CancelledError:
+                        # The add goes on in its thread. Waiting for it keeps the result out of a
+                        # batch that _end_items has already sent.
+                        await asyncio.wait({add})
+                        error = add.exception()
+                        if error is not None:
+                            _stop(api, failures, error)
+                        raise
+                except Exception as exc:
+                    _stop(api, failures, exc)
+        except BaseException as exc:
+            # A cancel, or a stop that a task raises, also stops the other workers.
+            failures.append(exc)
+            raise
 
-    # gather runs each worker in its own task, with its own copy of the context.
-    await asyncio.gather(*(worker() for _ in range(run.concurrency)))
-    await asyncio.to_thread(_end_items, batch, runs, failures)
+    # gather runs each worker in its own task, with its own copy of the context. Without
+    # return_exceptions, gather ends as soon as one worker ends with a cancel, while another may
+    # still be adding its result, which _end_items would then not send.
+    try:
+        await asyncio.gather(*(worker() for _ in range(run.concurrency)), return_exceptions=True)
+    except BaseException as exc:
+        # A cancel, as asyncio.run makes of Ctrl-C, cancels the running items; the results of
+        # those that finished are still sent.
+        failures.append(exc)
+    await asyncio.to_thread(_end_items, api, batch, runs, failures)
 
 
 def _check_key(api: Api) -> None:
@@ -701,15 +746,34 @@ def _traces() -> dict[str, Any]:
     return {"traced": True}
 
 
-def _end_items(batch: _Batch, runs: _Runs, failures: list[BaseException]) -> None:
-    if not failures:
-        try:
-            batch.flush()
-        except Exception as exc:
-            failures.append(exc)
+# The on_error label of an error of the run that another error is raised in place of.
+_NOT_RAISED = "an experiment run error was not raised, because another error was"
+
+
+def _stop(api: Api, failures: list[BaseException], error: BaseException) -> None:
+    """Records an error that stops the run. _end_items raises the first one, or reports it when an
+    interrupt or a cancel goes first; a later one goes to on_error here, since neither happens to
+    it."""
+    failures.append(error)
+    if failures[0] is not error:
+        report_error(api.on_error, _NOT_RAISED, error)
+
+
+def _end_items(api: Api, batch: _Batch, runs: _Runs, failures: list[BaseException]) -> None:
+    """Sends the results that the batch still holds, also after a failure, so that the server
+    ends the experiment with the runs that finished. Then raises the first failure; a stop such
+    as Ctrl-C or a cancel goes before an error of the run, so that the caller's interrupt or
+    timeout still works, and the error then goes to on_error."""
+    try:
+        batch.flush()
+    except Exception as exc:
+        _stop(api, failures, exc)
     if failures:
         runs.close()
-        raise failures[0]
+        raised = next((f for f in failures if not isinstance(f, Exception)), failures[0])
+        if raised is not failures[0]:
+            report_error(api.on_error, _NOT_RAISED, failures[0])
+        raise raised
 
 
 def _run_item(
@@ -873,7 +937,7 @@ def _to_score(name: str, result: object) -> dict[str, Any] | None:
     elif isinstance(result, (int, float)):
         score["value"] = result
     elif isinstance(result, str):
-        score["label"] = result.strip()
+        score["label"] = _storable(result.strip())
     elif isinstance(result, Mapping):
         fields = cast("Mapping[str, object]", result)
         value, label, reason = fields.get("value"), fields.get("label"), fields.get("reason")
@@ -885,9 +949,9 @@ def _to_score(name: str, result: object) -> dict[str, Any] | None:
         elif value is not None:
             score["value"] = value
         if isinstance(label, str):
-            score["label"] = label.strip()
+            score["label"] = _storable(label.strip())
         if isinstance(reason, str):
-            score["reason"] = truncate(reason, MAX_REASON_LENGTH)
+            score["reason"] = truncate(_storable(reason), MAX_REASON_LENGTH)
     else:
         raise TypeError(f"returned a {type(result).__name__}")
     problem = check_value(name, score.get("value"), score.get("label"))
@@ -909,7 +973,7 @@ def _output_text(output: Any) -> str | None:
         text = output if isinstance(output, str) else json_dumps(output)
     except Exception:
         return None
-    return truncate(_well_formed(text), _MAX_OUTPUT_LENGTH)
+    return truncate(_storable(text), _MAX_OUTPUT_LENGTH)
 
 
 def _error_text(error: BaseException) -> str:
@@ -918,12 +982,18 @@ def _error_text(error: BaseException) -> str:
     except Exception:
         # A __str__ that raises.
         return type(error).__name__
-    return _well_formed(text)
+    return _storable(text)
 
 
-def _well_formed(text: str) -> str:
-    # truncate fails on a lone surrogate, which a str can hold, so each one becomes U+FFFD.
-    return text.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
+def _storable(text: str) -> str:
+    """The text with U+0000 and each lone surrogate as U+FFFD. The API refuses a whole post of up
+    to 100 item runs for one of them, and truncate fails on a lone surrogate, which a str can
+    hold."""
+    return (
+        text.encode("utf-16-le", "surrogatepass")
+        .decode("utf-16-le", "replace")
+        .replace("\x00", "\ufffd")
+    )
 
 
 def _close(awaitable: object) -> None:
