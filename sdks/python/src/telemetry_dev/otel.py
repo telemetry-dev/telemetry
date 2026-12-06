@@ -22,6 +22,7 @@ from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor
 from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
 
 from ._capture import DEFAULT_MAX_STREAM_BYTES
+from ._capture_policy import CapturePolicy, capture_probe
 from ._config import SDK_VERSION, report_error, resolve_config, warn_missing_api_key
 from ._export import (
     DEFAULT_MAX_QUEUE_BYTES,
@@ -54,8 +55,12 @@ class _NoOpSpanExporter(SpanExporter):
 
 
 def _otlp_span_exporter(
-    api_key: str | None, base_url: str | None, timeout: float
-) -> OTLPSpanExporter | None:
+    api_key: str | None,
+    base_url: str | None,
+    timeout: float,
+    failures: ExportFailures,
+    on_error: Callable[[BaseException], None] | None = None,
+) -> ReportingSpanExporter | None:
     config = resolve_config(api_key=api_key, base_url=base_url)
     if config.api_key is None:
         warn_missing_api_key(
@@ -63,15 +68,25 @@ def _otlp_span_exporter(
             "hide this message."
         )
         return None
-    return OTLPSpanExporter(
-        endpoint=f"{config.base_url}/v1/traces",
-        headers={
-            "Authorization": f"Bearer {config.api_key}",
-            "X-Telemetry-Dev-SDK": "telemetry-dev",
-        },
-        compression=Compression.Gzip,
-        timeout=timeout,
-        session=otlp_session(),
+    endpoint = f"{config.base_url}/v1/traces"
+    headers = {
+        "Authorization": f"Bearer {config.api_key}",
+        "X-Telemetry-Dev-SDK": "telemetry-dev",
+    }
+    capture = CapturePolicy()
+    session = otlp_session(capture)
+    return ReportingSpanExporter(
+        OTLPSpanExporter(
+            endpoint=endpoint,
+            headers=headers,
+            compression=Compression.Gzip,
+            timeout=timeout,
+            session=session,
+        ),
+        failures,
+        on_error,
+        capture=capture,
+        probe=capture_probe(capture, session, endpoint, headers, timeout, "resourceSpans"),
     )
 
 
@@ -86,10 +101,8 @@ def create_telemetry_span_exporter(
     Each request is at most 16 MiB, the ingest's limit; a larger batch is sent in several
     requests, and a span over the limit has its longest string attributes cut.
     """
-    exporter = _otlp_span_exporter(api_key, base_url, timeout)
-    if exporter is None:
-        return _NoOpSpanExporter()
-    return ReportingSpanExporter(exporter, ExportFailures(None))
+    exporter = _otlp_span_exporter(api_key, base_url, timeout, ExportFailures(None))
+    return _NoOpSpanExporter() if exporter is None else exporter
 
 
 class TelemetrySpanProcessor(SpanProcessor):
@@ -143,10 +156,12 @@ class TelemetrySpanProcessor(SpanProcessor):
         failures = ExportFailures(on_error)
 
         if span_exporter is None:
-            exporter = _otlp_span_exporter(config.api_key, config.base_url, _EXPORTER_TIMEOUT_S)
+            exporter = _otlp_span_exporter(
+                config.api_key, config.base_url, _EXPORTER_TIMEOUT_S, failures, on_error
+            )
             if exporter is None:
                 return
-            span_exporter = ReportingSpanExporter(exporter, failures, on_error)
+            span_exporter = exporter
 
         if metrics_recorder is None and metrics and config.api_key is not None:
             resource = Resource.create(

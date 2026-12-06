@@ -24,6 +24,7 @@ from opentelemetry.sdk._logs.export import LogRecordExporter, LogRecordExportRes
 from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
 
+from ._capture_policy import CapturePolicy, attributes_without_content, span_without_content
 from ._config import logger, report_error
 from ._process_lock import ProcessLock
 from ._serialize import TRUNCATION_MARKER, truncate, utf16_length
@@ -113,6 +114,36 @@ def _log_with_values(item: Any, attributes: Mapping[str, Any], body: Any) -> Any
     fitted = copy.copy(item)
     object.__setattr__(fitted, "log_record", log_record)
     return fitted
+
+
+def _log_without_content(item: Any) -> Any:
+    attributes = attributes_without_content(item.log_record.attributes or {})
+    return item if attributes is None else _log_with_values(item, attributes, item.log_record.body)
+
+
+def _record_resource(item: Any) -> Any:
+    """The resource of a span or log record. A log record of OpenTelemetry before the frozen
+    ReadableLogRecord holds it in log_record."""
+    resource = getattr(item, "resource", None)
+    if resource is None:
+        resource = getattr(getattr(item, "log_record", None), "resource", None)
+    return resource
+
+
+def _follow_capture(
+    records: list[Any],
+    capture: CapturePolicy | None,
+    probe: Callable[[Any], None] | None,
+    without_content: Callable[[Any], Any],
+) -> list[Any]:
+    """The records to export: as recorded, or without content while the project's capture
+    answer is off or unknown. Runs outside ``exporting()``, so that the probe's response does not
+    count as the export's."""
+    if capture is None or probe is None or not records:
+        return records
+    if capture.allows(lambda: probe(_record_resource(records[0]))):
+        return records
+    return [without_content(record) for record in records]
 
 
 def _fit_log(item: Any) -> Any:
@@ -589,14 +620,20 @@ def _retry_after_s(response: requests.Response) -> float | None:
     return max(0.0, date.timestamp() - time.time())
 
 
-def otlp_session() -> requests.Session:
+def otlp_session(capture: CapturePolicy | None = None) -> requests.Session:
     """A session for an OTLP exporter of this SDK. It retries as the TypeScript transport does
     (but among request errors, only a failed connection), and keeps the last response of an
     export that the ingest refused, so that the failure names the reason that the ingest gave.
     The OTLP exporter sends on the thread of the export, thus the response is kept for that
-    thread."""
+    thread. With ``capture``, each response updates the project's capture answer."""
     session = _OtlpSession()
     session.hooks["response"].append(_keep_refused)
+    if capture is not None:
+
+        def observe(response: requests.Response, *args: Any, **kwargs: Any) -> None:
+            capture.observe(response)
+
+        session.hooks["response"].append(observe)
     return session
 
 
@@ -874,16 +911,25 @@ class ReportingSpanExporter(SpanExporter):
         inner: SpanExporter,
         failures: ExportFailures,
         on_error: Callable[[BaseException], None] | None = None,
+        capture: CapturePolicy | None = None,
+        probe: Callable[[Any], None] | None = None,
     ) -> None:
         self._inner = inner
         self._failures = failures
         self._on_error = on_error
+        self._capture = capture
+        self._probe = probe
 
     def export(self, spans: Any) -> SpanExportResult:
+        try:
+            records = _follow_capture(list(spans), self._capture, self._probe, span_without_content)
+        except BaseException as exc:
+            self._failures.report("span export failed", export_failure("span", exc))
+            return SpanExportResult.FAILURE
         with exporting():
             try:
                 result = _send_within_limit(
-                    list(spans),
+                    records,
                     bound=_span_bound,
                     size=lambda batch: encode_spans(batch).ByteSize(),
                     fit=_fit_span,
@@ -960,16 +1006,25 @@ class ReportingLogExporter(LogRecordExporter):
         inner: LogRecordExporter,
         failures: ExportFailures,
         on_error: Callable[[BaseException], None] | None = None,
+        capture: CapturePolicy | None = None,
+        probe: Callable[[Any], None] | None = None,
     ) -> None:
         self._inner = inner
         self._failures = failures
         self._on_error = on_error
+        self._capture = capture
+        self._probe = probe
 
     def export(self, batch: Any) -> LogRecordExportResult:
+        try:
+            records = _follow_capture(list(batch), self._capture, self._probe, _log_without_content)
+        except BaseException as exc:
+            self._failures.report("log export failed", export_failure("log", exc))
+            return LogRecordExportResult.FAILURE
         with exporting():
             try:
                 result = _send_within_limit(
-                    list(batch),
+                    records,
                     bound=_log_bound,
                     size=lambda records: encode_logs(records).ByteSize(),
                     fit=_fit_log,

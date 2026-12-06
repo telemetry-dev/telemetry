@@ -25,6 +25,7 @@ import {
   AlsContextManager,
   BATCHED_METRIC_INTERVAL_MS,
   batchExportTimeoutMillis,
+  createCapturePolicy,
   createExportFailures,
   createLogExporter,
   createMetricExporter,
@@ -256,6 +257,7 @@ function initInner(options?: TelemetryOptions, overrides?: ClientOverrides): Tel
     onError: config.onError,
     exportTimeoutMillis: config.batch.exportTimeoutMillis,
     failures,
+    capture: createCapturePolicy(),
   };
   const headers = config.apiKey ? otlpHeaders(config.apiKey, config.sdkName) : undefined;
 
