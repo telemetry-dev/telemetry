@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.2.11](https://github.com/telemetry-dev/telemetry/compare/sdk-v0.2.10...sdk-v0.2.11) (2026-12-06)
+
+
+### Features
+
+* **sdk:** leave content out while the project's capture is off ([#247](https://github.com/telemetry-dev/telemetry/issues/247)) ([ac7e402](https://github.com/telemetry-dev/telemetry/commit/ac7e4020c82ae380f787b9e13b196307b7ae9f19))
+* **sdk:** report delivery from flush and warn once without an api key ([#243](https://github.com/telemetry-dev/telemetry/issues/243)) ([d20d772](https://github.com/telemetry-dev/telemetry/commit/d20d77248efce3c2c3482889619b3d565eca3272))
+
+
+### Bug Fixes
+
+* **sdk:** keep experiment runs that bad text or a stopped run dropped ([#246](https://github.com/telemetry-dev/telemetry/issues/246)) ([c05bc29](https://github.com/telemetry-dev/telemetry/commit/c05bc2953af348227284b010ffdaee6e65c351fb))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @telemetry-dev/otel bumped to 0.2.6
+
 ## [0.2.10](https://github.com/telemetry-dev/telemetry/compare/sdk-v0.2.9...sdk-v0.2.10) (2026-12-01)
 
 
