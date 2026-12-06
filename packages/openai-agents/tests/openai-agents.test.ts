@@ -697,11 +697,17 @@ test("spans that end after their trace still reach the root", async () => {
   makeProcessor({}, [slow]);
   await runCommand("true");
 
-  await vi.waitFor(async () =>
+  // The slow processor delays each span end by 20 ms, in order. The model calls are exported
+  // before the agent and task spans that end after them; the task span ends last, after sandbox
+  // cleanup, so once it is exported every span of the run is.
+  await vi.waitFor(async () => {
+    const spans = await exported();
     expect(
-      (await exported()).filter((span) => span.attributes["gen_ai.operation.name"] === "chat"),
-    ).toHaveLength(2),
-  );
+      spans.filter((span) => span.attributes["gen_ai.operation.name"] === "chat"),
+    ).toHaveLength(2);
+    only(spans, named("invoke_agent coder"));
+    only(spans, (span) => span.name.startsWith("task "));
+  });
 
   expectConnected(await exported(), "workflow");
 });
