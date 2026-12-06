@@ -64,7 +64,9 @@ function result(overrides: Record<string, unknown> = {}): Record<string, unknown
 function unstorable(value: unknown): boolean {
   if (typeof value === "string") {
     // UTF-8 cannot hold a lone surrogate, so the round trip changes a text that has one.
-    return value.includes("\0") || new TextDecoder().decode(new TextEncoder().encode(value)) !== value;
+    return (
+      value.includes("\0") || new TextDecoder().decode(new TextEncoder().encode(value)) !== value
+    );
   }
 
   return (
