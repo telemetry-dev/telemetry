@@ -538,7 +538,8 @@ async function fetchPage(
 
 /**
  * Runs the items, `concurrency` at a time, and posts each result. A post or a page fetch that
- * fails stops the run: no new item starts, and runItems rejects when the running items end.
+ * fails stops the run: no new item starts, and when the running items end, runItems sends the
+ * results it still holds and rejects.
  */
 async function runItems(
   api: Authed,
@@ -558,6 +559,12 @@ async function runItems(
   );
 
   let failure: { error: unknown } | undefined;
+  // The first error is thrown when the running items end; a later one goes to onError, since
+  // nothing would throw it.
+  const stop = (error: unknown) => {
+    if (failure === undefined) failure = { error };
+    else reportError(api.onError, error);
+  };
 
   const worker = async () => {
     while (failure === undefined) {
@@ -577,7 +584,7 @@ async function runItems(
       }
 
       const next = await runs.next().catch((error: unknown) => {
-        failure ??= { error };
+        stop(error);
 
         return { done: true as const, value: undefined };
       });
@@ -586,19 +593,14 @@ async function runItems(
 
       await runItem(run, experiment, next.value, api.onError)
         .then((result) => batch.add(result))
-        .catch((error: unknown) => {
-          failure ??= { error };
-        });
+        .catch(stop);
     }
   };
 
   await Promise.all(Array.from({ length: run.concurrency }, worker));
 
-  if (failure === undefined) {
-    await batch.flush().catch((error: unknown) => {
-      failure = { error };
-    });
-  }
+  // Also after a failure, so that the server ends the experiment with the runs that finished.
+  await batch.flush().catch(stop);
 
   if (failure !== undefined) {
     await runs.return(undefined);
@@ -646,6 +648,14 @@ function itemBatch(post: (results: ItemResult[]) => Promise<unknown>) {
   let bytes = 0;
   let queue: Promise<unknown> = Promise.resolve();
 
+  // Each step starts when the one before it ends, also when its post failed, so that a result
+  // that finishes later is still kept for the flush at the end of the run.
+  const enqueue = (step: () => Promise<unknown>): Promise<unknown> => {
+    queue = queue.catch(() => undefined).then(step);
+
+    return queue;
+  };
+
   const send = async () => {
     const results = pending;
     pending = [];
@@ -657,20 +667,23 @@ function itemBatch(post: (results: ItemResult[]) => Promise<unknown>) {
     add(result: ItemResult): Promise<unknown> {
       const size = new TextEncoder().encode(JSON.stringify(result)).length;
 
-      queue = queue.then(async () => {
-        if (pending.length > 0 && bytes + size > MAX_BATCH_BYTES) await send();
-        pending.push(result);
-        bytes += size;
+      return enqueue(async () => {
+        if (pending.length > 0 && bytes + size > MAX_BATCH_BYTES) {
+          // The result is kept before the earlier ones go, so a failed post does not lose it.
+          const earlier = pending;
+          pending = [result];
+          bytes = size;
+          await post(earlier);
+        } else {
+          pending.push(result);
+          bytes += size;
+        }
 
         if (pending.length >= MAX_BATCH_ITEMS) await send();
       });
-
-      return queue;
     },
     flush(): Promise<unknown> {
-      queue = queue.then(() => (pending.length > 0 ? send() : undefined));
-
-      return queue;
+      return enqueue(async () => (pending.length > 0 ? send() : undefined));
     },
   };
 }

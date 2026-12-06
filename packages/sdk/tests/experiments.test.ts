@@ -547,6 +547,69 @@ test("a failed post of items stops new items, completes the experiment, and reje
   ]);
 });
 
+test("after a failed post of items, the runs that finish later are still posted before the complete", async () => {
+  let postSeen!: () => void;
+  const seen = new Promise<void>((resolve) => (postSeen = resolve));
+  let posts = 0;
+  const api = fakeApi({
+    items: Array.from({ length: 300 }, (_, index) => datasetItem(index + 1)),
+    override: (request) => {
+      if (!request.url.pathname.endsWith("/items") || posts++ > 0) return undefined;
+
+      postSeen();
+
+      return Response.json(
+        { error: { code: "item_not_found", message: "support-golden v3 has no item" } },
+        { status: 422 },
+      );
+    },
+  });
+  let started = 0;
+
+  const error = await experiment(api, {
+    concurrency: 2,
+    task: async (item) => {
+      started += 1;
+      // The runs after the first 100 end only once the post of the first 100 has failed.
+      if (item.number > 100) await seen;
+
+      return "ok";
+    },
+  }).catch((caught: unknown) => caught);
+
+  expect(error).toMatchObject({ code: "item_not_found", status: 422 });
+  const [, later] = api.posts();
+  expect(later.length).toBeGreaterThan(0);
+  expect(later.length).toBe(started - 100);
+  expect(routes(api.requests).at(-1)).toBe(`POST /v1/experiments/${EXPERIMENT_ID}/complete`);
+});
+
+test("the run whose result sets off a failed post of 4 MiB is posted before the complete", async () => {
+  let posts = 0;
+  const api = fakeApi({
+    items: Array.from({ length: 40 }, (_, index) => datasetItem(index + 1)),
+    override: (request) =>
+      request.url.pathname.endsWith("/items") && posts++ === 0
+        ? Response.json({ error: { code: "internal", message: "down" } }, { status: 400 })
+        : undefined,
+  });
+  let started = 0;
+
+  await experiment(api, {
+    concurrency: 1,
+    task: () => {
+      started += 1;
+
+      // About 200 KB of JSON, so that a run of about 21 sets off the post at 4 MiB.
+      return "😀".repeat(60_000);
+    },
+  }).catch(() => undefined);
+
+  const [first, later] = api.posts();
+  expect(later).toHaveLength(1);
+  expect(first.length + later.length).toBe(started);
+});
+
 test.each<{ name: string; status: number; key: string; started: number; clientUrl?: string }>([
   {
     name: "a 401 for the key of the run stops new items",
@@ -613,6 +676,8 @@ test.each<{ name: string; status: number; key: string; started: number; clientUr
         message:
           "The API key was not accepted, so no more items run: telemetry.dev trace ingest failed: 401 refused with 401",
       });
+      // The runs that finished are still posted, so the server ends the experiment with them.
+      expect(api.posts().flat()).toHaveLength(2);
       expect(routes(api.requests).at(-1)).toBe(`POST /v1/experiments/${EXPERIMENT_ID}/complete`);
     } else {
       expect(outcome).not.toBeInstanceOf(Error);
@@ -644,6 +709,29 @@ test("a complete that fails after a failed run goes to onError, and the run reje
   });
   expect(routes(api.requests).filter((route) => route.endsWith("/complete"))).toHaveLength(1);
   expect(errors.map((error) => (error as ExperimentError).code)).toEqual(["invalid_api_key"]);
+});
+
+test("a post that fails after an earlier error goes to onError, and the run rejects with the first error", async () => {
+  const errors: Error[] = [];
+  setup({ environment: "experiment", onError: (error) => errors.push(error) });
+  const refused = (code: string) =>
+    Response.json({ error: { code, message: "refused" } }, { status: 422 });
+  const api = fakeApi({
+    items: [1, 2, 3].map((number) => datasetItem(number)),
+    pageSize: 2,
+    override: (request) => {
+      if (request.url.searchParams.has("cursor")) return refused("invalid_cursor");
+      if (request.url.pathname.endsWith("/items")) return refused("item_not_found");
+
+      return undefined;
+    },
+  });
+
+  // The page fetch fails first, then the post of the two runs that finished before it.
+  await expect(experiment(api, { concurrency: 1 })).rejects.toMatchObject({
+    code: "invalid_cursor",
+  });
+  expect(errors.map((error) => (error as ExperimentError).code)).toEqual(["item_not_found"]);
 });
 
 test("an item post that fails with 500 goes again, and the server skips the runs it has", async () => {

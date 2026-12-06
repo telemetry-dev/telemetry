@@ -595,9 +595,14 @@ class _Batch:
         size = len(json_dumps(result, default=None).encode())
         with self._lock:
             if self._pending and self._bytes + size > _MAX_BATCH_BYTES:
-                self._send()
-            self._pending.append(result)
-            self._bytes += size
+                # The result is kept before the earlier ones go, so a failed post does not lose it.
+                earlier = self._pending
+                self._pending = [result]
+                self._bytes = size
+                self._post(earlier)
+            else:
+                self._pending.append(result)
+                self._bytes += size
             if len(self._pending) >= _MAX_BATCH_ITEMS:
                 self._send()
 
@@ -647,7 +652,7 @@ def _run_items(api: Api, run: _Run, created: _Created, runs: _Runs) -> None:
                 # A copy for each item: one Context cannot run in two threads at the same time.
                 batch.add(caller.copy().run(_run_item, run, created, item, api.on_error))
             except Exception as exc:
-                failures.append(exc)
+                _stop(api, failures, exc)
 
     with ThreadPoolExecutor(run.concurrency, thread_name_prefix="telemetry-dev-experiment") as pool:
         futures = [pool.submit(worker) for _ in range(run.concurrency)]
@@ -655,10 +660,10 @@ def _run_items(api: Api, run: _Run, created: _Created, runs: _Runs) -> None:
             for future in futures:
                 future.result()
         except BaseException as exc:
-            # Stops the workers, for example after Ctrl-C.
+            # Stops the workers, for example after Ctrl-C. Leaving the with waits for the running
+            # items, and _end_items then sends their results too.
             failures.append(exc)
-            raise
-    _end_items(batch, runs, failures)
+    _end_items(api, batch, runs, failures)
 
 
 async def _run_items_async(api: Api, run: _Run, created: _Created, runs: _Runs) -> None:
@@ -673,13 +678,28 @@ async def _run_items_async(api: Api, run: _Run, created: _Created, runs: _Runs) 
                 if item is None:
                     return
                 result = await _run_item_async(run, created, item, api.on_error)
-                await asyncio.to_thread(batch.add, result)
+                add = asyncio.ensure_future(asyncio.to_thread(batch.add, result))
+                try:
+                    await asyncio.shield(add)
+                except asyncio.CancelledError:
+                    # The add goes on in its thread. Waiting for it keeps the result out of a
+                    # batch that _end_items has already sent.
+                    await asyncio.wait({add})
+                    error = add.exception()
+                    if error is not None:
+                        _stop(api, failures, error)
+                    raise
             except Exception as exc:
-                failures.append(exc)
+                _stop(api, failures, exc)
 
     # gather runs each worker in its own task, with its own copy of the context.
-    await asyncio.gather(*(worker() for _ in range(run.concurrency)))
-    await asyncio.to_thread(_end_items, batch, runs, failures)
+    try:
+        await asyncio.gather(*(worker() for _ in range(run.concurrency)))
+    except BaseException as exc:
+        # A cancel, as asyncio.run makes of Ctrl-C, cancels the running items; the results of
+        # those that finished are still sent.
+        failures.append(exc)
+    await asyncio.to_thread(_end_items, api, batch, runs, failures)
 
 
 def _check_key(api: Api) -> None:
@@ -719,15 +739,34 @@ def _traces() -> dict[str, Any]:
     return {"traced": True}
 
 
-def _end_items(batch: _Batch, runs: _Runs, failures: list[BaseException]) -> None:
-    if not failures:
-        try:
-            batch.flush()
-        except Exception as exc:
-            failures.append(exc)
+# The on_error label of an error of the run that another error is raised in place of.
+_NOT_RAISED = "an experiment run error was not raised, because another error was"
+
+
+def _stop(api: Api, failures: list[BaseException], error: BaseException) -> None:
+    """Records an error that stops the run. _end_items raises the first one, or reports it when an
+    interrupt or a cancel goes first; a later one goes to on_error here, since neither happens to
+    it."""
+    failures.append(error)
+    if failures[0] is not error:
+        report_error(api.on_error, _NOT_RAISED, error)
+
+
+def _end_items(api: Api, batch: _Batch, runs: _Runs, failures: list[BaseException]) -> None:
+    """Sends the results that the batch still holds, also after a failure, so that the server
+    ends the experiment with the runs that finished. Then raises the first failure; a stop such
+    as Ctrl-C or a cancel goes before an error of the run, so that the caller's interrupt or
+    timeout still works, and the error then goes to on_error."""
+    try:
+        batch.flush()
+    except Exception as exc:
+        _stop(api, failures, exc)
     if failures:
         runs.close()
-        raise failures[0]
+        raised = next((f for f in failures if not isinstance(f, Exception)), failures[0])
+        if raised is not failures[0]:
+            report_error(api.on_error, _NOT_RAISED, failures[0])
+        raise raised
 
 
 def _run_item(
