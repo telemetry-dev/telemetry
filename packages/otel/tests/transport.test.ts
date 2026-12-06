@@ -1141,6 +1141,98 @@ describe("the project's capture answer", () => {
     expect(requests[2]!.text).not.toContain("secret-prompt");
   });
 
+  test("a late answer to an earlier request does not overwrite a newer one", async () => {
+    const traceTarget = { ...target, url: "https://ingest.example/v1/traces" };
+    const logTarget = { ...target, url: "https://ingest.example/v1/logs" };
+    const sentSpans: string[] = [];
+    let releaseLogs!: () => void;
+    const logsHeld = new Promise<void>((resolve) => (releaseLogs = resolve));
+    let logSent!: () => void;
+    const logStarted = new Promise<void>((resolve) => (logSent = resolve));
+
+    // The project turns capture off: the log export, sent first, still answers on but arrives
+    // after the trace export that answers off.
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const headers = new Headers(init!.headers);
+      const answer = (capture: string) =>
+        new Response(null, { status: 200, headers: { "x-telemetry-dev-capture": capture } });
+
+      if (headers.has(PROBE_HEADER)) return answer("on");
+
+      const url = input instanceof Request ? input.url : input.toString();
+
+      if (url.endsWith("/v1/logs")) {
+        logSent();
+        await logsHeld;
+
+        return answer("on");
+      }
+      const raw = init!.body as Uint8Array;
+      const body = headers.get("content-encoding") === "gzip" ? await gunzip(raw) : raw;
+      sentSpans.push(new TextDecoder().decode(body));
+
+      return answer("off");
+    };
+    const capture = createCapturePolicy();
+    const traces = createTraceExporter(traceTarget, { fetchImpl, capture });
+    const logs = createLogExporter(logTarget, { fetchImpl, capture });
+
+    await exportSpans(traces, [chatSpan()]);
+    const logExport = new Promise((resolve) => logs.export([LOG_RECORD], resolve));
+    await logStarted;
+    await exportSpans(traces, [chatSpan()]);
+    releaseLogs();
+    await logExport;
+    await exportSpans(traces, [chatSpan()]);
+
+    expect(sentSpans).toHaveLength(3);
+    expect(sentSpans[2]).not.toContain("secret-prompt");
+  });
+
+  test("a retry sent after another export's request gives the newer answer", async () => {
+    const traceTarget = { ...target, url: "https://ingest.example/v1/traces" };
+    const logTarget = { ...target, url: "https://ingest.example/v1/logs" };
+    const sentSpans: string[] = [];
+    let traceAttempts = 0;
+    let firstAttemptDone!: () => void;
+    const firstAttempt = new Promise<void>((resolve) => (firstAttemptDone = resolve));
+
+    // The first span export gets a 503; while it waits to retry, a log export answers on; then
+    // the project turns capture off, and the retry answers off.
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const headers = new Headers(init!.headers);
+      const answer = (capture: string) =>
+        new Response(null, { status: 200, headers: { "x-telemetry-dev-capture": capture } });
+      const url = input instanceof Request ? input.url : input.toString();
+
+      if (headers.has(PROBE_HEADER) || url.endsWith("/v1/logs")) return answer("on");
+      traceAttempts += 1;
+
+      if (traceAttempts === 1) {
+        firstAttemptDone();
+
+        return new Response(null, { status: 503 });
+      }
+      const raw = init!.body as Uint8Array;
+      const body = headers.get("content-encoding") === "gzip" ? await gunzip(raw) : raw;
+      sentSpans.push(new TextDecoder().decode(body));
+
+      return answer("off");
+    };
+    const capture = createCapturePolicy();
+    const traces = createTraceExporter(traceTarget, { fetchImpl, capture });
+    const logs = createLogExporter(logTarget, { fetchImpl, capture });
+
+    const retried = exportSpans(traces, [chatSpan()]);
+    await firstAttempt;
+    await new Promise((resolve) => logs.export([LOG_RECORD], resolve));
+    await retried;
+    await exportSpans(traces, [chatSpan()]);
+
+    expect(sentSpans).toHaveLength(2);
+    expect(sentSpans[1]).not.toContain("secret-prompt");
+  });
+
   test("a metric export's answer does not overwrite the answer for spans", async () => {
     const { requests, fetchImpl } = ingest([
       { capture: "off" },
