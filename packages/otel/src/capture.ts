@@ -19,9 +19,9 @@ export const CAPTURE_OMITTED_ATTRIBUTE = "telemetry.dev.capture.omitted";
 
 /**
  * The content attributes that the telemetry.dev SDKs and the AI SDK record, which the exporter
- * leaves out while capture is off. Each but `ai.ranking` and `ai.schema` is content to the ingest
- * too, which drops it, and every other content key, as a backstop. `docs/sdk-conformance.md` lists them; the Python
- * SDK has the same list.
+ * leaves out while capture is off. Each but `ai.schema` is content to the ingest too, which drops
+ * it, and every other content key, as a backstop. `docs/sdk-conformance.md` lists them; the
+ * Python SDK has the same list.
  */
 export const CONTENT_KEYS: ReadonlySet<string> = new Set([
   "gen_ai.input.messages",

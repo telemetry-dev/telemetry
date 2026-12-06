@@ -35,9 +35,9 @@ CAPTURE_OMITTED = "telemetry.dev.capture.omitted"
 PROBE_TIMEOUT_S = 2.0
 
 # The content attributes that the telemetry.dev SDKs and the AI SDK record, which the exporters
-# leave out while capture is off. Each but ``ai.ranking`` and ``ai.schema`` is content to the ingest
-# too, which drops it, and every other content key, as a backstop. docs/sdk-conformance.md lists
-# them; the TypeScript SDK has the same list.
+# leave out while capture is off. Each but ``ai.schema`` is content to the ingest too, which drops
+# it, and every other content key, as a backstop. docs/sdk-conformance.md lists them; the
+# TypeScript SDK has the same list.
 CONTENT_KEYS = frozenset(
     {
         "gen_ai.input.messages",
