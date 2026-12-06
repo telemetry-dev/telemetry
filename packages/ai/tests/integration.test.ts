@@ -703,7 +703,12 @@ test.each([
     apiKey: "td_live_trace_exhausted",
     environment: "test",
     serviceName: "trace-exhausted",
-    fetch: async (url: string | Request | URL, _init?: RequestInit) => {
+    fetch: async (url: string | Request | URL, init?: RequestInit) => {
+      // The capture probe asks for the project's answer; it is not an export attempt.
+      if (new Headers(init?.headers).has("x-telemetry-dev-capture-probe")) {
+        return new Response(null, { status: 200 });
+      }
+
       if (requestUrl(url).endsWith("/v1/traces")) {
         traceCalls += 1;
 
