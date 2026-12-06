@@ -530,34 +530,50 @@ def test_a_result_that_is_being_added_when_the_run_is_cancelled_is_still_posted(
 ) -> None:
     adding = threading.Event()
     completed = threading.Event()
-    batch_class = experiments_module._Batch  # pyright: ignore[reportPrivateUsage]
-    add = batch_class.add
+    make_batch = experiments_module._batch  # pyright: ignore[reportPrivateUsage]
 
-    def slow_add(batch: Any, result: dict[str, Any]) -> None:
-        adding.set()
-        # Until the complete, which a run that does not wait for the add sends first. A run that
-        # waits gets here after the timeout instead.
-        completed.wait(1)
-        add(batch, result)
+    def slow_batch(api: Any, created: Any) -> Any:
+        batch = make_batch(api, created)
+        add = batch.add
 
-    monkeypatch.setattr(batch_class, "add", slow_add)
+        def slow_add(result: dict[str, Any]) -> None:
+            adding.set()
+            # Until the complete, which a run that does not wait for the add sends first. A run
+            # that waits gets here after the timeout instead.
+            completed.wait(1)
+            add(result)
+
+        monkeypatch.setattr(batch, "add", slow_add)
+        return batch
+
+    monkeypatch.setattr(experiments_module, "_batch", slow_batch)
 
     def complete(request: ApiRequest) -> Reply | None:
         if request.path.endswith("/complete"):
             completed.set()
         return None
 
+    # The worker of item 2 ends at once on the cancel, while the result of item 1 is being added.
+    async def task(item: ExperimentItem) -> str:
+        if item.number == 2:
+            await asyncio.sleep(30)
+        return "ok"
+
     async def run(api: FakeApi) -> None:
         running = asyncio.create_task(
             run_experiment_async(
-                api_key="td_live_test", base_url=api.url, dataset="support-golden", task=answer
+                api_key="td_live_test",
+                base_url=api.url,
+                dataset="support-golden",
+                task=task,
+                concurrency=2,
             )
         )
         assert await asyncio.to_thread(adding.wait, 10)
         running.cancel()
         await running
 
-    with fake_api(items=[dataset_item(1)], override=complete) as api:
+    with fake_api(items=[dataset_item(1), dataset_item(2)], override=complete) as api:
         with pytest.raises(asyncio.CancelledError):
             asyncio.run(run(api))
 

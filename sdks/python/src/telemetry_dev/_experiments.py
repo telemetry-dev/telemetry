@@ -671,30 +671,37 @@ async def _run_items_async(api: Api, run: _Run, created: _Created, runs: _Runs) 
     failures: list[BaseException] = []
 
     async def worker() -> None:
-        while not failures:
-            try:
-                _check_key(api)
-                item = await asyncio.to_thread(runs.next)
-                if item is None:
-                    return
-                result = await _run_item_async(run, created, item, api.on_error)
-                add = asyncio.ensure_future(asyncio.to_thread(batch.add, result))
+        try:
+            while not failures:
                 try:
-                    await asyncio.shield(add)
-                except asyncio.CancelledError:
-                    # The add goes on in its thread. Waiting for it keeps the result out of a
-                    # batch that _end_items has already sent.
-                    await asyncio.wait({add})
-                    error = add.exception()
-                    if error is not None:
-                        _stop(api, failures, error)
-                    raise
-            except Exception as exc:
-                _stop(api, failures, exc)
+                    _check_key(api)
+                    item = await asyncio.to_thread(runs.next)
+                    if item is None:
+                        return
+                    result = await _run_item_async(run, created, item, api.on_error)
+                    add = asyncio.ensure_future(asyncio.to_thread(batch.add, result))
+                    try:
+                        await asyncio.shield(add)
+                    except asyncio.CancelledError:
+                        # The add goes on in its thread. Waiting for it keeps the result out of a
+                        # batch that _end_items has already sent.
+                        await asyncio.wait({add})
+                        error = add.exception()
+                        if error is not None:
+                            _stop(api, failures, error)
+                        raise
+                except Exception as exc:
+                    _stop(api, failures, exc)
+        except BaseException as exc:
+            # A cancel, or a stop that a task raises, also stops the other workers.
+            failures.append(exc)
+            raise
 
-    # gather runs each worker in its own task, with its own copy of the context.
+    # gather runs each worker in its own task, with its own copy of the context. Without
+    # return_exceptions, gather ends as soon as one worker ends with a cancel, while another may
+    # still be adding its result, which _end_items would then not send.
     try:
-        await asyncio.gather(*(worker() for _ in range(run.concurrency)))
+        await asyncio.gather(*(worker() for _ in range(run.concurrency)), return_exceptions=True)
     except BaseException as exc:
         # A cancel, as asyncio.run makes of Ctrl-C, cancels the running items; the results of
         # those that finished are still sent.
