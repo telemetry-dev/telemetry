@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.3.12](https://github.com/telemetry-dev/telemetry/compare/python-v0.3.11...python-v0.3.12) (2026-12-06)
+
+
+### Features
+
+* **sdk:** leave content out while the project's capture is off ([#247](https://github.com/telemetry-dev/telemetry/issues/247)) ([ac7e402](https://github.com/telemetry-dev/telemetry/commit/ac7e4020c82ae380f787b9e13b196307b7ae9f19))
+* **sdk:** report delivery from flush and warn once without an api key ([#243](https://github.com/telemetry-dev/telemetry/issues/243)) ([d20d772](https://github.com/telemetry-dev/telemetry/commit/d20d77248efce3c2c3482889619b3d565eca3272))
+
+
+### Bug Fixes
+
+* **sdk-python:** report a log exporter override that returns the deprecated LogExportResult ([#245](https://github.com/telemetry-dev/telemetry/issues/245)) ([22bc91a](https://github.com/telemetry-dev/telemetry/commit/22bc91aea7d93c4b2b9ed6c42778ecd8c6824733))
+* **sdk:** keep experiment runs that bad text or a stopped run dropped ([#246](https://github.com/telemetry-dev/telemetry/issues/246)) ([c05bc29](https://github.com/telemetry-dev/telemetry/commit/c05bc2953af348227284b010ffdaee6e65c351fb))
+* **sdk:** keep the newest capture answer and the dropped counts of copies ([#249](https://github.com/telemetry-dev/telemetry/issues/249)) ([65204bb](https://github.com/telemetry-dev/telemetry/commit/65204bbd4edb3591b749fd6fbf3be224cd21aea9))
+
 ## [0.3.11](https://github.com/telemetry-dev/telemetry/compare/python-v0.3.10...python-v0.3.11) (2026-12-01)
 
 

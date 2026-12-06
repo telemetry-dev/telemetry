@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.3.4](https://github.com/telemetry-dev/telemetry/compare/mcp-v0.3.3...mcp-v0.3.4) (2026-12-06)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * devDependencies
+    * @telemetry-dev/sdk bumped to 0.2.11
+  * peerDependencies
+    * @telemetry-dev/sdk bumped to 0.2.11
+
 ## [0.3.3](https://github.com/telemetry-dev/telemetry/compare/mcp-v0.3.2...mcp-v0.3.3) (2026-12-01)
 
 
