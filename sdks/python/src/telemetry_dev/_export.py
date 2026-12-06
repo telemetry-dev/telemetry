@@ -18,13 +18,19 @@ from enum import Enum
 from typing import Any, TypeVar, cast
 
 import requests
+from opentelemetry.attributes import BoundedAttributes
 from opentelemetry.exporter.otlp.proto.common._log_encoder import encode_logs
 from opentelemetry.exporter.otlp.proto.common.trace_encoder import encode_spans
 from opentelemetry.sdk._logs.export import LogRecordExporter, LogRecordExportResult
 from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
 
-from ._capture_policy import CapturePolicy, attributes_without_content, span_without_content
+from ._capture_policy import (
+    CapturePolicy,
+    attributes_without_content,
+    copy_span,
+    span_without_content,
+)
 from ._config import logger, report_error
 from ._process_lock import ProcessLock
 from ._serialize import TRUNCATION_MARKER, truncate, utf16_length
@@ -81,20 +87,7 @@ def _fit_values(
 
 
 def _span_with_attributes(span: ReadableSpan, attributes: Mapping[str, Any]) -> ReadableSpan:
-    return ReadableSpan(
-        name=span.name,
-        context=span.context,
-        parent=span.parent,
-        resource=span.resource,
-        attributes=attributes,
-        events=span.events,
-        links=span.links,
-        kind=span.kind,
-        status=span.status,
-        start_time=span.start_time,
-        end_time=span.end_time,
-        instrumentation_scope=span.instrumentation_scope,
-    )
+    return copy_span(span, attributes)
 
 
 def _fit_span(span: ReadableSpan) -> ReadableSpan | None:
@@ -109,7 +102,12 @@ def _log_with_values(item: Any, attributes: Mapping[str, Any], body: Any) -> Any
     # Copies keep the caller's record intact. The record type differs across OpenTelemetry
     # releases (LogData, then a frozen ReadableLogRecord), and both hold log_record.
     log_record = copy.copy(item.log_record)
-    log_record.attributes = attributes
+    # A BoundedAttributes, as OpenTelemetry's records hold, keeps the count of attributes that
+    # the record dropped at its limits, which is read only from one.
+    previous = item.log_record.attributes
+    kept = BoundedAttributes(attributes=attributes, immutable=False, extended_attributes=True)
+    kept.dropped = previous.dropped if isinstance(previous, BoundedAttributes) else 0
+    log_record.attributes = kept
     log_record.body = body
     fitted = copy.copy(item)
     object.__setattr__(fitted, "log_record", log_record)
@@ -548,6 +546,8 @@ class _ExportEnded(requests.exceptions.RequestException):
 
 
 class _OtlpSession(requests.Session):
+    capture: CapturePolicy | None = None
+
     # OpenTelemetry's exporters call post() before 1.45 and request() since; post() calls
     # request().
     def request(self, method: str, url: str | bytes, *args: Any, **kwargs: Any) -> Any:
@@ -558,7 +558,12 @@ class _OtlpSession(requests.Session):
         for attempt in range(len(_RETRY_DELAYS_S) + 1):
             retry_after: float | None = None
             try:
+                # Each attempt takes its own order: a retry sent after another export's request
+                # gives the newer answer.
+                sent = None if self.capture is None else self.capture.sent()
                 response = super().request(method, url, **kwargs)
+                if self.capture is not None and sent is not None:
+                    self.capture.observe(response, sent)
             except requests.exceptions.ConnectionError as exc:
                 _set_outcome(unreached=exc)
                 ending: requests.exceptions.RequestException = exc
@@ -625,15 +630,11 @@ def otlp_session(capture: CapturePolicy | None = None) -> requests.Session:
     (but among request errors, only a failed connection), and keeps the last response of an
     export that the ingest refused, so that the failure names the reason that the ingest gave.
     The OTLP exporter sends on the thread of the export, thus the response is kept for that
-    thread. With ``capture``, each response updates the project's capture answer."""
+    thread. With ``capture``, each response updates the project's capture answer, unless a
+    response to a request sent later already did."""
     session = _OtlpSession()
     session.hooks["response"].append(_keep_refused)
-    if capture is not None:
-
-        def observe(response: requests.Response, *args: Any, **kwargs: Any) -> None:
-            capture.observe(response)
-
-        session.hooks["response"].append(observe)
+    session.capture = capture
     return session
 
 

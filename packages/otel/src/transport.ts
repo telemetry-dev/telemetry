@@ -318,8 +318,15 @@ export const postOtlp = async (post: OtlpPost) => {
   return res;
 };
 
-/** Posts with retries. The body of the last response is left to the caller. */
-const postWithRetries = async ({ fetchImpl, url, headers, body, signal }: OtlpPost) => {
+/**
+ * Posts with retries. The body of the last response is left to the caller. With `capture`, each
+ * attempt takes its own order, so that a retry sent after another export counts as the newer
+ * answer.
+ */
+const postWithRetries = async (
+  { fetchImpl, url, headers, body, signal }: OtlpPost,
+  capture?: CapturePolicy,
+) => {
   // A header value that fetch rejects, such as an API key with a line break, fails here, before
   // fetch would count it as an unreached ingest. Its error quotes the value, so only its name is
   // kept.
@@ -340,6 +347,8 @@ const postWithRetries = async ({ fetchImpl, url, headers, body, signal }: OtlpPo
     try {
       let res: Response;
 
+      const sent = capture?.sent();
+
       try {
         res = await fetchImpl(url, {
           method: "POST",
@@ -352,6 +361,7 @@ const postWithRetries = async ({ fetchImpl, url, headers, body, signal }: OtlpPo
         throw error;
       }
 
+      if (sent !== undefined) capture?.observe(res, sent);
       retryAfter = retryAfterMs(res);
 
       if (
@@ -415,14 +425,10 @@ async function postSerialized(
     ? { ...target.headers, "content-encoding": contentEncoding }
     : target.headers;
 
-  const res = await postWithRetries({
-    fetchImpl: transport.fetchImpl,
-    url: target.url,
-    headers,
-    body: finalBody,
-    signal,
-  });
-  capture?.observe(res);
+  const res = await postWithRetries(
+    { fetchImpl: transport.fetchImpl, url: target.url, headers, body: finalBody, signal },
+    capture,
+  );
 
   if (!res.ok) {
     const retryAfter = retryAfterMs(res);
@@ -585,6 +591,7 @@ async function probeCapture(
   });
   // One attempt, without the retries of an export: a failed probe only leaves content out of
   // the export that waits for it, so retrying would only delay that export.
+  const sent = capture.sent();
   const res = await transport.fetchImpl(target.url, {
     method: "POST",
     headers: {
@@ -599,7 +606,7 @@ async function probeCapture(
   // else, such as a body it cannot decode, says nothing about capture.
   const olderIngest =
     res.status === 400 && ((await statusMessage(res)) ?? "").startsWith("Request contains no ");
-  capture.observe(res, olderIngest);
+  capture.observe(res, sent, olderIngest);
   await cancelBody(res);
 }
 

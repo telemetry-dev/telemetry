@@ -12,6 +12,7 @@ from collections.abc import Generator, Iterable
 from typing import Any
 
 import pytest
+import requests
 from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import (
     ExportLogsServiceRequest,
 )
@@ -19,10 +20,15 @@ from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
     ExportTraceServiceRequest,
 )
 from opentelemetry.proto.common.v1.common_pb2 import KeyValue
+from opentelemetry.sdk.trace import SpanLimits, TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.trace import Link
 
 import telemetry_dev
+import telemetry_dev._export as export_module
 from telemetry_dev import _capture_policy
-from telemetry_dev._capture_policy import CapturePolicy
+from telemetry_dev._capture_policy import CapturePolicy, span_without_content
 from tests.otlp_capture import CaptureServer, otlp_capture_server
 
 
@@ -192,6 +198,83 @@ def test_a_failed_probe_is_not_repeated_and_an_export_answers(server: CaptureSer
     first, second = _sent_spans(server)
     assert b"secret-prompt" not in first
     assert b"secret-prompt" in second
+
+
+def test_a_span_without_content_keeps_its_dropped_counts() -> None:
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider(
+        span_limits=SpanLimits(max_span_attributes=2, max_events=1, max_links=1)
+    )
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    tracer = provider.get_tracer("test")
+    linked = tracer.start_span("linked").get_span_context()
+    span = tracer.start_span("chat", links=[Link(linked), Link(linked), Link(linked)])
+    # Set first and last, the content attribute stays whether the limit drops the oldest
+    # attributes, as newer OpenTelemetry does, or the newest, as older OpenTelemetry does.
+    span.set_attribute("gen_ai.input.messages", "secret")
+    span.set_attributes({"a": 1, "b": 2})
+    span.set_attribute("gen_ai.input.messages", "secret")
+    for name in ("first", "second", "third"):
+        span.add_event(name)
+    span.end()
+    (recorded,) = exporter.get_finished_spans()
+
+    stripped = span_without_content(recorded)
+
+    assert "gen_ai.input.messages" in (recorded.attributes or {})
+    assert "gen_ai.input.messages" not in (stripped.attributes or {})
+    assert (stripped.dropped_attributes, stripped.dropped_events, stripped.dropped_links) == (
+        recorded.dropped_attributes,
+        recorded.dropped_events,
+        recorded.dropped_links,
+    )
+    assert recorded.dropped_attributes and recorded.dropped_events and recorded.dropped_links
+
+
+def _answer(capture: str | None, status: int = 200) -> requests.Response:
+    response = requests.Response()
+    response.status_code = status
+    if capture is not None:
+        response.headers["x-telemetry-dev-capture"] = capture
+    return response
+
+
+@pytest.mark.parametrize("newer", ["on", "off"])
+def test_a_late_answer_to_an_earlier_request_does_not_overwrite_a_newer_one(newer: str) -> None:
+    policy = CapturePolicy()
+    probes: list[str] = []
+    earlier, later = policy.sent(), policy.sent()
+    policy.observe(_answer(newer), later)
+    policy.observe(_answer("off" if newer == "on" else "on"), earlier)
+
+    # The answer is known, so allows() does not probe.
+    assert policy.allows(lambda: probes.append("probe")) == (newer == "on")
+    assert probes == []
+
+
+def test_a_retry_sent_after_another_exports_request_gives_the_newer_answer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    policy = CapturePolicy()
+    session = export_module.otlp_session(policy)
+    # The export's first attempt gets a 503; while it waits to retry, another export answers on;
+    # then the project turns capture off, and the retry answers off.
+    replies = [_answer(None, 503), _answer("off")]
+
+    def reply(*args: Any, **kwargs: Any) -> requests.Response:
+        return replies.pop(0)
+
+    def another_export_answers(_: float) -> None:
+        policy.observe(_answer("on"), policy.sent())
+
+    monkeypatch.setattr(requests.Session, "request", reply)
+    monkeypatch.setattr(export_module, "_sleep", another_export_answers)
+
+    session.post("https://ingest.example/v1/traces", data=b"")
+
+    probes: list[str] = []
+    assert not policy.allows(lambda: probes.append("probe"))
+    assert probes == []
 
 
 def test_a_forked_child_probes_again(monkeypatch: pytest.MonkeyPatch) -> None:

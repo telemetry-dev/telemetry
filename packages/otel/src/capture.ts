@@ -19,11 +19,11 @@ export const CAPTURE_OMITTED_ATTRIBUTE = "telemetry.dev.capture.omitted";
 
 /**
  * The content attributes that the telemetry.dev SDKs and the AI SDK record, which the exporter
- * leaves out while capture is off. Each but `ai.ranking` and `ai.schema` is content to the ingest
- * too, which drops it, and every other content key, as a backstop. `docs/sdk-conformance.md` lists them; the Python
- * SDK has the same list.
+ * leaves out while capture is off. Each but `ai.schema` is content to the ingest too, which drops
+ * it, and every other content key, as a backstop. `docs/sdk-conformance.md` lists them; the
+ * Python SDK has the same list.
  */
-const CONTENT_KEYS: ReadonlySet<string> = new Set([
+export const CONTENT_KEYS: ReadonlySet<string> = new Set([
   "gen_ai.input.messages",
   "gen_ai.output.messages",
   "gen_ai.system_instructions",
@@ -63,18 +63,21 @@ const CONTENT_KEYS: ReadonlySet<string> = new Set([
 ]);
 
 /** An exception's text can echo the input or the output, as with the SDK's own capture flags. */
-const EXCEPTION_CONTENT_KEYS = ["exception.message", "exception.stacktrace"] as const;
+export const EXCEPTION_CONTENT_KEYS = ["exception.message", "exception.stacktrace"] as const;
 
 const TOOL_DEFINITIONS_KEY = "gen_ai.tool.definitions";
 
 export interface CapturePolicy {
+  /** The order of a request that is being sent, which `observe` takes with its response. */
+  sent(): number;
   /**
-   * Reads the answer of an OTLP response. A success without the header comes from an ingest
-   * that does not send it and applies capture itself, so content may go. So does the probe's
-   * empty payload 400 from such an ingest, which `olderIngestProbe` marks; any other 400 to the
-   * probe leaves the answer unknown.
+   * Reads the answer of an OTLP response to the request of order `sent`. An answer to a request
+   * sent before the one whose answer applies is stale and is ignored. A success without the
+   * header comes from an ingest that does not send it and applies capture itself, so content may
+   * go. So does the probe's empty payload 400 from such an ingest, which `olderIngestProbe`
+   * marks; any other 400 to the probe leaves the answer unknown.
    */
-  observe(res: Response, olderIngestProbe?: boolean): void;
+  observe(res: Response, sent: number, olderIngestProbe?: boolean): void;
   /**
    * Whether an export may carry content. The first export runs `probe` and the exports that
    * start meanwhile wait for it too. A failed probe is not repeated: content stays out until the
@@ -87,13 +90,23 @@ export interface CapturePolicy {
 export function createCapturePolicy(): CapturePolicy {
   let capture: boolean | undefined;
   let probing: Promise<void> | undefined;
+  let sentCount = 0;
+  let answeredBy = -1;
 
   return {
-    observe(res, olderIngestProbe = false) {
-      const answer = res.headers.get(CAPTURE_HEADER)?.trim().toLowerCase();
+    sent: () => sentCount++,
+    observe(res, sent, olderIngestProbe = false) {
+      const header = res.headers.get(CAPTURE_HEADER)?.trim().toLowerCase();
+      const answer =
+        header === "on" || header === "off"
+          ? header === "on"
+          : res.ok || olderIngestProbe
+            ? true
+            : undefined;
 
-      if (answer === "on" || answer === "off") capture = answer === "on";
-      else if (res.ok || olderIngestProbe) capture = true;
+      if (answer === undefined || sent < answeredBy) return;
+      capture = answer;
+      answeredBy = sent;
     },
     async allows(probe) {
       if (capture !== undefined) return capture;

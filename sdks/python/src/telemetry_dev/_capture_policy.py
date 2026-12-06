@@ -9,6 +9,7 @@ log bodies, and other attributes are left to the ingest's own capture rules.
 from __future__ import annotations
 
 import gzip
+import itertools
 import json
 import math
 import os
@@ -17,7 +18,9 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any, cast
 
 import requests
+from opentelemetry.attributes import BoundedAttributes
 from opentelemetry.sdk.trace import Event, ReadableSpan
+from opentelemetry.sdk.util import BoundedList
 
 from ._process_lock import ProcessLock
 from ._serialize import json_dumps
@@ -32,9 +35,9 @@ CAPTURE_OMITTED = "telemetry.dev.capture.omitted"
 PROBE_TIMEOUT_S = 2.0
 
 # The content attributes that the telemetry.dev SDKs and the AI SDK record, which the exporters
-# leave out while capture is off. Each but ``ai.ranking`` and ``ai.schema`` is content to the ingest
-# too, which drops it, and every other content key, as a backstop. docs/sdk-conformance.md lists
-# them; the TypeScript SDK has the same list.
+# leave out while capture is off. Each but ``ai.schema`` is content to the ingest too, which drops
+# it, and every other content key, as a backstop. docs/sdk-conformance.md lists them; the
+# TypeScript SDK has the same list.
 CONTENT_KEYS = frozenset(
     {
         "gen_ai.input.messages",
@@ -91,17 +94,34 @@ class CapturePolicy:
         # The process that probed and the event that its probe sets when done. A forked child
         # probes again: a copy of an event that the parent's probe was to set never gets set.
         self._probe: tuple[int, threading.Event] | None = None
+        self._sent = itertools.count()
+        self._answered_by = -1
 
-    def observe(self, response: requests.Response, probe: bool = False) -> None:
-        """Reads the answer of an OTLP response. A success without the header comes from an
-        ingest that does not send it and applies capture itself, so content may go. So does the
-        empty payload 400 that such an ingest gives the probe; any other 400 to the probe, such as
-        one for a body it cannot decode, leaves the answer unknown."""
-        answer = response.headers.get(CAPTURE_HEADER, "").strip().lower()
-        if answer in ("on", "off"):
-            self._capture = answer == "on"
+    def sent(self) -> int:
+        """The order of a request that is being sent, which ``observe`` takes with its
+        response."""
+        with self._lock():
+            return next(self._sent)
+
+    def observe(self, response: requests.Response, sent: int, probe: bool = False) -> None:
+        """Reads the answer of an OTLP response to the request of order ``sent``. An answer to a
+        request sent before the one whose answer applies is stale and is ignored. A success
+        without the header comes from an ingest that does not send it and applies capture itself,
+        so content may go. So does the empty payload 400 that such an ingest gives the probe; any
+        other 400 to the probe, such as one for a body it cannot decode, leaves the answer
+        unknown."""
+        header = response.headers.get(CAPTURE_HEADER, "").strip().lower()
+        if header in ("on", "off"):
+            answer = header == "on"
         elif response.ok or (probe and _is_empty_payload_400(response)):
-            self._capture = True
+            answer = True
+        else:
+            return
+        with self._lock():
+            if sent < self._answered_by:
+                return
+            self._capture = answer
+            self._answered_by = sent
 
     def allows(self, probe: Callable[[], None]) -> bool:
         """Whether an export may carry content. The first export runs ``probe`` and the exports
@@ -162,6 +182,7 @@ def capture_probe(
         ]
         # One attempt, past the retries of this SDK's session: a failed probe only leaves content
         # out of the export that waits for it, so retrying would only delay that export.
+        sent = capture.sent()
         response = requests.Session.request(
             session,
             "POST",
@@ -179,7 +200,7 @@ def capture_probe(
             },
             timeout=min(timeout, PROBE_TIMEOUT_S),
         )
-        capture.observe(response, probe=True)
+        capture.observe(response, sent, probe=True)
 
     return probe
 
@@ -241,20 +262,40 @@ def span_without_content(span: ReadableSpan) -> ReadableSpan:
         return span
     if attributes is None:
         attributes = {**(span.attributes or {}), CAPTURE_OMITTED: "project"}
+    return copy_span(span, attributes, events)
+
+
+def copy_span(
+    span: ReadableSpan, attributes: Mapping[str, Any], events: Sequence[Event] | None = None
+) -> ReadableSpan:
+    """A copy of an ended span with other attributes, and other events when given. It keeps the
+    counts of attributes, events, and links that the span dropped at its limits, which
+    ReadableSpan reads only from the bounded containers of a live span."""
+    kept_attributes = BoundedAttributes(attributes=attributes)
+    kept_attributes.dropped = span.dropped_attributes
+    kept_events = _bounded(span.events if events is None else events, span.dropped_events)
+    kept_links = _bounded(span.links, span.dropped_links)
     return ReadableSpan(
         name=span.name,
         context=span.context,
         parent=span.parent,
         resource=span.resource,
-        attributes=attributes,
-        events=events,
-        links=span.links,
+        attributes=kept_attributes,
+        events=kept_events,
+        links=kept_links,
         kind=span.kind,
         status=span.status,
         start_time=span.start_time,
         end_time=span.end_time,
         instrumentation_scope=span.instrumentation_scope,
     )
+
+
+def _bounded(items: Sequence[Any], dropped: int) -> Sequence[Any]:
+    bounded: BoundedList[Any] = BoundedList(None)
+    bounded.extend(items)
+    bounded.dropped = dropped
+    return bounded
 
 
 def tool_list(value: Any) -> list[Any] | None:
