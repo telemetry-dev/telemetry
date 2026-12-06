@@ -209,8 +209,11 @@ def test_a_span_without_content_keeps_its_dropped_counts() -> None:
     tracer = provider.get_tracer("test")
     linked = tracer.start_span("linked").get_span_context()
     span = tracer.start_span("chat", links=[Link(linked), Link(linked), Link(linked)])
-    # The limit keeps the last two attributes, so the content attribute stays to be stripped.
-    span.set_attributes({"a": 1, "b": 2, "gen_ai.input.messages": "secret"})
+    # Set first and last, the content attribute stays whether the limit drops the oldest
+    # attributes, as newer OpenTelemetry does, or the newest, as older OpenTelemetry does.
+    span.set_attribute("gen_ai.input.messages", "secret")
+    span.set_attributes({"a": 1, "b": 2})
+    span.set_attribute("gen_ai.input.messages", "secret")
     for name in ("first", "second", "third"):
         span.add_event(name)
     span.end()
