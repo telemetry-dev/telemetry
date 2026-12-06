@@ -736,8 +736,11 @@ test.each([
           const probe = captureProbeAnswer(request);
 
           if (probe) return probe;
-          requests.push(new URL(input instanceof Request ? input.url : input).pathname);
-          await new Promise((resolve) => setTimeout(resolve, REQUEST_MS));
+          const pathname = new URL(input instanceof Request ? input.url : input).pathname;
+          requests.push(pathname);
+          // Only the requests under test are slow: a metric export in flight while a 9 MB record
+          // serializes would time out on the blocked event loop.
+          if (pathname === path) await new Promise((resolve) => setTimeout(resolve, REQUEST_MS));
 
           return new Response(null, { status: 200 });
         },
