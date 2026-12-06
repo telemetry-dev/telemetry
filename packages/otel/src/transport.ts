@@ -1,3 +1,4 @@
+import type { Attributes } from "@opentelemetry/api";
 import { type ExportResult, ExportResultCode } from "@opentelemetry/core";
 import {
   ProtobufLogsSerializer,
@@ -13,6 +14,7 @@ import {
 import type { ReadableSpan, SpanExporter } from "@opentelemetry/sdk-trace-base";
 
 import { TRUNCATION_MARKER, truncate } from "./attrs.ts";
+import { CAPTURE_PROBE_HEADER, type CapturePolicy, withoutContent } from "./capture.ts";
 import { DEFAULT_BATCH } from "./config.ts";
 import { reportError } from "./debug.ts";
 import { MAX_RECORD_BYTES } from "./queue.ts";
@@ -27,6 +29,13 @@ export interface Transport {
    * its own state.
    */
   failures?: ExportFailures;
+  /**
+   * The project's capture answer. With it, the exporters ask the ingest for the answer before
+   * their first export and leave content out while it is off or unknown; the exporters of one SDK
+   * client or `TelemetrySpanProcessor` share one, so that one probe serves them all. Without it,
+   * exports carry content as recorded and the ingest drops it when capture is off.
+   */
+  capture?: CapturePolicy;
 }
 
 export interface ExportFailures {
@@ -396,6 +405,7 @@ async function postSerialized(
   body: Uint8Array,
   target: OtlpTarget,
   transport: Transport,
+  capture: CapturePolicy | undefined,
   label: string,
   signal?: AbortSignal,
 ): Promise<void> {
@@ -412,6 +422,7 @@ async function postSerialized(
     body: finalBody,
     signal,
   });
+  capture?.observe(res);
 
   if (!res.ok) {
     const retryAfter = retryAfterMs(res);
@@ -545,9 +556,72 @@ function protobufStatusMessage(bytes: Uint8Array): string | undefined {
   return undefined;
 }
 
+/**
+ * A probe that has no answer by then leaves content out of the export that waits for it, whose
+ * own answer then serves the next exports. Short, because a flush waits for the probe and then
+ * the export.
+ */
+const PROBE_TIMEOUT_MS = 2_000;
+
+type ProbedRecord = { readonly resource?: { readonly attributes: Readonly<Attributes> } };
+
+/**
+ * Asks the ingest for the capture answer of the records' environment with a request that has
+ * their resource and no records. JSON, so that no serializer has to write a resource alone.
+ */
+async function probeCapture(
+  record: ProbedRecord | undefined,
+  target: OtlpTarget,
+  transport: Transport,
+  capture: CapturePolicy,
+  label: string,
+  signal: AbortSignal,
+): Promise<void> {
+  const field = label === "log" ? "resourceLogs" : "resourceSpans";
+  const attributes = Object.entries(record?.resource?.attributes ?? {}).flatMap(([key, value]) => {
+    const any = otlpJsonValue(value);
+
+    return any ? [{ key, value: any }] : [];
+  });
+  // One attempt, without the retries of an export: a failed probe only leaves content out of
+  // the export that waits for it, so retrying would only delay that export.
+  const res = await transport.fetchImpl(target.url, {
+    method: "POST",
+    headers: {
+      ...target.headers,
+      "content-type": "application/json",
+      [CAPTURE_PROBE_HEADER]: "1",
+    },
+    body: JSON.stringify({ [field]: [{ resource: { attributes } }] }),
+    signal,
+  });
+  // An ingest without the probe answers it with the 400 of an empty payload. A 400 for anything
+  // else, such as a body it cannot decode, says nothing about capture.
+  const olderIngest =
+    res.status === 400 && ((await statusMessage(res)) ?? "").startsWith("Request contains no ");
+  capture.observe(res, olderIngest);
+  await cancelBody(res);
+}
+
+function otlpJsonValue(value: unknown): Record<string, unknown> | undefined {
+  if (typeof value === "string") return { stringValue: value };
+
+  if (typeof value === "boolean") return { boolValue: value };
+
+  if (typeof value === "number") {
+    if (Number.isSafeInteger(value)) return { intValue: String(value) };
+
+    // JSON has no NaN or Infinity, and a probe the ingest cannot decode gets no answer.
+    return Number.isFinite(value) ? { doubleValue: value } : undefined;
+  }
+
+  return undefined;
+}
+
 const createExportLifecycle = (transport: Transport) => {
   const inFlight = new Set<Promise<void>>();
   const failures = transport.failures ?? createExportFailures(transport.onError);
+  const capture = transport.capture;
   let shutDown = false;
 
   const configuredTimeoutMillis =
@@ -569,18 +643,21 @@ const createExportLifecycle = (transport: Transport) => {
   };
 
   /** Runs one request with its own timeout, so a batch split into several requests gets one each. */
-  const timed = <T>(run: (signal: AbortSignal) => Promise<T>): Promise<T> => {
+  const timed = <T>(
+    run: (signal: AbortSignal) => Promise<T>,
+    limitMillis = timeoutMillis,
+  ): Promise<T> => {
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
 
     const timeout = new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
         controller.abort();
-        const error = new Error(`telemetry.dev export timed out after ${timeoutMillis}ms`);
+        const error = new Error(`telemetry.dev export timed out after ${limitMillis}ms`);
         error.name = EXPORT_TIMEOUT;
         timedOut.add(error);
         reject(error);
-      }, timeoutMillis);
+      }, limitMillis);
     });
 
     return Promise.race([run(controller.signal), timeout]).finally(() => clearTimeout(timer));
@@ -625,7 +702,7 @@ const createExportLifecycle = (transport: Transport) => {
     return forceFlush();
   };
 
-  return { exportBatch, timed, forceFlush, shutdown };
+  return { exportBatch, timed, forceFlush, shutdown, capture, timeoutMillis };
 };
 
 const CAPTURE_TRUNCATED_ATTRIBUTE = "telemetry.dev.capture.truncated";
@@ -637,6 +714,7 @@ interface Serializer<T> {
 type ExportRecord = {
   readonly attributes: Readonly<Record<string, unknown>>;
   readonly body?: unknown;
+  readonly resource?: { readonly attributes: Readonly<Attributes> };
 };
 
 /**
@@ -710,7 +788,7 @@ function createOtlpBatchSender<T extends ExportRecord>(
   target: OtlpTarget,
   transport: Transport,
   label: string,
-  timed: ReturnType<typeof createExportLifecycle>["timed"],
+  { timed, capture, timeoutMillis }: ReturnType<typeof createExportLifecycle>,
 ): (items: T[]) => Promise<boolean> {
   const send = async (items: T[]): Promise<boolean> => {
     let body = serializer.serializeRequest(items);
@@ -748,12 +826,24 @@ function createOtlpBatchSender<T extends ExportRecord>(
     }
 
     const request = body;
-    await timed((signal) => postSerialized(request, target, transport, label, signal));
+    await timed((signal) => postSerialized(request, target, transport, capture, label, signal));
 
     return true;
   };
 
-  return send;
+  if (!capture) return send;
+
+  return async (items) => {
+    if (items.length === 0) return false;
+    const allowed = await capture.allows(() =>
+      timed(
+        (signal) => probeCapture(items[0], target, transport, capture, label, signal),
+        Math.min(PROBE_TIMEOUT_MS, timeoutMillis),
+      ),
+    );
+
+    return send(allowed ? items : items.map((item) => withoutContent(item)));
+  };
 }
 
 export function createTraceExporter(target: OtlpTarget, transport: Transport): SpanExporter {
@@ -763,7 +853,7 @@ export function createTraceExporter(target: OtlpTarget, transport: Transport): S
     target,
     transport,
     "trace",
-    lifecycle.timed,
+    lifecycle,
   );
 
   return {
@@ -782,7 +872,7 @@ export function createLogExporter(target: OtlpTarget, transport: Transport): Log
     target,
     transport,
     "log",
-    lifecycle.timed,
+    lifecycle,
   );
 
   return {
@@ -809,8 +899,10 @@ export function createMetricExporter(target: OtlpTarget, transport: Transport): 
           : undefined;
 
         if (body === undefined || body.byteLength === 0) return false;
+        // Not lifecycle.capture: the metrics resource can name another environment than the
+        // spans and logs that share the policy, so its answer would overwrite theirs.
         await lifecycle.timed((signal) =>
-          postSerialized(body, target, transport, "metric", signal),
+          postSerialized(body, target, transport, undefined, "metric", signal),
         );
 
         return true;

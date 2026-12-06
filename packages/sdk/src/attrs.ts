@@ -1,6 +1,6 @@
 import type { Attributes, AttributeValue } from "@opentelemetry/api";
 
-import { diag, jsonAttr, omitUndefined } from "@telemetry-dev/otel";
+import { diag, jsonAttr, omitUndefined, toolDefinitionNames, toolList } from "@telemetry-dev/otel";
 
 import { type CaptureConfig, prepareCaptureValue, truncate } from "./capture.ts";
 
@@ -229,47 +229,8 @@ function toolDefinitionsAttribute(
     if (full !== undefined && full.length <= cfg.maxAttributeLength) return full;
   }
 
-  const names = definitions.flatMap((definition: unknown) => {
-    if (typeof definition !== "object" || definition === null) return [];
-    // OpenAI's Chat Completions form nests the name under `function`.
-    const {
-      type,
-      name,
-      function: fn,
-    } = definition as {
-      type?: unknown;
-      name?: unknown;
-      function?: { name?: unknown } | null;
-    };
-    const nested = typeof fn === "object" && fn !== null ? fn.name : undefined;
-    const named = typeof name === "string" ? name : nested;
-    const kept = omitUndefined({
-      type: typeof type === "string" ? type : undefined,
-      name: typeof named === "string" ? named : undefined,
-    });
-
-    return Object.keys(kept).length > 0 ? [kept] : [];
-  });
-  const json = JSON.stringify(names);
+  const names = toolDefinitionNames(value);
   const rawLimit = cfg.maxAttributeLength || Number.POSITIVE_INFINITY;
 
-  return names.length > 0 && json.length <= rawLimit ? json : undefined;
-}
-
-function toolList(value: AttributeValue): unknown[] | undefined {
-  try {
-    if (typeof value === "string") {
-      const parsed: unknown = JSON.parse(value);
-
-      return Array.isArray(parsed) ? parsed : undefined;
-    }
-
-    if (Array.isArray(value) && value.every((item) => typeof item === "string")) {
-      return value.map((item) => JSON.parse(item as string) as unknown);
-    }
-  } catch {
-    // Not JSON: no names to keep.
-  }
-
-  return undefined;
+  return names !== undefined && names.length <= rawLimit ? names : undefined;
 }

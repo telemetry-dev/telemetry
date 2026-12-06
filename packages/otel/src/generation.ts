@@ -14,6 +14,7 @@ import {
   type Sampler,
 } from "@opentelemetry/sdk-trace-base";
 
+import { createCapturePolicy } from "./capture.ts";
 import { DORMANT_INTERVAL_MS, DURATION_BUCKETS, TOKEN_BUCKETS } from "./metrics.ts";
 import { sessionSampler } from "./session.ts";
 import {
@@ -163,11 +164,14 @@ function buildCore(config: GenerationEmitterConfig): EmitterCore {
   const provider = new BasicTracerProvider({ resource, sampler: sessionSampler(config.sampler) });
   const tracer = provider.getTracer(sdkName, SCOPE_VERSION);
 
+  // One answer for the emitter, so that each send does not probe again.
+  const capture = createCapturePolicy();
+
   const sendSpans = (spans: ReadableSpan[], transport: Transport): Promise<void> =>
     new Promise((resolve, reject) => {
       createTraceExporter(
         { url: `${baseUrl}/v1/traces`, headers },
-        { fetchImpl: transport.fetchImpl },
+        { fetchImpl: transport.fetchImpl, capture },
       ).export(spans, (result) => {
         if (result.code === ExportResultCode.SUCCESS) resolve();
         else reject(result.error ?? new Error("telemetry.dev trace export failed"));

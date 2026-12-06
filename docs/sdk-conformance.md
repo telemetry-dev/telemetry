@@ -5,9 +5,10 @@ must emit byte-compatible OTLP for the same logical input. This document defines
 The ingestion assertions and database-backed e2e harness live in the separate private product
 repository, not this SDK workspace. Paths below refer to that product repository:
 
-- `apps/ingest/conformance/sdk_conformance.ts` — the row assertions (C1-C31), which the drivers
+- `apps/ingest/conformance/sdk_conformance.ts` — the row assertions (C1-C32), which the drivers
   next to it check against real ClickHouse rows. The drivers send real HTTP to the ingest server.
-  C27-C31 check the experiment scenario of the drivers and are not listed below.
+  C27-C31 check the experiment scenario of the drivers and C32 the capture-off run (see Capture);
+  they are not listed below.
 - `apps/ingest/conformance/sdk_otlp.conformance.ts` — TypeScript SDK, capture-fetch, then each post
   replayed to the ingest server.
 - `apps/ingest/conformance/python_sdk_otlp.conformance.ts` — Python SDK, scenario driven by
@@ -26,6 +27,7 @@ repository, not this SDK workspace. Paths below refer to that product repository
 | `type: "embedding"`                                                                                                                                                                                                                                                                                                                                                                                                   | `gen_ai.operation.name = "embeddings"`                                                                                               |                                                                                                                                                                                                                                                                                                                                                    |
 | `input` / `output`                                                                                                                                                                                                                                                                                                                                                                                                    | `gen_ai.input.messages` / `gen_ai.output.messages` (`gen_ai.tool.call.arguments` / `gen_ai.tool.call.result` for tools)              | mask → JSON stringify → truncate; gated by capture flags                                                                                                                                                                                                                                                                                           |
 | `attributes["telemetry.dev.capture.truncated"]`                                                                                                                                                                                                                                                                                                                                                                       | `telemetry.dev.capture.truncated = true`                                                                                             | captured telemetry is incomplete                                                                                                                                                                                                                                                                                                                   |
+| — (set by the exporters)                                                                                                                                                                                                                                                                                                                                                                                              | `telemetry.dev.capture.omitted = "project"`                                                                                          | the exporters left content out because the project's capture answer was `off` or unknown (see Capture below)                                                                                                                                                                                                                                       |
 | `model`, `provider`                                                                                                                                                                                                                                                                                                                                                                                                   | `gen_ai.request.model`, `gen_ai.provider.name`                                                                                       |                                                                                                                                                                                                                                                                                                                                                    |
 | `systemInstructions` / `system_instructions`                                                                                                                                                                                                                                                                                                                                                                          | `gen_ai.system_instructions`                                                                                                         | gated by captureInput                                                                                                                                                                                                                                                                                                                              |
 | `responseModel`, `responseId`, `outputType`                                                                                                                                                                                                                                                                                                                                                                           | `gen_ai.response.model`, `gen_ai.response.id`, `gen_ai.output.type`                                                                  |                                                                                                                                                                                                                                                                                                                                                    |
@@ -186,6 +188,40 @@ that says what to check (the key for a 401 or a header value it cannot hold, the
 ingest URL for an unreachable ingest or a timeout). OTLP exports retry a 429, 502, 503, 504, or an unreachable ingest twice,
 after 100 ms and 500 ms or the `Retry-After` delay, end at once when `Retry-After` is over 2 s, and
 stop at the export timeout.
+
+Capture: every OTLP success of the ingest carries `x-telemetry-dev-capture: on|off`, which is
+`off` when the project drops content for any environment of the request (a stored redaction
+pattern that the ingest cannot compile turns it off for every environment, and a retry of a batch
+that the ingest already accepted, which it does not decode again, gets `off` when the project drops
+content for any of its environments). The exporters of an
+SDK client, of `TelemetrySpanProcessor`, of the span exporter that the SDKs build
+(`createTelemetrySpanExporter` / `create_telemetry_span_exporter`), and of the generation
+emitter share one answer. Before their first span or log export they send one probe: a POST to
+the export path with the `x-telemetry-dev-capture-probe` header and an OTLP/JSON body that has the
+records' resource and no records, which the ingest answers with a 200 that stores nothing; one
+attempt, at most 2 s or the export timeout. While the answer is `off` or unknown (a failed or
+refused probe, which is not repeated), the exporters remove these attributes from spans and log
+records: `gen_ai.input.messages`, `gen_ai.output.messages`, `gen_ai.system_instructions`,
+`gen_ai.prompt`, `gen_ai.completion`, `gen_ai.output.type`, `gen_ai.tool.call.arguments`,
+`gen_ai.tool.call.result`, `gen_ai.tool.description`, `td.prompt.variables`,
+`process.command_line`, `process.working_directory`,
+`google_genai.response.{grounding_metadata,url_context_metadata,block_reason_message}`,
+`ai.prompt`, `ai.prompt.messages`, `ai.prompt.tools`, `ai.schema`, `ai.toolCall.args`,
+`ai.toolCall.result`, `ai.response.{text,object,toolCalls,reasoning,files,providerMetadata}`,
+`ai.value`, `ai.values`, `ai.embedding`, `ai.embeddings`, `ai.documents`, `ai.ranking`,
+`ai.evaluation.{questions,state,answers}`,
+and `exception.message` and `exception.stacktrace` (from exception events and log attributes);
+`gen_ai.tool.definitions` keeps each tool's `type` and `name`. A record that lost content gets
+`telemetry.dev.capture.omitted = "project"`. Span names, event names, other event attributes
+such as `log.message`, log bodies, metadata, status messages, and other attributes are sent as
+recorded, and the ingest's capture rules drop the rest of what it
+recognizes as content. Each later span or log response updates the answer; a metric response
+does not, because the metrics resource can name another environment. A 2xx without the header counts as `on`. So does the
+empty-payload 400 (`Request contains no …`) that an older ingest gives the probe; that ingest also
+records the probe as an `empty_payload` ingestion error. Any other 400 to the probe leaves the
+answer unknown. Exporters that
+an application builds itself with `createTraceExporter` or `createLogExporter` without a
+`capture` policy, and exporter overrides, send records as recorded.
 
 Auto-metrics: `gen_ai.client.operation.duration` (unit `s`) for operations
 {chat, invoke_agent, embeddings, execute_tool}; `gen_ai.client.token.usage` (unit `{token}`,

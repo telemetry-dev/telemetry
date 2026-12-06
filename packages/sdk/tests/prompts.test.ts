@@ -19,7 +19,7 @@ import {
   updateActiveSpan,
   withPrompt,
 } from "../src/index.ts";
-import { setup } from "./helpers.ts";
+import { captureProbeAnswer, setup } from "./helpers.ts";
 
 interface Call {
   url: URL;
@@ -175,6 +175,9 @@ test("getPrompt sends the request to the base URL that telemetry exports use", a
     const url = new URL(input);
 
     if (url.pathname === "/v1/prompts") return prompts(input, init);
+    const probe = captureProbeAnswer(init);
+
+    if (probe) return probe;
     exported.push(url.href);
 
     return new Response(null, { status: 200 });

@@ -23,6 +23,7 @@ import {
 } from "@opentelemetry/sdk-trace-base";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
+import { createCapturePolicy } from "../src/capture.ts";
 import {
   createExportFailures,
   createMetricExporter,
@@ -933,3 +934,228 @@ test.each([-1, Number.NaN, Number.POSITIVE_INFINITY, 2_147_483_648])(
     }
   },
 );
+
+describe("the project's capture answer", () => {
+  const PROBE_HEADER = "x-telemetry-dev-capture-probe";
+
+  /** Answers the probe and each export with the next status and capture answer of `answers`. */
+  function ingest(
+    answers: { status?: number; capture?: string; reject?: boolean; message?: string }[],
+  ) {
+    const requests: { probe: boolean; contentType: string; text: string }[] = [];
+
+    const fetchImpl: typeof fetch = async (_input, init) => {
+      const headers = new Headers(init!.headers);
+      const raw = init!.body as string | Uint8Array;
+      const body =
+        headers.get("content-encoding") === "gzip" ? await gunzip(raw as Uint8Array) : raw;
+      requests.push({
+        probe: headers.has(PROBE_HEADER),
+        contentType: headers.get("content-type") ?? "",
+        text: typeof body === "string" ? body : new TextDecoder().decode(body),
+      });
+      const answer = answers[Math.min(requests.length - 1, answers.length - 1)]!;
+
+      if (answer.reject) throw new TypeError("fetch failed");
+
+      return new Response(
+        answer.message === undefined ? null : JSON.stringify({ message: answer.message }),
+        {
+          status: answer.status ?? 200,
+          headers: {
+            "content-type": "application/json",
+            ...(answer.capture === undefined ? {} : { "x-telemetry-dev-capture": answer.capture }),
+          },
+        },
+      );
+    };
+
+    return { requests, fetchImpl };
+  }
+
+  /** A chat span with content, a tool list, an exception, and a non-content attribute. */
+  function chatSpan(): ReadableSpan {
+    const exporter = new InMemorySpanExporter();
+    const provider = new BasicTracerProvider({
+      resource: resourceFromAttributes({ "deployment.environment.name": "staging" }),
+      spanProcessors: [new SimpleSpanProcessor(exporter)],
+    });
+    const span = provider.getTracer("test").startSpan("chat");
+    span.setAttributes({
+      "gen_ai.request.model": "model-kept",
+      "gen_ai.input.messages": "secret-prompt",
+      "gen_ai.output.messages": "secret-reply",
+      "ai.response.reasoning": "secret-reasoning",
+      "ai.response.files": "secret-file",
+      "gen_ai.tool.definitions": JSON.stringify([
+        { type: "function", name: "lookup", description: "secret-description" },
+      ]),
+    });
+    span.addEvent("exception", {
+      "exception.type": "TypeErrorKept",
+      "exception.message": "secret-error",
+    });
+    span.end();
+
+    return exporter.getFinishedSpans()[0]!;
+  }
+
+  test("capture off leaves content out, keeps the rest, and marks the span", async () => {
+    const { requests, fetchImpl } = ingest([{ capture: "off" }]);
+    const exporter = createTraceExporter(target, { fetchImpl, capture: createCapturePolicy() });
+
+    expect(await exportSpans(exporter, [chatSpan()])).toBe(ExportResultCode.SUCCESS);
+
+    const [probe, sent] = requests;
+    expect(probe).toMatchObject({ probe: true, contentType: "application/json" });
+    expect(JSON.parse(probe!.text)).toEqual({
+      resourceSpans: [
+        {
+          resource: {
+            attributes: expect.arrayContaining([
+              { key: "deployment.environment.name", value: { stringValue: "staging" } },
+            ]),
+          },
+        },
+      ],
+    });
+    expect(sent!.probe).toBe(false);
+
+    for (const secret of [
+      "secret-prompt",
+      "secret-reply",
+      "secret-reasoning",
+      "secret-file",
+      "secret-description",
+      "secret-error",
+    ]) {
+      expect(sent!.text).not.toContain(secret);
+    }
+
+    for (const kept of ["model-kept", "TypeErrorKept", '{"type":"function","name":"lookup"}']) {
+      expect(sent!.text).toContain(kept);
+    }
+    expect(sent!.text).toContain("telemetry.dev.capture.omitted");
+  });
+
+  test("capture on sends the span as recorded", async () => {
+    const { requests, fetchImpl } = ingest([{ capture: "on" }]);
+    const exporter = createTraceExporter(target, { fetchImpl, capture: createCapturePolicy() });
+
+    await exportSpans(exporter, [chatSpan()]);
+
+    expect(requests.map((request) => request.probe)).toEqual([true, false]);
+    expect(requests[1]!.text).toContain("secret-prompt");
+    expect(requests[1]!.text).toContain("secret-description");
+    expect(requests[1]!.text).not.toContain("telemetry.dev.capture.omitted");
+  });
+
+  test("one probe serves the trace and log exporters of one policy", async () => {
+    const { requests, fetchImpl } = ingest([{ capture: "on" }]);
+    const capture = createCapturePolicy();
+    const traces = createTraceExporter(target, { fetchImpl, capture });
+    const logs = createLogExporter(target, { fetchImpl, capture });
+
+    const log = { ...LOG_RECORD, attributes: { "exception.message": "secret-log-error" } };
+
+    await Promise.all([
+      exportSpans(traces, [chatSpan()]),
+      new Promise((resolve) => logs.export([log], resolve)),
+    ]);
+
+    expect(requests.filter((request) => request.probe)).toHaveLength(1);
+    expect(requests).toHaveLength(3);
+    // The log export started during the probe, waited for it, and took its answer.
+    const sentLog = requests.find((request) => request.text.includes("secret-log-error"));
+    expect(sentLog?.text).not.toContain("telemetry.dev.capture.omitted");
+  });
+
+  test("a failed probe leaves content out until an export's answer, and is not repeated", async () => {
+    const { requests, fetchImpl } = ingest([{ reject: true }, { capture: "on" }]);
+    const exporter = createTraceExporter(target, { fetchImpl, capture: createCapturePolicy() });
+
+    await exportSpans(exporter, [chatSpan()]);
+    await exportSpans(exporter, [chatSpan()]);
+
+    // The probe has one attempt; the first export goes without content and answers on.
+    expect(requests.map((request) => request.probe)).toEqual([true, false, false]);
+    expect(requests[1]!.text).not.toContain("secret-prompt");
+    expect(requests[2]!.text).toContain("secret-prompt");
+  });
+
+  test("an answer that turns off applies to the next export", async () => {
+    const { requests, fetchImpl } = ingest([{ capture: "on" }, { capture: "off" }]);
+    const exporter = createTraceExporter(target, { fetchImpl, capture: createCapturePolicy() });
+
+    await exportSpans(exporter, [chatSpan()]);
+    await exportSpans(exporter, [chatSpan()]);
+
+    expect(requests[1]!.text).toContain("secret-prompt");
+    expect(requests[2]!.text).not.toContain("secret-prompt");
+  });
+
+  test.each([
+    { name: "the empty payload 400", status: 400, message: "Request contains no spans" },
+    { name: "a success without the header", status: 200, message: undefined },
+  ])("an ingest that answers the probe with $name gets content", async ({ status, message }) => {
+    const { requests, fetchImpl } = ingest([{ status, message }, { status: 200 }]);
+    const exporter = createTraceExporter(target, { fetchImpl, capture: createCapturePolicy() });
+
+    expect(await exportSpans(exporter, [chatSpan()])).toBe(ExportResultCode.SUCCESS);
+    expect(requests[1]!.text).toContain("secret-prompt");
+  });
+
+  test("a probe 400 that is not the empty payload's leaves content out", async () => {
+    const { requests, fetchImpl } = ingest([
+      { status: 400, message: "Failed to decompress gzip body" },
+      { status: 200 },
+    ]);
+    const exporter = createTraceExporter(target, { fetchImpl, capture: createCapturePolicy() });
+
+    await exportSpans(exporter, [chatSpan()]);
+
+    expect(requests[1]!.text).not.toContain("secret-prompt");
+  });
+
+  test("a refused probe leaves content out", async () => {
+    const { requests, fetchImpl } = ingest([{ status: 403 }, { status: 403 }]);
+    const exporter = createTraceExporter(target, { fetchImpl, capture: createCapturePolicy() });
+
+    await exportSpans(exporter, [chatSpan()]);
+
+    expect(requests[1]!.text).not.toContain("secret-prompt");
+  });
+
+  test("only the probe's 400 reads as an older ingest, not an export's", async () => {
+    const { requests, fetchImpl } = ingest([
+      { reject: true },
+      { status: 400, message: "Request contains no spans" },
+      { status: 200 },
+    ]);
+    const exporter = createTraceExporter(target, { fetchImpl, capture: createCapturePolicy() });
+
+    await exportSpans(exporter, [chatSpan()]);
+    await exportSpans(exporter, [chatSpan()]);
+
+    expect(requests.map((request) => request.probe)).toEqual([true, false, false]);
+    expect(requests[2]!.text).not.toContain("secret-prompt");
+  });
+
+  test("a metric export's answer does not overwrite the answer for spans", async () => {
+    const { requests, fetchImpl } = ingest([
+      { capture: "off" },
+      { capture: "off" },
+      { capture: "on" },
+    ]);
+    const capture = createCapturePolicy();
+    const traces = createTraceExporter(target, { fetchImpl, capture });
+    const metrics = createMetricExporter(target, { fetchImpl, capture });
+
+    await exportSpans(traces, [chatSpan()]);
+    await exportMetrics(metrics, makeGaugeMetrics([GAUGE_POINT]));
+    await exportSpans(traces, [chatSpan()]);
+
+    expect(requests).toHaveLength(4);
+    expect(requests[3]!.text).not.toContain("secret-prompt");
+  });
+});

@@ -776,7 +776,9 @@ test("chat telemetry reaches the configured ingest through the configured fetch"
   await mw.onUsage?.(ctx, { promptTokens: 10, completionTokens: 5, totalTokens: 15 } as never);
   await mw.onFinish?.(ctx, { finishReason: "stop", duration: 5, content: "ok" } as never);
 
+  // The capture probe, the span export, and the metric export.
   expect(posts).toEqual([
+    { url: "https://ingest.example.test/v1/traces", authorization: "Bearer td_live_wiring" },
     { url: "https://ingest.example.test/v1/traces", authorization: "Bearer td_live_wiring" },
     { url: "https://ingest.example.test/v1/metrics", authorization: "Bearer td_live_wiring" },
   ]);

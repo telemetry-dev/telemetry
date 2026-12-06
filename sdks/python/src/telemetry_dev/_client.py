@@ -34,6 +34,7 @@ from opentelemetry.sdk.trace.sampling import Sampler
 from opentelemetry.trace import Tracer
 
 from ._capture import DEFAULT_MAX_STREAM_BYTES
+from ._capture_policy import CapturePolicy, capture_probe
 from ._config import (
     SDK_VERSION,
     LogLevelOption,
@@ -247,17 +248,23 @@ class Client:
                 meter, on_error=on_error, output_chunks=self._output_chunks
             )
 
+        # One capture answer for the span and log exporters, so that one probe serves both.
+        capture = CapturePolicy()
         if span_exporter is None:
+            endpoint = f"{config.base_url}/v1/traces"
+            session = otlp_session(capture)
             span_exporter = ReportingSpanExporter(
                 OTLPSpanExporter(
-                    endpoint=f"{config.base_url}/v1/traces",
+                    endpoint=endpoint,
                     headers=headers,
                     compression=Compression.Gzip,
                     timeout=timeout,
-                    session=otlp_session(),
+                    session=session,
                 ),
                 failures,
                 on_error,
+                capture=capture,
+                probe=capture_probe(capture, session, endpoint, headers, timeout, "resourceSpans"),
             )
         else:
             # ObservedExporter wraps both kinds of exporter, so it subclasses neither base; it has
@@ -279,16 +286,20 @@ class Client:
         self.tracer = self._tracer_provider.get_tracer(SCOPE_NAME, SDK_VERSION)
 
         if log_exporter is None and config.api_key is not None:
+            endpoint = f"{config.base_url}/v1/logs"
+            session = otlp_session(capture)
             log_exporter = ReportingLogExporter(
                 OTLPLogExporter(
-                    endpoint=f"{config.base_url}/v1/logs",
+                    endpoint=endpoint,
                     headers=headers,
                     compression=Compression.Gzip,
                     timeout=timeout,
-                    session=otlp_session(),
+                    session=session,
                 ),
                 failures,
                 on_error,
+                capture=capture,
+                probe=capture_probe(capture, session, endpoint, headers, timeout, "resourceLogs"),
             )
         elif log_exporter is not None:
             log_exporter = cast(

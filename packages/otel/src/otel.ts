@@ -15,6 +15,7 @@ import {
   type ExportMode,
   resolveEnv,
 } from "./config.ts";
+import { createCapturePolicy } from "./capture.ts";
 import { reportError, warnMissingApiKey } from "./debug.ts";
 import {
   BATCHED_METRIC_INTERVAL_MS,
@@ -90,6 +91,7 @@ export class TelemetrySpanProcessor implements SpanProcessor {
       onError: options.onError,
       exportTimeoutMillis: options.batch?.exportTimeoutMillis,
       failures: createExportFailures(options.onError),
+      capture: createCapturePolicy(),
     };
 
     const exporter =
@@ -192,6 +194,7 @@ export function createTelemetrySpanExporter(
       fetchImpl: options.fetch ?? globalThis.fetch,
       onError: options.onError,
       exportTimeoutMillis: options.exportTimeoutMillis,
+      capture: createCapturePolicy(),
     },
   );
 }

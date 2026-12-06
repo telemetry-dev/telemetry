@@ -20,7 +20,7 @@ import {
   StreamCapture,
   type TelemetryOptions,
 } from "../src/index.ts";
-import { setup } from "./helpers.ts";
+import { captureProbeAnswer, setup } from "./helpers.ts";
 
 afterEach(async () => {
   await shutdown();
@@ -628,10 +628,11 @@ test("an ingest outage reaches onError once until an export gets through again",
       },
     });
 
-    // The transport tries a failed request three times, with 600 ms of delays in total.
+    // The transport tries a failed request three times, with 600 ms of delays in total; the
+    // first flush also waits for the capture probe, which fails the same way.
     const flushThroughRetries = async () => {
       const flushed = flush();
-      await vi.advanceTimersByTimeAsync(1_000);
+      await vi.advanceTimersByTimeAsync(2_000);
 
       return flushed;
     };
@@ -731,9 +732,15 @@ test.each([
         batch: { scheduledDelayMillis: 1_000_000, exportTimeoutMillis: 1_000 },
         logLevel: "silent",
         onError: (error) => errors.push(error),
-        fetch: async (input) => {
-          requests.push(new URL(input instanceof Request ? input.url : input).pathname);
-          await new Promise((resolve) => setTimeout(resolve, REQUEST_MS));
+        fetch: async (input, request) => {
+          const probe = captureProbeAnswer(request);
+
+          if (probe) return probe;
+          const pathname = new URL(input instanceof Request ? input.url : input).pathname;
+          requests.push(pathname);
+          // Only the requests under test are slow: a metric export in flight while a 9 MB record
+          // serializes would time out on the blocked event loop.
+          if (pathname === path) await new Promise((resolve) => setTimeout(resolve, REQUEST_MS));
 
           return new Response(null, { status: 200 });
         },

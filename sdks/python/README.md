@@ -192,6 +192,17 @@ the record gets `telemetry.dev.capture.truncated = true`, and `on_error` receive
 that still does not fit, because its events or array attributes hold the excess, is dropped and
 reported. `create_telemetry_span_exporter` and `TelemetrySpanProcessor` follow the same rules.
 
+When the project's capture is off for the environment of the records, the exporters leave content
+out before it leaves the application. Before the first span or log export they ask the ingest for
+the answer with one request that has the records' resource and no records. While the answer is
+off, or unknown because that request failed (it is not repeated), they remove the prompt, output,
+tool-call, and exception text attributes listed in the SDK conformance doc, keep only each tool's
+type and name in `gen_ai.tool.definitions`, and mark the record with
+`telemetry.dev.capture.omitted = "project"`. Span and event names, log bodies, metadata, and status messages are sent as
+recorded; the ingest drops the content it recognizes there. Each span or log export response
+updates the answer. `create_telemetry_span_exporter` and `TelemetrySpanProcessor` do the same; exporters passed as
+`span_exporter` or `log_exporter` send records as recorded.
+
 In `"batched"` mode, the spans and the log records that wait for export are each bounded to 2048
 records (for logs, `OTEL_BLRP_MAX_QUEUE_SIZE` when it is set) and 64 MiB of string values, each character counted as one byte. A record that arrives
 when its queue is full is dropped, and the first drop of a series is reported to `on_error`. A

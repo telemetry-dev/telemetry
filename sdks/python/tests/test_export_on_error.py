@@ -732,7 +732,12 @@ def test_a_retry_that_fails_otherwise_does_not_report_the_earlier_unreached_inge
 ) -> None:
     _record_retry_waits(monkeypatch)
     failures = iter(
-        [requests.exceptions.ConnectionError("refused"), requests.exceptions.ChunkedEncodingError()]
+        [
+            # The capture probe, which is not retried.
+            requests.exceptions.ConnectionError("probe refused"),
+            requests.exceptions.ConnectionError("refused"),
+            requests.exceptions.ChunkedEncodingError(),
+        ]
     )
 
     def request(*_args: object, **_kwargs: object) -> requests.Response:

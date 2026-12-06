@@ -135,7 +135,10 @@ test("without an api key or exporter override the processor is a silent no-op", 
     provider.getTracer("x").startSpan("span").end();
     await processor.forceFlush();
     await processor.shutdown();
-    expect(urls).toEqual(apiKey ? ["https://ingest.example/v1/traces"] : []);
+    // The capture probe, then the export.
+    expect(urls).toEqual(
+      apiKey ? ["https://ingest.example/v1/traces", "https://ingest.example/v1/traces"] : [],
+    );
   }
 });
 
@@ -162,8 +165,10 @@ test("an outage that stops traces and metrics reaches onError once", async () =>
   // Shutdown waits for the span export and sends the metrics.
   await provider.shutdown();
 
+  // The capture probe gets the 400 of an ingest that has no probe, so the span goes as recorded.
   expect(urls.sort()).toEqual([
     "https://ingest.example/v1/metrics",
+    "https://ingest.example/v1/traces",
     "https://ingest.example/v1/traces",
   ]);
   expect(errors).toHaveLength(1);
@@ -200,8 +205,9 @@ test("createTelemetrySpanExporter is a no-op without a key and real otherwise", 
     try {
       provider.getTracer("public-exporter").startSpan("exported").end();
       await provider.forceFlush();
+      // The capture probe, then the export.
       expect(calls).toEqual(
-        apiKey ? [{ url: "https://ingest.example/v1/traces", method: "POST" }] : [],
+        apiKey ? Array(2).fill({ url: "https://ingest.example/v1/traces", method: "POST" }) : [],
       );
     } finally {
       await provider.shutdown();
@@ -227,6 +233,11 @@ test("createTelemetrySpanExporter honors a timeout beyond the default", async ()
       apiKey: "td_live_x",
       exportTimeoutMillis: 35_000,
       fetch: (_input, init) => {
+        if (new Headers(init!.headers).has("x-telemetry-dev-capture-probe")) {
+          return Promise.resolve(
+            new Response(null, { status: 200, headers: { "x-telemetry-dev-capture": "on" } }),
+          );
+        }
         signal = init!.signal!;
 
         return new Promise(() => undefined);

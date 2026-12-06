@@ -8,6 +8,17 @@ export {
 } from "./attrs.ts";
 
 export {
+  CAPTURE_HEADER,
+  CAPTURE_OMITTED_ATTRIBUTE,
+  CAPTURE_PROBE_HEADER,
+  type CapturePolicy,
+  createCapturePolicy,
+  toolDefinitionNames,
+  toolList,
+  withoutContent,
+} from "./capture.ts";
+
+export {
   type BatchOptions,
   batchExportTimeoutMillis,
   DEFAULT_BASE_URL,

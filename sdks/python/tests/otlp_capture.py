@@ -51,6 +51,13 @@ class CaptureServer:
     location: str | None = None
     # The Retry-After header of GET replies and of POST replies with an error status.
     retry_after: str | None = None
+    # The capture answer of each OTLP success and of the capture probe, as the ingest gives it:
+    # "on", "off", or None to send no answer. The probe, which the exporters send before their
+    # first export, is not in requests: it goes to probes, and succeeds unless probe_reply is set.
+    capture: str | None = "on"
+    probes: list[CapturedRequest] = field(default_factory=lambda: [])
+    # The (status, JSON body) reply to the probe in place of its success, with no capture answer.
+    probe_reply: tuple[int, object] | None = None
 
     def requests_for(self, path: str) -> list[CapturedRequest]:
         return [request for request in self.requests if request.path == path]
@@ -85,6 +92,30 @@ def otlp_capture_server() -> Generator[CaptureServer]:
                 headers={key.lower(): value for key, value in self.headers.items()},
                 body=body,
             )
+            if "x-telemetry-dev-capture-probe" in request.headers:
+                # The probe must decode as the ingest decodes it, with its Content-Encoding.
+                probe_body = body
+                if request.headers.get("content-encoding") == "gzip":
+                    probe_body = gzip.decompress(body)
+                json.loads(probe_body)
+                capture.probes.append(request)
+                if capture.probe_reply is not None:
+                    probe_status, reply = capture.probe_reply
+                    payload = json.dumps(reply).encode()
+                    self.send_response(probe_status)
+                    self.send_header("content-type", "application/json")
+                    self.send_header("content-length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+                self.send_response(200)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", "2")
+                if capture.capture is not None:
+                    self.send_header("x-telemetry-dev-capture", capture.capture)
+                self.end_headers()
+                self.wfile.write(b"{}")
+                return
             captured.append(request)
             time.sleep(capture.post_delay)
             # Not captured[-1]: requests to other paths can arrive on other threads meanwhile.
@@ -97,6 +128,8 @@ def otlp_capture_server() -> Generator[CaptureServer]:
             self.send_header("content-length", str(len(body)))
             if status >= 400 and capture.retry_after is not None:
                 self.send_header("retry-after", capture.retry_after)
+            if status < 400 and capture.capture is not None:
+                self.send_header("x-telemetry-dev-capture", capture.capture)
             self.end_headers()
             self.wfile.write(body)
 

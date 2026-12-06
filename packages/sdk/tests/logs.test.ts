@@ -1,7 +1,7 @@
 import { afterEach, expect, test, vi } from "vitest";
 
 import { flush, init, log, shutdown, startActiveSpan } from "../src/index.ts";
-import { setup } from "./helpers.ts";
+import { captureProbeAnswer, setup } from "./helpers.ts";
 
 afterEach(async () => {
   await shutdown();
@@ -108,6 +108,10 @@ test("logs keep reaching /v1/logs after a flush starts during a scheduled export
       logLevel: "silent",
       onError: (error) => errors.push(error),
       fetch: async (input, request) => {
+        const probe = captureProbeAnswer(request);
+
+        if (probe) return probe;
+
         if (!new Request(input).url.endsWith("/v1/logs"))
           return new Response(null, { status: 200 });
         bodies.push(new TextDecoder().decode(request?.body as Uint8Array));

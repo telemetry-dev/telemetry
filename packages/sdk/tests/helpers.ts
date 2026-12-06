@@ -35,6 +35,16 @@ export function setup(options?: TelemetryOptions, overrides?: ClientOverrides): 
   return { client, spans, logs };
 }
 
+/**
+ * The answer to the capture probe that the exporters send before their first export: capture
+ * on. Undefined for another request.
+ */
+export function captureProbeAnswer(init?: RequestInit): Response | undefined {
+  return new Headers(init?.headers).has("x-telemetry-dev-capture-probe")
+    ? new Response(null, { status: 200, headers: { "x-telemetry-dev-capture": "on" } })
+    : undefined;
+}
+
 export function makeMetricCapture() {
   const batches: ResourceMetrics[] = [];
 

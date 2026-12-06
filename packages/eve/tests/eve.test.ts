@@ -463,8 +463,11 @@ test.each([
       baseUrl: "https://ingest.test",
       exportMode: "immediate",
       metrics: false,
-      fetch: async (input) => {
-        requests.push(requestUrl(input));
+      fetch: async (input, init) => {
+        // The capture probe asks for the project's answer; it is not an export.
+        if (!new Headers(init?.headers).has("x-telemetry-dev-capture-probe")) {
+          requests.push(requestUrl(input));
+        }
 
         return new Response(null, { status: 200 });
       },
