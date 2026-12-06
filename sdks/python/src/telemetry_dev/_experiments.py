@@ -369,8 +369,8 @@ def _prepare(
             or not callable(scorer)
         ):
             raise TypeError(
-                f"scorers must map score names of 1 to {MAX_SCORE_NAME_LENGTH} characters "
-                "to functions"
+                f"scorers must map trimmed score names of 1 to {MAX_SCORE_NAME_LENGTH} characters, "
+                "without U+0000 or a lone surrogate, to functions"
             )
         if not asynchronous and inspect.iscoroutinefunction(scorer):
             raise TypeError(f"The scorer {scorer_name} is async: use run_experiment_async")
@@ -428,8 +428,26 @@ def _prepare(
 
 
 def _valid_score_name(name: str) -> bool:
-    """A trimmed name of 1 to 64 characters, as the API stores score names."""
-    return 0 < utf16_length(name) <= MAX_SCORE_NAME_LENGTH and name.strip() == name
+    """A trimmed name of 1 to 64 characters, as the API stores score names. A name goes in every
+    item run, and the API refuses a whole post for one unstorable character, so a name with one
+    is refused before the run instead of replaced."""
+    return (
+        0 < utf16_length(name) <= MAX_SCORE_NAME_LENGTH
+        and name.strip() == name
+        and not _unstorable(name)
+    )
+
+
+def _unstorable(text: str) -> bool:
+    """Whether the API would refuse ``text``: it holds U+0000 or a surrogate without its pair. A
+    pair held as two code points goes as one character, so it is storable."""
+    if "\x00" in text:
+        return True
+    try:
+        text.encode("utf-16-le", "surrogatepass").decode("utf-16-le")
+    except UnicodeDecodeError:
+        return True
+    return False
 
 
 def _is_int(value: object) -> TypeGuard[int]:
@@ -873,7 +891,7 @@ def _to_score(name: str, result: object) -> dict[str, Any] | None:
     elif isinstance(result, (int, float)):
         score["value"] = result
     elif isinstance(result, str):
-        score["label"] = result.strip()
+        score["label"] = _storable(result.strip())
     elif isinstance(result, Mapping):
         fields = cast("Mapping[str, object]", result)
         value, label, reason = fields.get("value"), fields.get("label"), fields.get("reason")
@@ -885,9 +903,9 @@ def _to_score(name: str, result: object) -> dict[str, Any] | None:
         elif value is not None:
             score["value"] = value
         if isinstance(label, str):
-            score["label"] = label.strip()
+            score["label"] = _storable(label.strip())
         if isinstance(reason, str):
-            score["reason"] = truncate(reason, MAX_REASON_LENGTH)
+            score["reason"] = truncate(_storable(reason), MAX_REASON_LENGTH)
     else:
         raise TypeError(f"returned a {type(result).__name__}")
     problem = check_value(name, score.get("value"), score.get("label"))
@@ -909,7 +927,7 @@ def _output_text(output: Any) -> str | None:
         text = output if isinstance(output, str) else json_dumps(output)
     except Exception:
         return None
-    return truncate(_well_formed(text), _MAX_OUTPUT_LENGTH)
+    return truncate(_storable(text), _MAX_OUTPUT_LENGTH)
 
 
 def _error_text(error: BaseException) -> str:
@@ -918,12 +936,18 @@ def _error_text(error: BaseException) -> str:
     except Exception:
         # A __str__ that raises.
         return type(error).__name__
-    return _well_formed(text)
+    return _storable(text)
 
 
-def _well_formed(text: str) -> str:
-    # truncate fails on a lone surrogate, which a str can hold, so each one becomes U+FFFD.
-    return text.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
+def _storable(text: str) -> str:
+    """The text with U+0000 and each lone surrogate as U+FFFD. The API refuses a whole post of up
+    to 100 item runs for one of them, and truncate fails on a lone surrogate, which a str can
+    hold."""
+    return (
+        text.encode("utf-16-le", "surrogatepass")
+        .decode("utf-16-le", "replace")
+        .replace("\x00", "\ufffd")
+    )
 
 
 def _close(awaitable: object) -> None:

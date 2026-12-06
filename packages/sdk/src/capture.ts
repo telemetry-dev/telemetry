@@ -291,11 +291,11 @@ export function fitObjectValues(json: string, maxLength: number): string {
   try {
     parsed = JSON.parse(json);
   } catch {
-    return cutText(json, maxLength);
+    return truncate(json, maxLength);
   }
 
   if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-    return cutText(json, maxLength);
+    return truncate(json, maxLength);
   }
 
   const object = parsed as Record<string, unknown>;
@@ -306,7 +306,7 @@ export function fitObjectValues(json: string, maxLength: number): string {
   const sizes = new Map(keys.map((key) => [key, extra(object[key])]));
   let room = maxLength - skeleton;
 
-  if (room < 0) return cutText(json, maxLength);
+  if (room < 0) return truncate(json, maxLength);
 
   const fitted: Record<string, unknown> = { ...object };
   const bySize = [...keys].sort((a, b) => sizes.get(a)! - sizes.get(b)!);
@@ -321,16 +321,16 @@ export function fitObjectValues(json: string, maxLength: number): string {
     }
 
     // No marker fits the share of this value, so the JSON is cut as a whole.
-    if (share < TRUNCATION_MARKER.length) return cutText(json, maxLength);
+    if (share < TRUNCATION_MARKER.length) return truncate(json, maxLength);
 
     const value = object[key];
     const text = typeof value === "string" ? value : JSON.stringify(value);
-    let cut = cutText(text, share);
+    let cut = truncate(text, share);
 
     // Escapes make the JSON of a text longer than the text.
     for (let keep = share; extra(cut) > share && keep > TRUNCATION_MARKER.length; ) {
       keep = Math.max(keep - (extra(cut) - share), TRUNCATION_MARKER.length);
-      cut = cutText(text, keep);
+      cut = truncate(text, keep);
     }
 
     // A share of the marker's length leaves no room to cut an escaped text further.
@@ -342,12 +342,8 @@ export function fitObjectValues(json: string, maxLength: number): string {
 
   const result = JSON.stringify(fitted);
 
-  return result.length <= maxLength ? result : cutText(json, maxLength);
+  return result.length <= maxLength ? result : truncate(json, maxLength);
 }
-
-/** `truncate`, without half of a surrogate pair before the marker, as the Python SDK cuts. */
-const cutText = (text: string, maxLength: number) =>
-  truncate(text, maxLength).replace(/[\uD800-\uDBFF](?=\.\.\.\[truncated\]$)/, "");
 
 /** The single content funnel: mask → JSON stringify → truncate. */
 export function prepareCaptureValue(

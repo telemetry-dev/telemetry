@@ -12,7 +12,7 @@ from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any
+from typing import Any, cast
 from urllib.parse import parse_qsl, urlsplit
 
 EXPERIMENT_ID = "6f9619ff-8b86-4011-b42d-00c04fc964ff"
@@ -69,6 +69,17 @@ class ApiRequest:
 Reply = tuple[int, object, dict[str, str]]
 
 
+def _unstorable(value: object) -> bool:
+    if isinstance(value, str):
+        return "\x00" in value or any(0xD800 <= ord(char) <= 0xDFFF for char in value)
+    if isinstance(value, dict):
+        fields = cast("dict[object, object]", value)
+        return any(_unstorable(key) or _unstorable(field) for key, field in fields.items())
+    if isinstance(value, list):
+        return any(_unstorable(field) for field in cast("list[object]", value))
+    return False
+
+
 @dataclass(frozen=True)
 class Drop:
     """Closes the connection with no answer, as a network failure does."""
@@ -106,6 +117,10 @@ class FakeApi:
     def answer(self, request: ApiRequest) -> Reply | Drop | Late:
         with self.lock:
             self.requests.append(request)
+            # As the API, which refuses the whole body for one such character, in a key too.
+            if _unstorable(request.body):
+                message = "Text in the body cannot hold U+0000 or a lone surrogate"
+                return 400, {"error": {"code": "invalid_request", "message": message}}, {}
             overridden = self.override(request) if self.override else None
             if overridden is not None:
                 return overridden

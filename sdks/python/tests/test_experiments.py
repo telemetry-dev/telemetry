@@ -473,22 +473,26 @@ def test_an_output_or_an_error_that_cannot_be_encoded_does_not_stop_the_run(
     def task(item: ExperimentItem) -> object:
         if item.number == 3:
             raise UnreadableError
+        if item.number == 4:
+            return "reply with a NUL \x00 inside"
         # A lone surrogate, which UTF-8 cannot hold, becomes U+FFFD.
         return cycle if item.number == 1 else "\ud83d"
 
-    def tone(output: Any, item: ExperimentItem) -> str:
-        return "\ud83d"
+    # A lone surrogate and U+0000, which the API refuses in any text of a post.
+    def tone(output: Any, item: ExperimentItem) -> dict[str, str]:
+        return {"label": "\ud83d", "reason": "\x00"}
 
-    with fake_api(items=[dataset_item(1), dataset_item(2), dataset_item(3)]) as api:
+    with fake_api(items=[dataset_item(n) for n in range(1, 5)]) as api:
         outcome = run_both(api, asynchronous, task=task, scorers={"tone": tone})
 
     assert outcome.status == "completed"
     posted = sorted((run for items in api.posts() for run in items), key=lambda run: run["itemId"])
-    tones = [{"name": "tone", "label": "\ud83d"}]
+    tones = [{"name": "tone", "label": "\ufffd", "reason": "\ufffd"}]
     assert [(run["output"], run.get("error"), run.get("scores")) for run in posted] == [
         (None, None, tones),
         ("\ufffd", None, tones),
         (None, "UnreadableError", None),
+        ("reply with a NUL \ufffd inside", None, tones),
     ]
     assert f"POST /v1/experiments/{EXPERIMENT_ID}/complete" in api.routes()
 
@@ -1179,6 +1183,8 @@ REJECTED: list[tuple[dict[str, str], dict[str, Any], type[Exception], str]] = [
         TypeError,
         "user_feedback is the score of user feedback. Name the scorer another way.",
     ),
+    # It would go in every item run, and the API refuses each post that holds it.
+    ({}, {"scorers": {"tone\x00": one}}, TypeError, "scorers must map trimmed score names"),
     (
         {},
         {"evaluators": ["correctness"], "scorers": {"Correctness": one}},
@@ -1200,6 +1206,7 @@ REJECTED: list[tuple[dict[str, str], dict[str, Any], type[Exception], str]] = [
         "runs_per_item True",
         "concurrency 0",
         "a scorer named user_feedback",
+        "a scorer name with U+0000",
         "a scorer with the name of an evaluator",
         "evaluators as one string",
     ],

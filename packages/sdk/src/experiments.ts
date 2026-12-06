@@ -368,7 +368,7 @@ function checkOptions(options: RunExperimentOptions, env: Record<string, string 
   for (const [name, scorer] of scorers) {
     if (!validScoreName(name) || typeof scorer !== "function") {
       throw new TypeError(
-        `scorers must map score names of 1 to ${MAX_SCORE_NAME_LENGTH} characters to functions`,
+        `scorers must map trimmed score names of 1 to ${MAX_SCORE_NAME_LENGTH} characters, without U+0000 or a lone surrogate, to functions`,
       );
     }
 
@@ -433,9 +433,29 @@ function checkOptions(options: RunExperimentOptions, env: Record<string, string 
   };
 }
 
-/** A trimmed name of 1 to 64 characters, as the API stores score names. */
+/** U+0000 and a surrogate without its pair, which the API refuses in any text of a body. */
+const UNSTORABLE = /\0|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
+
+/**
+ * A trimmed name of 1 to 64 characters, as the API stores score names. A name goes in every item
+ * run, and the API refuses a whole post for one unstorable character, so a name with one is
+ * refused before the run instead of replaced.
+ */
 function validScoreName(name: string): boolean {
-  return name.length > 0 && name.length <= MAX_SCORE_NAME_LENGTH && name.trim() === name;
+  return (
+    name.length > 0 &&
+    name.length <= MAX_SCORE_NAME_LENGTH &&
+    name.trim() === name &&
+    !name.match(UNSTORABLE)
+  );
+}
+
+/**
+ * Text of an item run with each unstorable character as U+FFFD, as the Python SDK sends it. The
+ * API refuses a whole post of up to 100 item runs for one such character.
+ */
+function storable(text: string): string {
+  return text.replace(UNSTORABLE, "\uFFFD");
 }
 
 function warnAboutClient(): void {
@@ -691,7 +711,11 @@ async function runItem(
   };
 
   if ("error" in outcome) {
-    return { ...base, output: null, error: truncate(errorText(outcome.error), MAX_ERROR_LENGTH) };
+    return {
+      ...base,
+      output: null,
+      error: truncate(storable(errorText(outcome.error)), MAX_ERROR_LENGTH),
+    };
   }
 
   const scores = await runScorers(run, outcome.output, item, onError);
@@ -762,7 +786,7 @@ function toScore(name: string, result: ScorerResult): ItemScore | undefined {
 
   if (typeof result === "boolean") score = { name, ...passFail(result) };
   else if (typeof result === "number") score = { name, value: result };
-  else if (typeof result === "string") score = { name, label: result.trim() };
+  else if (typeof result === "string") score = { name, label: storable(result.trim()) };
   else if (isRecord(result)) {
     const { value, label, reason } = result as Record<string, unknown>;
 
@@ -778,8 +802,9 @@ function toScore(name: string, result: ScorerResult): ItemScore | undefined {
     score = {
       name,
       ...(typeof value === "boolean" ? passFail(value) : { value: value as number | undefined }),
-      ...(label === undefined ? {} : { label: (label as string).trim() }),
-      reason: reason === undefined ? undefined : truncate(reason as string, MAX_REASON_LENGTH),
+      ...(label === undefined ? {} : { label: storable((label as string).trim()) }),
+      reason:
+        reason === undefined ? undefined : truncate(storable(reason as string), MAX_REASON_LENGTH),
     };
   } else {
     throw new TypeError(`returned a ${typeof result}`);
@@ -799,7 +824,7 @@ function passFail(pass: boolean): { value: number; label: string } {
 function outputText(output: unknown): string | null {
   const text = output === null || output === undefined ? undefined : jsonAttr(output);
 
-  return text === undefined ? null : truncate(text, MAX_OUTPUT_LENGTH);
+  return text === undefined ? null : truncate(storable(text), MAX_OUTPUT_LENGTH);
 }
 
 function errorText(error: unknown): string {

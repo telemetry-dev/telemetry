@@ -90,9 +90,9 @@ and Anthropic stream-size accounting use the same encoder. Native numeric OTLP a
 not JSON strings and are unchanged.
 
 Raw string inputs still pass through without JSON quotes, and Python-only objects retain the
-`repr` fallback (Bedrock unknown content blocks use `str`). Truncation counts UTF-16 units;
-Python retains its existing exception at a cut inside a surrogate pair, dropping the partial
-character rather than emitting the lone high surrogate retained by JavaScript's slice.
+`repr` fallback (Bedrock unknown content blocks use `str`). Truncation counts UTF-16 units. At a
+cut inside a surrogate pair, both SDKs drop the partial character instead of keeping a lone high
+surrogate.
 
 The mask never sees per-span or propagated metadata or raw span attributes. TypeScript `log()`
 passes log attributes other than numbers and booleans through the mask; Python `log()` does not
@@ -417,12 +417,14 @@ An experiment run sends these requests in this sequence:
    `null` for no value and for a value that JSON cannot hold, such as an object that holds itself,
    cut to 100,000 UTF-16 units), `traceId` (when the span records), `latencyMs`, and, for a task
    that failed, `error` (`<name>: <message>`, cut to 4,000 UTF-16 units) or, for a task that
-   succeeded, `scores`. Python sends a lone surrogate of an output or an error as U+FFFD. Each run
-   gets its own deep copy of the item, so a task that changes its input does not change the next
-   run. The posts go one at a time, in order. A post or a page fetch that fails stops the run: no
-   item starts after it. So does an OTLP export of the telemetry client that the ingest refused
-   with 401 since an export last reached it, when the client sends with the API key and base URL
-   of the run. The error is then `invalid_api_key` (status 401), and its message is
+   succeeded, `scores`. Both SDKs send U+0000 and each lone surrogate of an output, an error, a
+   score label, or a score reason as U+FFFD, and a cut never keeps half of a surrogate pair,
+   because the API refuses the whole post for one of them. Each run gets its own deep copy of the
+   item, so a task that changes its input does not change the next run. The posts go one at a
+   time, in order. A post or a page fetch that fails stops the run: no item starts after it. So
+   does an OTLP export of the telemetry client that the ingest refused with 401 since an export
+   last reached it, when the client sends with the API key and base URL of the run. The error is
+   then `invalid_api_key` (status 401), and its message is
    `The API key was not accepted, so no more items run: <export error>`.
    When the running items end, the SDK sends the request of step 4, sends its failure to
    `onError` / `on_error`, and fails with the first error. The server then ends the experiment with
@@ -448,7 +450,8 @@ Options and limits: `runsPerItem` / `runs_per_item` is an integer from 1 to 5 (d
 `concurrency` is an integer from 1 to 100 (default 4). `evaluators` has at most 20 trimmed names
 of 1 to 64 UTF-16 units. `scorers` has at most 20 scorers with trimmed names of 1 to 64 UTF-16
 units, and no scorer has the name `user_feedback` or the name of an evaluator of the run in a
-different case. `minScores` / `min_scores` has at most 20 trimmed names, with finite numbers. A
+different case. `minScores` / `min_scores` has at most 20 trimmed names, with finite numbers. No
+name in `evaluators`, `scorers`, or `minScores` / `min_scores` holds U+0000 or a lone surrogate. A
 Python bool is not an integer or a number for these options. Option errors are `TypeError` and
 `RangeError` (TypeScript) or `TypeError` and `ValueError` (Python), before any request.
 
