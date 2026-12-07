@@ -118,6 +118,9 @@ These values obey the telemetry.dev SDK `captureInput` and `captureOutput` setti
 `true`. Use `mask` to remove values before capture. Use `maxAttributeLength` to limit serialized
 attributes.
 
+The `session_start` log records the working directory in `pi.cwd`. `captureInput` and `captureOutput`
+do not cover it; while the project's capture setting is off, the exporter leaves it out.
+
 The SDK records an exception message only when both `captureInput` and `captureOutput` are on, and
 passes it through `mask`. With both on and no `mask`, a failed tool's result text is also its
 exception message. With a `mask` set, the exception message is `tool <name> failed`, and the result

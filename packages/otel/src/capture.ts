@@ -36,6 +36,11 @@ export const CONTENT_KEYS: ReadonlySet<string> = new Set([
   "td.prompt.variables",
   "process.command_line",
   "process.working_directory",
+  // The paths that the pi, omp, and Cursor integrations send outside their capture settings.
+  "pi.cwd",
+  "omp.cwd",
+  "cursor.workspace",
+  "cursor.file_path",
   "google_genai.response.grounding_metadata",
   "google_genai.response.url_context_metadata",
   "google_genai.response.block_reason_message",

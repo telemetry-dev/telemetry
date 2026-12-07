@@ -987,6 +987,14 @@ describe("the project's capture answer", () => {
       "gen_ai.output.messages": "secret-reply",
       "ai.response.reasoning": "secret-reasoning",
       "ai.response.files": "secret-file",
+      "pi.cwd": "secret-pi-cwd",
+      "omp.cwd": "secret-omp-cwd",
+      "cursor.workspace": "secret-workspace",
+      "cursor.file_path": "secret-file-path",
+      "cursor.edit_count": 7,
+      "cursor.generation_id": "generation-kept",
+      "pi.session.reason": "pi-reason-kept",
+      "omp.turn.index": 3,
       "gen_ai.tool.definitions": JSON.stringify([
         { type: "function", name: "lookup", description: "secret-description" },
       ]),
@@ -1028,11 +1036,23 @@ describe("the project's capture answer", () => {
       "secret-file",
       "secret-description",
       "secret-error",
+      "secret-pi-cwd",
+      "secret-omp-cwd",
+      "secret-workspace",
+      "secret-file-path",
     ]) {
       expect(sent!.text).not.toContain(secret);
     }
 
-    for (const kept of ["model-kept", "TypeErrorKept", '{"type":"function","name":"lookup"}']) {
+    for (const kept of [
+      "model-kept",
+      "TypeErrorKept",
+      '{"type":"function","name":"lookup"}',
+      "generation-kept",
+      "cursor.edit_count",
+      "pi-reason-kept",
+      "omp.turn.index",
+    ]) {
       expect(sent!.text).toContain(kept);
     }
     expect(sent!.text).toContain("telemetry.dev.capture.omitted");
@@ -1047,6 +1067,7 @@ describe("the project's capture answer", () => {
     expect(requests.map((request) => request.probe)).toEqual([true, false]);
     expect(requests[1]!.text).toContain("secret-prompt");
     expect(requests[1]!.text).toContain("secret-description");
+    expect(requests[1]!.text).toContain("secret-workspace");
     expect(requests[1]!.text).not.toContain("telemetry.dev.capture.omitted");
   });
 
