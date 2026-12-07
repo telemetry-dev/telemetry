@@ -831,16 +831,18 @@ describe("titles", () => {
       turnName: "secret prompt",
       subName: "secret title",
       message: "secret task",
+      filePath: "/tmp/project/secret-plan.ts",
     },
     {
       captureInput: false,
       turnName: "invoke_agent cursor",
       subName: "invoke_agent explore",
       message: undefined,
+      filePath: undefined,
     },
   ])(
-    "captureInput $captureInput governs prompt, task and title text in span names and errors",
-    async ({ captureInput, turnName, subName, message }) => {
+    "captureInput $captureInput governs prompt, task, title and edited file path text",
+    async ({ captureInput, turnName, subName, message, filePath }) => {
       // Only the subagent has a title, so the parent turn exercises the prompt fallback.
       const chats = mkdtempSync(join(tmpdir(), "cursor-chats-"));
       mkdirSync(join(chats, "hash1", "sub-1"), { recursive: true });
@@ -868,9 +870,15 @@ describe("titles", () => {
           agent_transcript_path: "/tmp/cursor/sub-1/transcript.txt",
         }),
       );
+      telemetry.handle(
+        event("afterFileEdit", { file_path: "/tmp/project/secret-plan.ts", edits: [{}] }),
+      );
       telemetry.handle(event("stop", { status: "completed" }));
       await flush();
 
+      const edit = logs.getFinishedLogRecords().find((r) => r.body === "File edited");
+      expect(edit?.attributes?.["cursor.file_path"]).toBe(filePath);
+      expect(edit?.attributes?.["cursor.edit_count"]).toBe(1);
       expect(agentSpans(spans, "cursor").map((s) => s.name)).toEqual([turnName]);
       const sub = agentSpans(spans, "explore");
       expect(sub.map((s) => s.name)).toEqual([subName]);
