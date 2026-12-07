@@ -75,7 +75,8 @@ export function readConfigFile(): JsonRecord | undefined {
   let text: string;
 
   try {
-    text = readFileSync(path, "utf8");
+    // Windows PowerShell 5 writes UTF-8 with a byte order mark.
+    text = readFileSync(path, "utf8").replace(/^\uFEFF/, "");
   } catch (error) {
     const missing = error instanceof Error && "code" in error && error.code === "ENOENT";
 

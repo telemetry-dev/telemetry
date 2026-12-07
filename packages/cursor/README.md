@@ -25,7 +25,11 @@ The `install` command connects each observed hook event to this package in
 The config file is necessary because Cursor started from the macOS dock does
 not get shell env vars. The command keeps your other hooks. If you do the
 command again, it replaces only the telemetry-dev entries and stops a running
-telemetry daemon, so the new settings apply to the next event.
+telemetry daemon, so the new settings apply to the next event. When
+`hooks.json` cannot be read, is not valid JSON (for example after a hand edit
+left a trailing comma), or does not hold a list of hooks for each event,
+`install` and `uninstall` stop with an error that names the problem and change
+nothing; fix the file and run the command again.
 The `telemetry-dev-cursor uninstall` command removes the telemetry-dev entries
 but keeps `~/.cursor/telemetry-dev.json`. Remove that file to delete the saved
 API key.

@@ -1,6 +1,7 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHmac, randomBytes } from "node:crypto";
 import {
+  chmodSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -1555,6 +1556,11 @@ describe("install and uninstall", () => {
         expect(existsSync(`${configFile}.lock`)).toBe(false);
       }
 
+      // A byte order mark, as Windows PowerShell 5 writes UTF-8, keeps the capture settings.
+      writeFileSync(configFile, '\uFEFF{"apiKey":"td_live_x","captureInput":false}');
+      await runInstall("/opt/telemetry/cli.js", ["--api-key", "td_live_rotated"]);
+      expect(readConfig()).toMatchObject({ apiKey: "td_live_rotated", captureInput: false });
+
       if (process.platform !== "win32") {
         rmSync(configFile);
         symlinkSync(join(home, "gone.json"), configFile);
@@ -1662,6 +1668,138 @@ describe("install and uninstall", () => {
       rmSync(home, { recursive: true, force: true });
     }
   });
+
+  test("install and uninstall stop on an unreadable hooks.json and leave the user's hooks", async () => {
+    const home = mkdtempSync(join(tmpdir(), "cursor-home-"));
+    const restoreHome = setHome(home);
+    const stdout = vi.spyOn(process.stdout, "write").mockReturnValue(true);
+    const stderr = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+
+    const exit = vi.spyOn(process, "exit").mockImplementation((() => {
+      throw new Error("exit(1)");
+    }) as never);
+
+    const hooksPath = join(home, ".cursor", "hooks.json");
+    const configFile = join(home, ".cursor", "telemetry-dev.json");
+
+    try {
+      mkdirSync(join(home, ".cursor"), { recursive: true });
+
+      // A trailing comma, as a hand edit leaves it, and JSON that is not a list of hooks for
+      // each event.
+      for (const content of [
+        '{"hooks":{"beforeShellExecution":[{"command":"./my-guard.sh"}],}}',
+        '[{"command":"./my-guard.sh"}]',
+        '{"hooks":{"stop":{"command":"./my-guard.sh"}}}',
+        '{"hooks":{"stop":null,"beforeShellExecution":[{"command":"./my-guard.sh"}]}}',
+        '{"hooks":[{"command":"./my-guard.sh"}]}',
+      ]) {
+        writeFileSync(hooksPath, content);
+
+        await expect(
+          runInstall("/opt/telemetry/cli.js", ["--api-key", "td_live_test"]),
+        ).rejects.toThrow("exit(1)");
+        expect(readFileSync(hooksPath, "utf8"), content).toBe(content);
+        expect(existsSync(configFile), content).toBe(false);
+
+        await expect(runUninstall()).rejects.toThrow("exit(1)");
+        expect(readFileSync(hooksPath, "utf8"), content).toBe(content);
+      }
+
+      expect(stderr).toHaveBeenCalledWith(
+        `${hooksPath} does not hold a list of hooks for each event. Fix it, then run install again.\n`,
+      );
+      expect(stderr).toHaveBeenCalledWith(
+        `${hooksPath} does not hold a list of hooks for each event. Fix it, then run uninstall again.\n`,
+      );
+      expect(stderr).toHaveBeenCalledWith(
+        `${hooksPath} is not valid JSON. Fix it, then run install again.\n`,
+      );
+
+      // A symlink whose target is gone could be a dotfiles checkout that is not mounted.
+      if (process.platform !== "win32") {
+        rmSync(hooksPath);
+        symlinkSync(join(home, "gone.json"), hooksPath);
+        await expect(
+          runInstall("/opt/telemetry/cli.js", ["--api-key", "td_live_test"]),
+        ).rejects.toThrow("exit(1)");
+        await expect(runUninstall()).rejects.toThrow("exit(1)");
+        for (const command of ["install", "uninstall"]) {
+          expect(stderr).toHaveBeenCalledWith(
+            `${hooksPath} is a symlink whose target is missing. Fix it, then run ${command} again.\n`,
+          );
+        }
+        expect(lstatSync(hooksPath).isSymbolicLink()).toBe(true);
+        expect(existsSync(join(home, "gone.json"))).toBe(false);
+        expect(existsSync(configFile)).toBe(false);
+        rmSync(hooksPath);
+
+        // A directory in place of the file.
+        mkdirSync(hooksPath);
+        await expect(
+          runInstall("/opt/telemetry/cli.js", ["--api-key", "td_live_test"]),
+        ).rejects.toThrow("exit(1)");
+        expect(stderr).toHaveBeenCalledWith(
+          `${hooksPath} cannot be read (EISDIR). Fix it, then run install again.\n`,
+        );
+        expect(existsSync(configFile)).toBe(false);
+        rmSync(hooksPath, { recursive: true });
+      }
+
+      // An empty file holds no hooks, so install fills it.
+      writeFileSync(hooksPath, "");
+      await runInstall("/opt/telemetry/cli.js", ["--api-key", "td_live_test"]);
+      expect(Object.keys(JSON.parse(readFileSync(hooksPath, "utf8")).hooks)).not.toHaveLength(0);
+
+      // A byte order mark, as Windows PowerShell 5 writes UTF-8.
+      writeFileSync(hooksPath, '\uFEFF{"hooks":{"stop":[{"command":"./my-guard.sh"}]}}');
+      await runInstall("/opt/telemetry/cli.js", ["--api-key", "td_live_test"]);
+      const commands = (
+        JSON.parse(readFileSync(hooksPath, "utf8")) as { hooks: { stop: { command: string }[] } }
+      ).hooks.stop.map((hook) => hook.command);
+      expect(commands).toContain("./my-guard.sh");
+      expect(commands).toHaveLength(2);
+    } finally {
+      exit.mockRestore();
+      stderr.mockRestore();
+      stdout.mockRestore();
+      restoreHome();
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test.skipIf(process.platform === "win32")(
+    "install keeps a symlinked hooks.json a symlink and writes its target",
+    async () => {
+      const home = mkdtempSync(join(tmpdir(), "cursor-home-"));
+      const restoreHome = setHome(home);
+      const stdout = vi.spyOn(process.stdout, "write").mockReturnValue(true);
+
+      try {
+        const hooksPath = join(home, ".cursor", "hooks.json");
+        const target = join(home, "dotfiles-hooks.json");
+        mkdirSync(join(home, ".cursor"), { recursive: true });
+        writeFileSync(target, JSON.stringify({ hooks: { stop: [{ command: "my-other-hook" }] } }));
+        chmodSync(target, 0o640);
+        symlinkSync(target, hooksPath);
+
+        await runInstall("/opt/telemetry/cli.js", ["--api-key", "td_live_test"]);
+
+        expect(lstatSync(hooksPath).isSymbolicLink()).toBe(true);
+        expect(lstatSync(target).mode & 0o777).toBe(0o640);
+        const hooks = JSON.parse(readFileSync(target, "utf8")) as {
+          hooks: Record<string, { command: string }[]>;
+        };
+        const stop = hooks.hooks.stop!.map((hook) => hook.command);
+        expect(stop).toContain("my-other-hook");
+        expect(stop.some((command) => command.includes("/opt/telemetry/cli.js"))).toBe(true);
+      } finally {
+        stdout.mockRestore();
+        restoreHome();
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+  );
 
   test.skipIf(process.platform === "win32")(
     "install commands preserve shell metacharacters in paths",
