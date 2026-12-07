@@ -1,88 +1,36 @@
-import type { Attributes } from "@opentelemetry/api";
-import {
-  startSpan,
-  type ClientOverrides,
-  type SpanHandle,
-  type TokenUsage,
-} from "@telemetry-dev/sdk";
+import { startSpan, type ClientOverrides, type SpanHandle } from "@telemetry-dev/sdk";
 import type {
   Client,
   ClientSession,
   ClientSessions,
-  InputResponse,
-  MessageStreamEvent,
+  CreatedClientSession,
+  CreatedIdleClientSession,
+  CreateSessionOptions,
   SendTurnInput,
   SendTurnOptions,
+  SessionStreamEvent,
 } from "eve/client";
-import { isCurrentTurnBoundaryEvent, MessageResponse } from "eve/client";
 
 import { ensureInit, type TelemetryDevEveOptions } from "./config.ts";
 
 export interface WrapEveClientOptions extends TelemetryDevEveOptions {
   /** gen_ai.agent.name on turn spans. */
   agentName?: string;
-  /** Span name for each send() turn. Default "invoke_agent". */
+  /** Span name for each turn. Default "invoke_agent". */
   spanName?: string;
 }
 
-type EventRecord = { [key: string]: EventValue };
+type Delivery = CreatedClientSession["delivery"];
+type DeliveryIds = Pick<Delivery, "sessionId" | "deliveryId">;
 
-type EventValue =
-  | string
-  | number
-  | boolean
-  | null
-  | undefined
-  | readonly EventValue[]
-  | EventRecord;
-
-function asRecord(value: EventValue): EventRecord | undefined {
-  if (value === null || Array.isArray(value) || !(value instanceof Object)) return undefined;
-
-  return value as EventRecord;
+interface ErrorInfo {
+  readonly code: string;
+  readonly message: string;
 }
 
-function stringField(record: EventRecord | undefined, key: string): string | undefined {
-  const value = record?.[key];
-
-  return value?.constructor === String && value.length > 0 ? value : undefined;
-}
-
-function numberField(record: EventRecord | undefined, key: string): number | undefined {
-  const value = record?.[key];
-
-  return value?.constructor === Number ? value : undefined;
-}
-
-function eventData(event: MessageStreamEvent): EventRecord {
-  if (!("data" in event)) return {};
-
-  return asRecord(event.data as EventValue) ?? {};
-}
-
-function eventAttributes(
-  attributes: Record<string, string | number | boolean | undefined>,
-): Attributes {
-  const out: Attributes = {};
-
-  for (const [key, value] of Object.entries(attributes)) {
-    if (value !== undefined) out[key] = value;
-  }
-
-  return out;
-}
-
-function addUsage(usage: TokenUsage, key: keyof TokenUsage, value: number | undefined): boolean {
-  if (value === undefined) return false;
-  usage[key] = (usage[key] ?? 0) + value;
-
-  return true;
-}
-
-function failureError(code: string | undefined, message: string | undefined): Error {
-  const error = new Error(message ?? code ?? "error");
-
-  if (code) error.name = code;
+function failure(code: string, message: string): Error {
+  const error = new Error(message);
+  error.name = code;
 
   return error;
 }
@@ -93,207 +41,222 @@ function bindOrReturn<T extends object>(target: T, prop: string | symbol) {
   return value instanceof Function ? value.bind(target) : value;
 }
 
-function addLifecycleEvent(span: SpanHandle, event: MessageStreamEvent): void {
-  const data = eventData(event);
-
-  switch (event.type) {
-    case "subagent.called": {
-      const remote = asRecord(data.remote);
-      span.span.addEvent(
-        event.type,
-        eventAttributes({
-          "eve.subagent.name": stringField(data, "name"),
-          "gen_ai.tool.name": stringField(data, "toolName"),
-          "gen_ai.tool.call.id": stringField(data, "callId"),
-          "eve.child.session_id": stringField(data, "childSessionId"),
-          "eve.workflow.id": stringField(data, "workflowId"),
-          "eve.remote.url": stringField(remote, "url"),
-        }),
-      );
-
-      return;
-    }
-
-    case "input.requested": {
-      const requests = Array.isArray(data.requests) ? data.requests : undefined;
-      span.span.addEvent(
-        event.type,
-        eventAttributes({ "eve.input.request_count": requests?.length }),
-      );
-
-      return;
-    }
-
-    case "authorization.required":
-      span.span.addEvent(
-        event.type,
-        eventAttributes({ "eve.authorization.name": stringField(data, "name") }),
-      );
-
-      return;
-    default:
-      return;
-  }
+interface ReadOptions {
+  /** The session's stream cursor before the request: where the request's events start. */
+  readonly startIndex: number;
+  /** The request's own headers and reconnect policy, which eve also uses for its reads. */
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly reconnect?: SendTurnOptions["reconnect"];
+  /** Receives the cursor where the read stopped. */
+  readonly onRead?: (sessionId: string, cursor: number) => void;
 }
 
-async function* instrumentedStream<TOutput>(
-  response: MessageResponse<TOutput>,
+type Follow = (
+  options: Pick<ReadOptions, "startIndex" | "headers" | "reconnect">,
+) => AsyncIterable<SessionStreamEvent>;
+
+/**
+ * Follows the session with the request's headers. eve's public stream() passes headers on at
+ * runtime, but its type leaves them out, so the internal follow method (keyed by a symbol eve
+ * does not export), whose type has them, comes first.
+ */
+function follow(reader: ClientSession, read: ReadOptions): AsyncIterable<SessionStreamEvent> {
+  const symbol = Object.getOwnPropertySymbols(Object.getPrototypeOf(reader)).find(
+    (key) => key.description === "followClientSession",
+  );
+  const method = symbol && (Reflect.get(reader, symbol) as Follow | undefined);
+  const { startIndex, headers, reconnect } = read;
+
+  return typeof method === "function"
+    ? method.call(reader, { startIndex, headers, reconnect })
+    : // stream() passes headers on too; only its type leaves them out.
+      reader.stream({ startIndex, headers, reconnect } as Parameters<ClientSession["stream"]>[0]);
+}
+
+/**
+ * Reads the delivery's events through a session handle of its own, from the cursor the session
+ * had before the request through the commit that settles the delivery, and ends the span with
+ * what the turn did. Reading through the caller's handle would move its stored cursor
+ * (`session.state`) past the turn and take the stream eve opens early for the caller's first read.
+ */
+async function observe(
+  reader: ClientSession,
+  read: ReadOptions,
+  deliveryId: string,
   span: SpanHandle,
   start: number,
-  signal: AbortSignal | undefined,
-  endCancelled: (() => void) | undefined,
-): AsyncGenerator<MessageStreamEvent> {
-  const usage: TokenUsage = {};
-  let sawUsage = false;
-  let output: unknown;
+): Promise<void> {
+  const parts = new Map<string, { readonly kind: string; readonly value: unknown }>();
+  let admitted = false;
+  let reply: string | undefined;
+  let data: unknown;
+  let turnId: string | undefined;
   let finishReason: string | undefined;
-  let costUsd: number | undefined;
-  let allCostsKnown = true;
   let timeToFirstChunkMs: number | undefined;
-  let error: unknown;
-  let done = false;
-  let sawTerminalEvent = false;
+  let error: Error | undefined;
+  let settled = false;
+  let turnFailed = false;
 
-  const finish = (): void => {
-    if (done) return;
-    done = true;
-
-    if (!sawTerminalEvent && error === undefined) {
-      if (signal?.aborted) {
-        error = failureError("cancelled", "cancelled");
-        finishReason ??= "cancelled";
-      } else {
-        error = failureError("stream_incomplete", "stream ended before a terminal event");
-        finishReason ??= "error";
-      }
-    }
-
-    span.end({
-      usage: sawUsage ? usage : undefined,
-      finishReason,
-      costUsd:
-        sawTerminalEvent && error === undefined && allCostsKnown && Number.isFinite(costUsd)
-          ? costUsd
-          : undefined,
-      output,
-      timeToFirstChunkMs,
-      error: error instanceof Error ? error : error === undefined ? undefined : new Error("error"),
-    });
+  // The first failure names the turn: a failed turn also fails its delivery.
+  const fail = (info: ErrorInfo | undefined, fallback: string): void => {
+    if (error) return;
+    const code = info?.code ?? fallback;
+    error = failure(code, info?.message || code);
+    span.span.setAttribute("error.code", code);
   };
 
   try {
-    for await (const event of response) {
-      const data = eventData(event);
+    for await (const event of follow(reader, read)) {
+      if (!admitted) {
+        admitted = event.type === "delivery.admitted" && event.data.deliveryId === deliveryId;
 
-      if (event.type === "turn.started") {
-        const turnTrace = asRecord(data.trace);
-        const traceId = stringField(turnTrace, "traceId");
-        const spanId = stringField(turnTrace, "spanId");
-        const turnId = stringField(data, "turnId");
-
-        if (traceId && spanId && turnId) {
-          span.span.setAttribute("td.eve.turn_root", `${traceId}/${spanId}`);
-          span.span.setAttribute("eve.turn.id", turnId);
-        }
-      }
-
-      if (isCurrentTurnBoundaryEvent(event)) sawTerminalEvent = true;
-
-      if (
-        timeToFirstChunkMs === undefined &&
-        (event.type === "message.appended" || event.type === "reasoning.appended")
-      ) {
-        timeToFirstChunkMs = performance.now() - start;
-      }
-
-      if (event.type === "step.completed") {
-        const eventUsage = asRecord(data.usage);
-        sawUsage =
-          addUsage(usage, "inputTokens", numberField(eventUsage, "inputTokens")) || sawUsage;
-        sawUsage =
-          addUsage(usage, "outputTokens", numberField(eventUsage, "outputTokens")) || sawUsage;
-        sawUsage =
-          addUsage(usage, "cacheReadInputTokens", numberField(eventUsage, "cacheReadTokens")) ||
-          sawUsage;
-        sawUsage =
-          addUsage(
-            usage,
-            "cacheCreationInputTokens",
-            numberField(eventUsage, "cacheWriteTokens"),
-          ) || sawUsage;
-        const stepCost = numberField(eventUsage, "costUsd");
-
-        if (stepCost === undefined || !Number.isFinite(stepCost) || stepCost < 0) {
-          allCostsKnown = false;
-        } else {
-          costUsd = (costUsd ?? 0) + stepCost;
+        if (event.type === "session.ended") {
+          fail(event.data.error, "session_ended");
+          break;
         }
 
-        finishReason = stringField(data, "finishReason") ?? finishReason;
+        continue;
       }
 
-      if (
-        event.type === "message.completed" &&
-        stringField(data, "finishReason") !== "tool-calls"
-      ) {
-        output = data.message;
-      }
+      // A queued message is admitted while an earlier turn still runs, so its content, model,
+      // subagent, and input events belong to this turn only after this delivery is consumed.
+      const ofThisTurn =
+        turnId !== undefined &&
+        (event.scope?.turnId === undefined || event.scope.turnId === turnId);
 
-      if (event.type === "result.completed") {
-        output = data.result;
-      }
+      switch (event.type) {
+        case "delivery.consumed":
+          if (event.data.deliveryId === deliveryId) {
+            turnId = event.data.turnId;
+            span.span.setAttribute("eve.turn.id", turnId);
+          }
 
-      if (
-        event.type === "turn.failed" ||
-        event.type === "session.failed" ||
-        event.type === "step.failed"
-      ) {
-        if (error === undefined) {
-          const code = stringField(data, "code");
-          error = failureError(code, stringField(data, "message"));
+          break;
+        case "content.delta":
+          if (ofThisTurn) timeToFirstChunkMs ??= performance.now() - start;
 
-          if (code) span.span.setAttribute("error.code", code);
+          break;
+        case "content.completed":
+          // A steered message is consumed by a turn that already wrote parts; the settlement's
+          // reply list picks this turn's parts, as eve's result() does.
+          if (event.data.kind === "text" || event.data.kind === "result") {
+            parts.set(event.data.partId, { kind: event.data.kind, value: event.data.value });
+          }
+
+          if (ofThisTurn) timeToFirstChunkMs ??= performance.now() - start;
+
+          break;
+        case "model.settled":
+          if (ofThisTurn) finishReason = event.data.finishReason ?? finishReason;
+
+          break;
+        case "child.opened":
+          if (!ofThisTurn) break;
+          span.span.addEvent("subagent.called", {
+            "eve.subagent.name": event.data.name,
+            "eve.child.session_id": event.data.sessionId,
+          });
+
+          break;
+        case "interaction.opened":
+          if (!ofThisTurn) break;
+          span.span.addEvent(
+            event.data.request.kind === "sign-in" ? "authorization.required" : "input.requested",
+            { "eve.interaction.kind": event.data.request.kind },
+          );
+
+          break;
+        case "turn.settled": {
+          if (event.data.turnId !== turnId) break;
+          // What eve's own result() reads: the text and result parts the settlement lists.
+          const listed = (event.data.reply ?? []).flatMap((id) => parts.get(id) ?? []);
+          const texts = listed.filter((part) => part.kind === "text").map((part) => part.value);
+          reply = texts.filter((text) => typeof text === "string").join("\n") || undefined;
+          data = listed.find((part) => part.kind === "result")?.value;
+
+          if (event.data.outcome === "failed") {
+            turnFailed = true;
+            fail(event.data.error, "turn_failed");
+            finishReason = "error";
+          } else if (event.data.outcome === "cancelled") {
+            error ??= failure("cancelled", "cancelled");
+            finishReason = "cancelled";
+          }
+
+          break;
         }
+        case "delivery.settled":
+          if (event.data.deliveryId !== deliveryId) break;
+          settled = true;
+          span.span.setAttribute("eve.delivery.outcome", event.data.outcome);
 
-        finishReason = "error";
+          if (event.data.outcome === "failed" || event.data.outcome === "refused") {
+            fail(
+              { code: `delivery_${event.data.outcome}`, message: event.data.reason ?? "" },
+              "delivery_failed",
+            );
+          }
+
+          break;
+        case "session.ended":
+          // A failed session cancels its turn, or fails a delivery no turn consumed yet, and names
+          // the error here instead.
+          if (event.data.outcome === "failed" && !turnFailed) {
+            error = undefined;
+            fail(event.data.error, "session_failed");
+            finishReason = "error";
+          }
+
+          break;
+        default:
+          break;
       }
 
-      if (event.type === "turn.cancelled") {
-        error = failureError("cancelled", "cancelled");
-        finishReason = "cancelled";
-      }
+      // The settlement's commit can also end the session, so read to the end of its line.
+      if (settled && event.meta.endOfLine !== false) break;
+    }
 
-      addLifecycleEvent(span, event);
-      yield event;
+    if (!settled && !error) {
+      fail({ code: "stream_incomplete", message: "stream ended before the delivery settled" }, "");
     }
   } catch (caught) {
-    if (signal?.aborted) {
-      error = failureError("cancelled", "cancelled");
-      finishReason ??= "cancelled";
-    } else {
-      error = caught instanceof Error ? caught : new Error(String(caught));
+    // The wrapper's own read failed; the caller's delivery may still have completed.
+    const message = caught instanceof Error ? caught.message : String(caught);
+    if (!settled && !error) {
+      fail({ code: "stream_failed", message: `could not read the turn: ${message}` }, "");
     }
-
-    throw caught;
-  } finally {
-    finish();
-
-    if (endCancelled) signal?.removeEventListener("abort", endCancelled);
   }
+
+  read.onRead?.(reader.id, reader.state.streamIndex);
+
+  span.end({
+    output: data ?? reply,
+    finishReason: error && !finishReason ? "error" : finishReason,
+    timeToFirstChunkMs,
+    error,
+  });
 }
 
-async function tracedTurn<TOutput>(
+interface Turn<T> {
+  readonly sessionId: string | undefined;
+  readonly read: ReadOptions;
+  readonly send: () => Promise<T>;
+  readonly deliveryOf: (result: T) => DeliveryIds;
+}
+
+/**
+ * Traces one turn. The session id is known only once the request resolves, so the span starts
+ * then, with the request's start time, and joins the session's server spans through
+ * `gen_ai.conversation.id`.
+ */
+async function tracedTurn<T>(
   options: WrapEveClientOptions,
-  input: SendTurnInput["message"] | readonly InputResponse[],
-  turnOptions: SendTurnOptions<TOutput> | undefined,
-  knownSessionId: string | undefined,
-  send: () => Promise<MessageResponse<TOutput>>,
-): Promise<MessageResponse<TOutput>> {
-  // The session id is only known after the POST (first turn), so the span starts once the
-  // request resolves with the original start time; that lets it join the session trace.
+  sessions: ClientSessions,
+  input: unknown,
+  turn: Turn<T>,
+): Promise<T> {
   const startTime = new Date();
   const start = performance.now();
-  const signal = turnOptions?.signal;
 
   const spanFor = (sessionId: string | undefined) =>
     startSpan(options.spanName ?? "invoke_agent", {
@@ -304,77 +267,115 @@ async function tracedTurn<TOutput>(
       attributes: sessionId === undefined ? undefined : { "gen_ai.conversation.id": sessionId },
     });
 
-  let response: MessageResponse<TOutput>;
+  let result: T;
 
   try {
-    response = await send();
+    result = await turn.send();
   } catch (error) {
-    const span = spanFor(knownSessionId);
-
-    if (signal?.aborted) {
-      span.end({ error: failureError("cancelled", "cancelled"), finishReason: "cancelled" });
-    } else {
-      span.end({ error: error instanceof Error ? error : new Error(String(error)) });
-    }
+    spanFor(turn.sessionId).end({
+      error: error instanceof Error ? error : new Error(String(error)),
+    });
 
     throw error;
   }
 
-  const span = spanFor(response.sessionId);
-  let streamStarted = false;
-  let endedBeforeStream = false;
+  const delivery = turn.deliveryOf(result);
+  const span = spanFor(delivery.sessionId);
 
-  const endCancelled = () => {
-    if (streamStarted) return;
-    endedBeforeStream = true;
-    span.end({ error: failureError("cancelled", "cancelled"), finishReason: "cancelled" });
-  };
-
-  if (signal?.aborted) {
-    endCancelled();
-  } else {
-    signal?.addEventListener("abort", endCancelled, { once: true });
+  // Without an API key the span records nothing, so the turn is not read.
+  if (span.isRecording) {
+    span.span.setAttribute("eve.delivery.id", delivery.deliveryId);
+    const reader = sessions.attach(delivery.sessionId, { streamIndex: turn.read.startIndex });
+    void observe(reader, turn.read, delivery.deliveryId, span, start);
   }
 
-  // MessageResponse's constructor is @internal in eve; re-wrapping the stream has no
-  // public alternative. cancel() forwards to the original response, whose turn id
-  // resolves because instrumentedStream consumes it.
-  return new MessageResponse<TOutput>({
-    cancelTurn: () => response.cancel(),
-    createStream: () => {
-      streamStarted = true;
-
-      // The span already ended on abort; hand back the raw stream instead of ending it twice.
-      if (endedBeforeStream)
-        return (async function* () {
-          yield* response;
-        })();
-
-      return instrumentedStream(response, span, start, signal, endCancelled);
-    },
-    sessionId: response.sessionId,
-  });
+  return result;
 }
 
-function wrapSession(session: ClientSession, options: WrapEveClientOptions): ClientSession {
+// eve's SessionStore and UI bindings send every turn after the first through this method of
+// ClientSession, keyed by a symbol eve does not export.
+const isSendFollowed = (prop: string | symbol): prop is symbol =>
+  typeof prop === "symbol" && prop.description === "sendFollowedClientSession";
+
+type SendFollowed = (input: SendTurnInput & { answers?: unknown }) => Promise<Delivery>;
+
+type RequestOptions = Pick<SendTurnOptions, "headers" | "reconnect"> | undefined;
+
+const MAX_CURSORS = 10_000;
+
+/** Shared by the sessions of one wrapped client. */
+interface Wrapped {
+  readonly options: WrapEveClientOptions;
+  /** The unwrapped sessions, whose handles the wrapper reads through. */
+  readonly sessions: ClientSessions;
+  /**
+   * Where the wrapper's last finished read of each session stopped. A caller that never reads
+   * leaves its own cursor at the start, so without this each turn would read the whole session
+   * again. A finished read stopped before any later request's events, so it is a safe start.
+   */
+  readonly cursors: Map<string, number>;
+}
+
+function readOptions(
+  wrapped: Wrapped,
+  sessionId: string | undefined,
+  callerCursor: number,
+  request: RequestOptions,
+): ReadOptions {
+  const known = sessionId === undefined ? undefined : wrapped.cursors.get(sessionId);
+
+  return {
+    startIndex: Math.max(callerCursor, known ?? 0),
+    headers: request?.headers,
+    reconnect: request?.reconnect,
+    onRead(id, cursor) {
+      const { cursors } = wrapped;
+      const next = Math.max(cursor, cursors.get(id) ?? 0);
+      // Re-inserting keeps the map in order of last use, so the idlest session goes first.
+      cursors.delete(id);
+      const idlest = cursors.size >= MAX_CURSORS ? cursors.keys().next().value : undefined;
+      if (idlest !== undefined) cursors.delete(idlest);
+      cursors.set(id, next);
+    },
+  };
+}
+
+function wrapSession(session: ClientSession, wrapped: Wrapped): ClientSession {
+  const turn = <D extends DeliveryIds>(
+    input: unknown,
+    request: RequestOptions,
+    send: () => Promise<D>,
+  ): Promise<D> =>
+    tracedTurn(wrapped.options, wrapped.sessions, input, {
+      sessionId: session.id,
+      read: readOptions(wrapped, session.id, session.state.streamIndex, request),
+      send,
+      deliveryOf: (delivery) => delivery,
+    });
+
   return new Proxy(session, {
     get(target, prop) {
       if (prop === "send") {
         const send: ClientSession["send"] = (message, turnOptions) =>
-          tracedTurn(options, message, turnOptions, target.state.sessionId, () =>
-            target.send(message, turnOptions),
-          );
+          turn(message, turnOptions, () => target.send(message, turnOptions));
 
         return send;
       }
 
       if (prop === "respond") {
-        const respond: ClientSession["respond"] = (inputResponses, turnOptions) =>
-          tracedTurn(options, inputResponses, turnOptions, target.state.sessionId, () =>
-            target.respond(inputResponses, turnOptions),
-          );
+        const respond: ClientSession["respond"] = (answers, turnOptions) =>
+          turn(answers, turnOptions, () => target.respond(answers, turnOptions));
 
         return respond;
+      }
+
+      if (isSendFollowed(prop)) {
+        const original = Reflect.get(target, prop) as SendFollowed | undefined;
+        if (typeof original !== "function") return original;
+        const sendFollowed: SendFollowed = (input) =>
+          turn(input.message ?? input.answers, input, () => original.call(target, input));
+
+        return sendFollowed;
       }
 
       return bindOrReturn(target, prop);
@@ -383,30 +384,40 @@ function wrapSession(session: ClientSession, options: WrapEveClientOptions): Cli
 }
 
 function wrapSessions(sessions: ClientSessions, options: WrapEveClientOptions): ClientSessions {
+  const wrapped: Wrapped = { options, sessions, cursors: new Map() };
+
+  async function create<TOutput = unknown>(
+    input: SendTurnInput<TOutput> & CreateSessionOptions,
+  ): Promise<CreatedClientSession<TOutput>>;
+  async function create(options?: CreateSessionOptions): Promise<CreatedIdleClientSession>;
+  async function create(
+    input?: CreateSessionOptions & Partial<SendTurnInput>,
+  ): Promise<CreatedClientSession | CreatedIdleClientSession> {
+    if (input?.message === undefined) {
+      const created = await sessions.create(input);
+
+      return { ...created, session: wrapSession(created.session, wrapped) };
+    }
+
+    const message = input.message;
+
+    const created = await tracedTurn(options, sessions, message, {
+      sessionId: undefined,
+      read: readOptions(wrapped, undefined, 0, input),
+      send: () => sessions.create({ ...input, message }),
+      deliveryOf: (result) => result.delivery,
+    });
+
+    return { ...created, session: wrapSession(created.session, wrapped) };
+  }
+
   return new Proxy(sessions, {
     get(target, prop) {
-      if (prop === "create") {
-        const create: ClientSessions["create"] = async <TOutput = unknown>(
-          input: SendTurnInput<TOutput>,
-        ) => {
-          let session: ClientSession | undefined;
-
-          const response = await tracedTurn(options, input.message, input, undefined, async () => {
-            const created = await target.create(input);
-            session = created.session;
-
-            return created.response;
-          });
-
-          return { response, session: wrapSession(session!, options) };
-        };
-
-        return create;
-      }
+      if (prop === "create") return create;
 
       if (prop === "attach") {
         const attach: ClientSessions["attach"] = (sessionId, attachOptions) =>
-          wrapSession(target.attach(sessionId, attachOptions), options);
+          wrapSession(target.attach(sessionId, attachOptions), wrapped);
 
         return attach;
       }

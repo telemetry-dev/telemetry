@@ -1,131 +1,134 @@
 import { log, type LogLevel } from "@telemetry-dev/sdk";
-import type { MessageStreamEvent } from "eve/client";
-import type { HookContext, HookDefinition } from "eve/hooks";
+import type { HookContext, HookDefinition, HookEvent } from "eve/hooks";
 
 import { ensureInit, type ClientOverrides, type TelemetryDevEveOptions } from "./config.ts";
 
-type Attrs = { [key: string]: Value };
+type Attributes = Record<string, string | number | undefined>;
 
-type Value = string | number | boolean | null | undefined | readonly Value[] | Attrs;
-
-function asRecord(value: Value): Attrs | undefined {
-  if (value === null || Array.isArray(value) || !(value instanceof Object)) return undefined;
-
-  return value as Attrs;
+interface ErrorInfo {
+  readonly code: string;
+  readonly message: string;
+  readonly id?: string;
 }
 
-function eventData(event: MessageStreamEvent): Attrs {
-  if (!("data" in event)) return {};
-
-  return asRecord(event.data as Value) ?? {};
+interface Capability {
+  readonly kind: string;
+  readonly name: string;
 }
 
-function stringField(record: Attrs | undefined, key: string): string | undefined {
-  const value = record?.[key];
+// call.settled and interaction.settled do not repeat what their opening event named, so the name
+// is kept from the opening event until the settlement. A settlement handled by another process
+// than its opening event, such as after a restart, logs without the name. The bound keeps calls
+// that never settle from growing the maps. Keys include the session: call ids come from the model
+// and repeat across sessions.
+const MAX_OPEN = 10_000;
+const openCalls = new Map<string, Capability>();
+const openInteractions = new Map<string, string>();
 
-  return value?.constructor === String && value.length > 0 ? value : undefined;
+function remember<V>(map: Map<string, V>, key: string, value: V): void {
+  if (map.size >= MAX_OPEN) map.delete(map.keys().next().value!);
+  map.set(key, value);
 }
 
-function numberField(record: Attrs | undefined, key: string): number | undefined {
-  const value = record?.[key];
+const openKey = (ctx: HookContext<"*">, id: string): string => `${ctx.session.id}\u0000${id}`;
 
-  return value?.constructor === Number ? value : undefined;
+function take<V>(map: Map<string, V>, key: string): V | undefined {
+  const value = map.get(key);
+  map.delete(key);
+
+  return value;
 }
 
-function jsonField(record: Attrs | undefined, key: string): string | undefined {
-  const value = record?.[key];
-
-  if (value === undefined) return undefined;
-
+function reportError(onError: ((error: Error) => void) | undefined, error: unknown): void {
   try {
-    return JSON.stringify(value);
-  } catch {
-    return undefined;
-  }
-}
-
-function baseAttributes(event: MessageStreamEvent, ctx: HookContext) {
-  const data = eventData(event);
-
-  return {
-    "gen_ai.conversation.id": ctx.session.id,
-    "gen_ai.agent.name": ctx.agent.name,
-    "eve.channel.kind": ctx.channel.kind,
-    "eve.turn.id": stringField(data, "turnId"),
-    "eve.step.index": numberField(data, "stepIndex"),
-    "eve.turn.sequence": numberField(data, "sequence"),
-  };
-}
-
-function toolAttrs(result: Value) {
-  const record = asRecord(result);
-  const subagentName = stringField(record, "subagentName");
-
-  return {
-    "gen_ai.tool.name":
-      stringField(record, "toolName") ??
-      (subagentName ? `eve:subagent:${subagentName}` : undefined),
-    "gen_ai.tool.call.id": stringField(record, "callId"),
-    "eve.subagent.name": subagentName,
-  };
-}
-
-function reportError(onError: ((error: Error) => void) | undefined, error: Error): void {
-  try {
-    onError?.(error);
+    onError?.(error instanceof Error ? error : new Error(String(error)));
   } catch {
     // telemetry hooks must never fail an Eve turn.
   }
 }
 
+function errorAttributes(error: ErrorInfo | undefined): Attributes {
+  return { "error.code": error?.code, "eve.error.id": error?.id };
+}
+
+function capabilityAttributes(capability: Capability | undefined): Attributes {
+  if (capability?.kind === "agent") {
+    return {
+      "gen_ai.tool.name": `eve:subagent:${capability.name}`,
+      "eve.subagent.name": capability.name,
+    };
+  }
+
+  return { "gen_ai.tool.name": capability?.name, "eve.capability.kind": capability?.kind };
+}
+
 function emit(
-  event: MessageStreamEvent,
-  ctx: HookContext,
+  event: HookEvent<"*">,
+  ctx: HookContext<"*">,
   level: LogLevel,
   message: string,
-  attributes: Attrs = {},
-  baseEvent: MessageStreamEvent = event,
+  attributes: Attributes = {},
 ): void {
-  const at = event.meta.at;
   log(message, {
     level,
     eventName: event.type,
-    timestamp: at ? new Date(at) : undefined,
-    attributes: { ...baseAttributes(baseEvent, ctx), ...attributes },
+    attributes: {
+      "gen_ai.conversation.id": ctx.session.id,
+      "gen_ai.agent.name": ctx.agent.name,
+      "eve.channel.kind": ctx.channel.kind,
+      "eve.turn.id": event.scope?.turnId,
+      "eve.run.id": event.scope?.runId,
+      ...attributes,
+    },
   });
 }
 
-function stepCompletedMessage(data: Attrs): string {
-  const finishReason = stringField(data, "finishReason") ?? "unknown";
-  const usage = asRecord(data.usage);
-  const inputTokens = numberField(usage, "inputTokens");
-  const outputTokens = numberField(usage, "outputTokens");
-
-  const suffix =
-    inputTokens !== undefined && outputTokens !== undefined
-      ? `: ${inputTokens} in / ${outputTokens} out tokens`
-      : "";
-
-  return `Step completed (${finishReason})${suffix}`;
-}
-
-function logEvent(event: MessageStreamEvent, ctx: HookContext): void {
-  const data = eventData(event);
-
+/** Logs session, turn, model, call, input, subagent, and compaction events, never their content. */
+function logEvent(event: HookEvent<"*">, ctx: HookContext<"*">): void {
   switch (event.type) {
     case "session.started": {
-      const runtime = asRecord(data.runtime);
-      const invocation = asRecord(data.invocation);
-      const trace = asRecord(data.trace);
+      const { data } = event;
       emit(event, ctx, "info", "Session started", {
-        "eve.version": stringField(runtime, "eveVersion"),
-        "eve.agent.id": stringField(runtime, "agentId"),
-        "eve.trace.id": stringField(trace, "traceId"),
-        "eve.parent.session_id": stringField(invocation, "parentSessionId"),
-        "eve.parent.call_id": stringField(invocation, "parentCallId"),
-        "eve.parent.turn_id": stringField(invocation, "parentTurnId"),
-        "eve.subagent.name": stringField(invocation, "name"),
+        "eve.version": data.runtime?.eveVersion,
+        "eve.agent.id": data.runtime?.agentId,
+        "eve.trace.id": data.trace?.traceId,
+        "eve.parent.session_id": data.parent?.sessionId,
+        "eve.parent.call_id": data.parent?.callId,
       });
+
+      return;
+    }
+
+    case "session.ended": {
+      const { data } = event;
+
+      if (data.outcome === "failed") {
+        emit(event, ctx, "error", `Session failed: ${data.error?.message ?? ""}`, {
+          ...errorAttributes(data.error),
+        });
+      } else {
+        emit(event, ctx, "info", "Session completed");
+      }
+
+      return;
+    }
+
+    case "delivery.consumed":
+      emit(event, ctx, "debug", "Message received", {
+        "eve.delivery.id": event.data.deliveryId,
+      });
+
+      return;
+    case "delivery.settled": {
+      const { data } = event;
+
+      if (data.outcome === "failed" || data.outcome === "refused") {
+        emit(event, ctx, data.outcome === "failed" ? "error" : "warn", `Message ${data.outcome}`, {
+          "eve.delivery.id": data.deliveryId,
+          "eve.delivery.outcome": data.outcome,
+          "eve.delivery.reason": data.reason,
+        });
+      }
 
       return;
     }
@@ -134,193 +137,184 @@ function logEvent(event: MessageStreamEvent, ctx: HookContext): void {
       emit(event, ctx, "debug", "Turn started");
 
       return;
-    case "message.received":
-      emit(event, ctx, "debug", "User message received");
-
-      return;
-    case "step.started":
-      emit(event, ctx, "debug", "Step started", {
-        "gen_ai.request.model": stringField(data, "modelId"),
+    case "turn.paused":
+      emit(event, ctx, "info", "Turn waiting for input", {
+        "eve.input.request_count": event.data.awaiting.length,
       });
 
       return;
-    case "step.completed": {
-      const usage = asRecord(data.usage);
-      emit(event, ctx, "info", stepCompletedMessage(data), {
-        "gen_ai.usage.input_tokens": numberField(usage, "inputTokens"),
-        "gen_ai.usage.output_tokens": numberField(usage, "outputTokens"),
-        "eve.usage.cache_read_tokens": numberField(usage, "cacheReadTokens"),
-        "eve.usage.cache_write_tokens": numberField(usage, "cacheWriteTokens"),
-      });
+    case "turn.settled": {
+      const { data } = event;
+
+      if (data.outcome === "failed") {
+        emit(event, ctx, "error", `Turn failed: ${data.error?.message ?? ""}`, {
+          ...errorAttributes(data.error),
+        });
+      } else if (data.outcome === "cancelled") {
+        emit(event, ctx, "warn", "Turn cancelled");
+      } else {
+        emit(event, ctx, "info", "Turn completed");
+      }
 
       return;
     }
 
-    case "step.failed":
-      emit(event, ctx, "error", `Step failed: ${stringField(data, "message") ?? ""}`, {
-        "error.code": stringField(data, "code"),
-        "eve.error.details": jsonField(data, "details"),
+    case "model.started":
+      emit(event, ctx, "debug", "Model call started", {
+        "gen_ai.request.model": event.data.modelId,
+        "eve.model.attempt": event.data.attempt,
       });
 
       return;
-    case "action.result": {
-      const status = stringField(data, "status");
-
-      if (status === "completed") return;
-      const error = asRecord(data.error);
-      emit(
-        event,
-        ctx,
-        status === "failed" ? "error" : "warn",
-        `Tool ${status ?? "failed"}: ${stringField(error, "message") ?? ""}`,
-        {
-          "error.code": stringField(error, "code"),
-          ...toolAttrs(data.result),
-        },
-      );
-
-      return;
-    }
-
-    case "input.requested": {
-      const requests = Array.isArray(data.requests) ? data.requests : undefined;
-      emit(event, ctx, "info", "Input requested (HITL)", {
-        "eve.input.request_count": requests?.length,
+    case "model.retried":
+      emit(event, ctx, "warn", `Model call retried: ${event.data.error.message}`, {
+        "eve.model.attempt": event.data.attempt,
+        ...errorAttributes(event.data.error),
       });
 
       return;
-    }
+    case "model.settled": {
+      const { data } = event;
 
-    case "authorization.required":
-      emit(event, ctx, "warn", `Authorization required: ${stringField(data, "name") ?? ""}`, {
-        "eve.authorization.name": stringField(data, "name"),
-      });
-
-      return;
-    case "authorization.completed": {
-      const outcome = stringField(data, "outcome");
-      emit(
-        event,
-        ctx,
-        outcome === "authorized" ? "info" : "warn",
-        `Authorization ${outcome ?? "completed"}: ${stringField(data, "name") ?? ""}`,
-        {
-          "eve.authorization.name": stringField(data, "name"),
-          "eve.authorization.outcome": outcome,
-          "eve.authorization.reason": stringField(data, "reason"),
-        },
-      );
-
-      return;
-    }
-
-    case "subagent.started":
-      emit(event, ctx, "info", "Subagent started", {
-        "eve.subagent.name": stringField(data, "subagentName"),
-        "gen_ai.tool.call.id": stringField(data, "callId"),
-      });
-
-      return;
-    case "subagent.event": {
-      const child = asRecord(data.event as Value);
-      const childData = asRecord(child?.data);
-      const childType = stringField(child, "type");
-
-      const attrs = {
-        "eve.subagent.name": stringField(data, "subagentName"),
-        "gen_ai.tool.call.id": stringField(data, "callId"),
-      };
-
-      if (
-        childType === "step.failed" ||
-        childType === "turn.failed" ||
-        childType === "session.failed"
-      ) {
+      if (data.outcome === "completed") {
+        emit(event, ctx, "debug", `Model call completed (${data.finishReason ?? "unknown"})`, {
+          "gen_ai.response.finish_reasons": data.finishReason,
+        });
+      } else {
         emit(
           event,
           ctx,
-          "error",
-          `Subagent ${childType.replace(".", " ")}: ${stringField(childData, "message") ?? ""}`,
-          {
-            ...attrs,
-            "error.code": stringField(childData, "code"),
-            "eve.error.details": jsonField(childData, "details"),
-          },
-          {
-            ...child,
-            data: childData,
-            type: childType,
-          } as MessageStreamEvent,
+          data.outcome === "failed" ? "error" : "warn",
+          `Model call ${data.outcome}: ${data.error?.message ?? ""}`,
+          { "eve.model.outcome": data.outcome, ...errorAttributes(data.error) },
         );
       }
 
       return;
     }
 
-    case "subagent.called": {
-      const remote = asRecord(data.remote);
-      emit(event, ctx, "info", `Subagent called: ${stringField(data, "name") ?? ""}`, {
-        "eve.subagent.name": stringField(data, "name"),
-        "gen_ai.tool.name": stringField(data, "toolName"),
-        "gen_ai.tool.call.id": stringField(data, "callId"),
-        "eve.child.session_id": stringField(data, "childSessionId"),
-        "eve.workflow.id": stringField(data, "workflowId"),
-        "eve.remote.url": stringField(remote, "url"),
+    case "usage.recorded": {
+      const { usage } = event.data;
+      emit(
+        event,
+        ctx,
+        "info",
+        `Usage recorded (${event.data.kind}): ${usage.inputTokens} in / ${usage.outputTokens} out tokens`,
+        {
+          "eve.usage.kind": event.data.kind,
+          "gen_ai.usage.input_tokens": usage.inputTokens,
+          "gen_ai.usage.output_tokens": usage.outputTokens,
+          "eve.usage.cache_read_tokens": usage.cacheReadTokens,
+          "eve.usage.cache_write_tokens": usage.cacheWriteTokens,
+        },
+      );
+
+      return;
+    }
+
+    case "call.requested":
+      remember(openCalls, openKey(ctx, event.data.callId), event.data.capability);
+
+      return;
+    case "call.settled": {
+      const { data } = event;
+      const capability = take(openCalls, openKey(ctx, data.callId));
+
+      if (data.outcome === "completed") return;
+      emit(
+        event,
+        ctx,
+        data.outcome === "failed" ? "error" : "warn",
+        `${capability?.kind === "agent" ? "Subagent" : "Tool"} ${data.outcome}: ${
+          data.error?.message ?? data.reason ?? ""
+        }`,
+        {
+          "gen_ai.tool.call.id": data.callId,
+          "eve.call.outcome": data.outcome,
+          ...capabilityAttributes(capability),
+          ...errorAttributes(data.error),
+        },
+      );
+
+      return;
+    }
+
+    case "interaction.opened": {
+      const { data } = event;
+      remember(openInteractions, openKey(ctx, data.interactionId), data.request.kind);
+
+      if (data.request.kind === "sign-in") {
+        emit(event, ctx, "warn", `Authorization required: ${data.request.signIn?.name ?? ""}`, {
+          "eve.interaction.id": data.interactionId,
+          "eve.authorization.name": data.request.signIn?.name,
+        });
+      } else {
+        emit(event, ctx, "info", `Input requested (${data.request.kind})`, {
+          "eve.interaction.id": data.interactionId,
+          "eve.interaction.kind": data.request.kind,
+        });
+      }
+
+      return;
+    }
+
+    case "interaction.settled": {
+      const { data } = event;
+      const kind = take(openInteractions, openKey(ctx, data.interactionId));
+      emit(
+        event,
+        ctx,
+        data.outcome === "accepted" ? "info" : "warn",
+        `Input ${data.outcome}${kind ? ` (${kind})` : ""}`,
+        {
+          "eve.interaction.id": data.interactionId,
+          "eve.interaction.kind": kind,
+          "eve.interaction.outcome": data.outcome,
+          "eve.interaction.reason": data.reason,
+        },
+      );
+
+      return;
+    }
+
+    case "child.opened": {
+      const { data } = event;
+      emit(event, ctx, "info", `Subagent started: ${data.name}`, {
+        "eve.subagent.name": data.name,
+        "eve.child.session_id": data.sessionId,
+        "gen_ai.tool.call.id": "callId" in data.owner ? data.owner.callId : undefined,
+        "eve.task.id": "taskId" in data.owner ? data.owner.taskId : undefined,
       });
 
       return;
     }
 
-    case "subagent.completed":
-      emit(event, ctx, "info", "Subagent completed", {
-        "eve.subagent.name": stringField(data, "subagentName"),
-        "gen_ai.tool.call.id": stringField(data, "callId"),
+    case "context.started":
+      emit(event, ctx, "info", `Context ${event.data.kind} started`, {
+        "eve.context.kind": event.data.kind,
+        "gen_ai.usage.input_tokens": event.data.trigger?.inputTokens,
       });
 
       return;
-    case "compaction.requested":
-      emit(event, ctx, "info", `Compaction requested (${stringField(data, "modelId") ?? ""})`, {
-        "gen_ai.request.model": stringField(data, "modelId"),
-        "gen_ai.usage.input_tokens": numberField(data, "usageInputTokens"),
-      });
+    case "context.settled": {
+      const { data } = event;
+      emit(
+        event,
+        ctx,
+        data.outcome === "completed" ? "debug" : data.outcome === "failed" ? "error" : "warn",
+        data.outcome === "completed"
+          ? `Context ${data.kind} completed`
+          : `Context ${data.kind} ${data.outcome}: ${data.error?.message ?? ""}`,
+        {
+          "eve.context.kind": data.kind,
+          "eve.context.outcome": data.outcome,
+          ...errorAttributes(data.error),
+        },
+      );
 
       return;
-    case "compaction.completed":
-      emit(event, ctx, "debug", "Compaction completed", {
-        "gen_ai.request.model": stringField(data, "modelId"),
-      });
+    }
 
-      return;
-    case "turn.completed":
-      emit(event, ctx, "info", "Turn completed");
-
-      return;
-    case "turn.cancelled":
-      emit(event, ctx, "warn", "Turn cancelled");
-
-      return;
-    case "turn.failed":
-      emit(event, ctx, "error", `Turn failed: ${stringField(data, "message") ?? ""}`, {
-        "error.code": stringField(data, "code"),
-        "eve.error.details": jsonField(data, "details"),
-      });
-
-      return;
-    case "session.waiting":
-      emit(event, ctx, "debug", "Session waiting");
-
-      return;
-    case "session.completed":
-      emit(event, ctx, "info", "Session completed");
-
-      return;
-    case "session.failed":
-      emit(event, ctx, "error", `Session failed: ${stringField(data, "message") ?? ""}`, {
-        "error.code": stringField(data, "code"),
-        "eve.error.details": jsonField(data, "details"),
-      });
-
-      return;
     default:
       return;
   }
@@ -337,7 +331,7 @@ export function telemetryDevHook(
           ensureInit(options, overrides);
           logEvent(event, ctx);
         } catch (error) {
-          reportError(options.onError, error instanceof Error ? error : new Error(String(error)));
+          reportError(options.onError, error);
         }
       },
     },

@@ -60,14 +60,14 @@
     "@opentelemetry/sdk-trace-base": "catalog:",
     "@types/node": "^25.5.0",
     "@typescript/native-preview": "7.0.0-dev.20260328.1",
-    "ai": "catalog:",
-    "eve": "0.50.0",
+    "ai": "7.0.189",
+    "eve": "1.9.0",
     "typescript": "^6.0.2",
     "vite-plus": "0.1.20",
     "vitest": "catalog:",
     "zod": "catalog:"
   },
   "peerDependencies": {
-    "eve": ">=0.47.0 <1"
+    "eve": ">=1.9.0 <2"
   }
 }

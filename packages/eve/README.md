@@ -12,7 +12,7 @@ Docs: https://telemetry.dev/docs/integrations/eve
 npm install @telemetry-dev/eve eve
 ```
 
-Requires `eve >=0.47.0 <1` and Node.js 24 or newer.
+Requires `eve >=1.9.0 <2` and Node.js 24 or newer.
 
 ## Environment
 
@@ -21,45 +21,74 @@ Requires `eve >=0.47.0 <1` and Node.js 24 or newer.
 | `TELEMETRY_DEV_API_KEY`     | yes      | —                           | Ingest key (`td_live_…`). No key ⇒ the integration sends nothing and warns once per process on stderr. Pass `enabled: false` to turn it off without the warning, or `logLevel: "error"` to hide it; `telemetryDevOtelIntegration()` has no `enabled` option: call `setLogLevel("error")` from this package before you call it, or leave it out when no key is set. |
 | `TELEMETRY_DEV_BASE_URL`    | no       | `https://api.telemetry.dev` | Trailing slashes are stripped.                                                                                                                                                                                                                                                                                                                                     |
 | `TELEMETRY_DEV_ENVIRONMENT` | no       | `production`                | Environment label on every trace/log.                                                                                                                                                                                                                                                                                                                              |
-| `OTEL_SERVICE_NAME`         | no       | SDK default                 | Server instrumentation falls back to the Eve agent name after this env.                                                                                                                                                                                                                                                                                            |
+| `OTEL_SERVICE_NAME`         | no       | SDK default                 | Used by the hook and the client wrapper. eve sets the service name of its server spans to the agent name.                                                                                                                                                                                                                                                          |
 
-All four are also settable through SDK options. Pass SDK options to exactly one entry point in a
-process; whichever initializes first wins. If you only use `telemetryDevHook()` or
-`wrapEveClient()`, pass `serviceName` explicitly or set `OTEL_SERVICE_NAME`.
+All four are also settable through SDK options. `eve dev` loads them from the app's `.env` file.
+`telemetryDevHook()` and `wrapEveClient()` share one SDK instance per process: pass options to one
+of them; whichever initializes first wins. Pass `serviceName` or set `OTEL_SERVICE_NAME` for them.
 
 Earlier versions sent data to `https://ingest.telemetry.dev` by default. That hostname reaches the
 same service and stays supported: if a firewall allows only it, set `TELEMETRY_DEV_BASE_URL` to it.
 
-## Server instrumentation
+## Server traces
 
-Create `agent/instrumentation.ts`:
-
-```ts
-import { telemetryDevInstrumentation } from "@telemetry-dev/eve";
-
-export default telemetryDevInstrumentation();
-```
-
-This registers telemetry.dev as the global OpenTelemetry provider during Eve startup, so Eve's tracer
-scope (`"eve"`) and the AI SDK GenAI tracer scope (`"gen_ai"`) export to telemetry.dev.
-
-Useful options:
+Add two files under `agent/instrumentation/`:
 
 ```ts
-export default telemetryDevInstrumentation({
-  functionId: "support-agent",
-  recordInputs: false,
-  recordOutputs: true,
-  runtimeContext: { "team.id": "support" },
-  stepStarted(input) {
-    return { runtimeContext: { "channel.kind": input.channel.kind } };
-  },
+// agent/instrumentation/otel.ts
+import { otel } from "eve/instrumentation/otel";
+
+export default otel({
+  tracePolicy: () => ({ emit: true, recordInputs: true, recordOutputs: true }),
 });
 ```
 
-`recordInputs` defaults to `captureInput ?? true`; `recordOutputs` defaults to
-`captureOutput ?? true`. Runtime context is attached by Eve to model-call spans under the
-`ai.settings.context.` prefix. The integration also adds `user.id` when Eve auth exposes a principal.
+```ts
+// agent/instrumentation/telemetry-dev.ts
+import { telemetryDevOtelIntegration } from "@telemetry-dev/eve";
+
+export default telemetryDevOtelIntegration();
+```
+
+eve owns the OpenTelemetry tracer provider, so `telemetryDevOtelIntegration()` adds telemetry.dev as
+one of its destinations, with a span processor. It accepts the span processor options of
+`@telemetry-dev/sdk`, plus:
+
+```ts
+export default telemetryDevOtelIntegration({
+  runtimeContext: (input) => ({ "channel.kind": input.channel.kind }),
+  exportPolicy: { span: () => ({ redact: true, outputs: true }) },
+});
+```
+
+The integration adds `user.id` to the runtime context of each model call when a person is behind
+the session: the current caller if it is a user, else the user who started the session. Scheduled
+runs, services, and anonymous callers get no `user.id`. Your `runtimeContext` values win on key
+conflicts. Eve gives every destination the same runtime context, so other destinations in
+`agent/instrumentation/` receive `user.id` too; remove it there with their `exportPolicy`. Eve records runtime
+context on the step and model-call spans under the `ai.settings.context.` prefix. `exportPolicy` is
+eve's destination filter: it can remove spans, attributes, or content, and replace attribute
+values, but never add content.
+
+### Content capture
+
+`otel({ tracePolicy })` decides what content every eve destination can receive. Without an
+`otel.ts` file, eve records prompts and replies only for public conversations, such as Slack public
+channels, or in development. HTTP clients, web chat, schedules, and private conversations then
+export metadata only in preview and production, and the `invoke_agent` span says so with
+`agent.trace.content.input` and `agent.trace.content.output` set to `false`.
+
+The policy above records content for every conversation, private ones included. Two effects to
+weigh:
+
+- The project's capture setting in telemetry.dev still applies: while it is off, the exporter leaves
+  content out.
+- The same decision sets eve's Workflow run-data retention. With both directions recorded, completed
+  sessions keep the Workflow world's default retention instead of being deleted when the run ends.
+  Set `experimental.workflow.retention` on the agent to choose retention separately.
+
+To record content only where eve's defaults allow it, leave `otel.ts` out. To choose per audience,
+return a decision from the policy's `audience` and `environment` inputs.
 
 ## Lifecycle logs
 
@@ -71,124 +100,109 @@ import { telemetryDevHook } from "@telemetry-dev/eve";
 export default telemetryDevHook();
 ```
 
-The hook emits bounded lifecycle logs for:
+The hook writes a log for each of these events. Logs carry no messages, tool inputs or outputs, or
+replies; a failure's log does carry the error message that eve, the model provider, or the tool
+reported.
 
-- session start/completion/failure;
-- turn start/completion/failure;
-- user message receipt without message content;
-- step completion/failure with usage where available;
-- non-completed tool results;
-- HITL input requests and authorization outcomes;
-- subagent calls/completions;
-- compaction requests/completions.
+- session start, completion, and failure;
+- turn start, input waits, completion, cancellation, and failure;
+- message receipt, and failed or refused messages;
+- model call start, retries, completion, and failure;
+- recorded token usage;
+- tool and subagent calls that fail, are rejected, or are interrupted;
+- input requests (approvals, questions, sign-ins) and their outcomes;
+- subagent sessions;
+- compactions and other context changes.
 
-Every log includes `gen_ai.conversation.id`, `gen_ai.agent.name`, Eve turn/step ids when present, and
-`eventName` equal to the Eve stream-event type. Hook handlers are fail-open; instrumentation errors are
-routed to `onError` and never thrown back into Eve.
+Every log includes `gen_ai.conversation.id`, `gen_ai.agent.name`, `eve.channel.kind`, the eve turn
+and run ids when present, and `eventName` equal to the eve event type. Hook handlers are fail-open;
+instrumentation errors are routed to `onError` and never thrown back into eve.
 
 ## Client wrapper
 
-For apps that call an Eve agent over HTTP:
+For apps that call an eve agent over HTTP:
 
 ```ts
 import { wrapEveClient } from "@telemetry-dev/eve";
 import { Client } from "eve/client";
 
-const client = wrapEveClient(new Client({ host: "http://127.0.0.1:3000" }), {
+const client = wrapEveClient(new Client({ baseUrl: "http://127.0.0.1:2000" }), {
   agentName: "support-agent",
 });
 
-const { response, session } = await client.sessions.create({
+const { delivery, session } = await client.sessions.create({
   message: "Summarize this incident.",
 });
-const result = await response.result();
+const result = await delivery.result();
 const followUp = await session.send("What do we do next?");
 ```
 
-`wrapEveClient()` makes one caller-side `invoke_agent` span for each turn: `sessions.create()`,
-`ClientSession.send()`, and `ClientSession.respond()`. It records the outgoing message or the HITL
-input responses as span input, sets `gen_ai.conversation.id` from
-the session state or Eve's response session id (so all turns of one session share one trace), streams
-TTFT from the first message/reasoning delta, accumulates usage from `step.completed`, records final
-message/result output, and marks failures/cancellations as errors.
+`wrapEveClient()` makes one caller-side `invoke_agent` span for each message or answer:
+`sessions.create()` with a message, `ClientSession.send()`, and `ClientSession.respond()`, also on
+sessions from `sessions.attach()` and the turns eve's `SessionStore` sends. The wrapper reads each
+turn's events itself, so the span ends when eve settles the delivery, whether or not your code reads
+it. It reads through a session handle of its own, with the request's `headers`: your session's
+`state` and its stream cursor do not move. While a turn runs, that read holds one extra stream
+connection to the eve server. Without an API key, the wrapper reads nothing. Each span records:
 
-`ClientSession.stream()`, `sessions.attach()`, `Client.info()`, and `Client.health()` are not spanned.
-Attach-streams are unbounded and the probe routes are not agent turns.
+- the message, or the answers for `respond()`, as input;
+- the reply, as eve's `result()` reads it, or the structured result when the turn has an output
+  schema, as output;
+- time to the first streamed content, the model's finish reason, and the eve turn and delivery ids;
+- failed and cancelled turns, failed sessions, and failed or refused deliveries, as errors, and a
+  failed read of the turn's events as `stream_failed`, or `stream_incomplete` when the stream ends
+  before eve settles the delivery;
+- subagent sessions, input requests, and sign-in requests, as span events.
+
+`gen_ai.conversation.id` is the eve session id, the same id eve puts on its server spans, so caller
+and server spans of one session join on it. The wrapper records no token usage or cost: eve starts
+each server turn as a new trace, so caller and server spans never share one, and the server spans
+already count each model call.
 
 ## Trace shape
 
-A typical turn contains:
+A server turn is one trace:
 
-- Eve server root span `ai.eve.turn`, normalized by telemetry.dev as `invoke_agent`.
-- Nested AI SDK GenAI spans: `chat {modelId}`, `step N`, provider `chat {modelId}` client spans, and
-  `execute_tool {toolName}` spans.
-- Usage attributes such as `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`, cache token
-  counts, finish reasons, response ids, TTFT, and time-per-output-chunk when Eve's AI SDK integration
-  emits them.
-- Runtime context attributes under `ai.settings.context.*`, including Eve session/turn/step/channel
-  context and any custom runtime context you return from `step.started`.
-- Lifecycle logs joined to the same session via `gen_ai.conversation.id`.
+- `invoke_agent {agent}`, the turn, with the run's total usage and the channel, audience, and
+  content decision.
+- `agent.step` spans, one per model step, and under them `chat {model}` spans for the model calls
+  and `execute_tool {tool}` spans for the tool calls.
+- Model content on the `chat` spans as `gen_ai.input.messages` and `gen_ai.output.messages`, when
+  the trace policy records it.
 
-By default, only AI spans are exported: tracer scopes `eve`, `eve.agent`, `gen_ai`, and this SDK. Spans from
-other libraries on the same global tracer provider (for example better-auth, Nitro, or eve's
-`workflow` engine) are dropped. Pass `spanFilter: () => true` to export every span.
+telemetry.dev counts each model call's usage once, on its `chat` span. Turns of one session share
+`gen_ai.conversation.id`.
 
-## Content capture
+By default, only AI spans are exported: tracer scopes `eve`, `eve.agent`, `gen_ai`, and this SDK.
+eve's `workflow` engine spans and other libraries' spans are dropped. Pass
+`spanFilter: () => true` to export every span.
 
-Server-side model content depends on Eve's trace policy and the destination capture settings.
-`telemetryDevInstrumentation()` maps `captureInput` / `captureOutput` to `recordInputs` /
-`recordOutputs`. The defaults are `true`, but these flags cannot override Eve's trace policy.
-In Eve 0.47.0 and 0.50.0, the default policy records content only for a `public` audience,
-even if `EVE_DEV=1`. HTTP clients, web chat, and schedules have an `unknown` audience.
+## Upgrading from eve 0.x
 
-For approved local content capture, use Eve's provider layout.
-Remove `agent/instrumentation.ts`.
-Set `experimental.instrumentationProviders` to `true` in the Eve configuration.
-Add these two files:
+Version 0.3 supports eve 1.9 and later only; for eve 0.x, use `@telemetry-dev/eve` 0.2.
 
-```ts
-// agent/instrumentation/otel.ts
-import { otel } from "eve/instrumentation/otel";
-
-export default otel({ tracePolicy: () => true });
-```
-
-```ts
-// agent/instrumentation/telemetry-dev.ts
-import { telemetryDevOtelIntegration } from "@telemetry-dev/eve";
-
-export default telemetryDevOtelIntegration();
-```
-
-This policy selects Eve's audience-aware capture.
-For local `unknown`-audience channels, run `eve dev` or set `EVE_DEV=1` in the Eve server process.
-Without `EVE_DEV=1`, local unknown-audience channels export metadata only.
-Local private channels always export metadata only.
-Destination settings and forwarded parent policies can decrease content capture.
-
-The legacy single-file `telemetryDevInstrumentation()` API has no `tracePolicy` option.
-Thus, it cannot record model content for new unknown-audience sessions on these Eve versions.
-The single-file layout remains suitable for metadata-only traces.
-Do not combine the two layouts.
-This package cannot restore content that Eve removed.
-
-Caller-side wrapper content follows the telemetry.dev SDK `captureInput` / `captureOutput`
-settings. The SDK mask and truncation options apply to captured client-wrapper inputs, outputs,
-and logs.
+- Delete `agent/instrumentation.ts`: eve 1.x does not load it, and `telemetryDevInstrumentation()`
+  is gone. Add the two files in [Server traces](#server-traces).
+- `runtimeContext` and `stepStarted` become one `runtimeContext: (input) => ({ ... })` function.
+  `functionId` is removed.
+- Remove `experimental.instrumentationProviders` from the agent definition: eve 1.x always loads
+  `agent/instrumentation/`, and its types reject the key. Keep `otel.ts` and `telemetry-dev.ts` if you have
+  them.
+- `recordInputs: false` and `recordOutputs: false`, or `captureInput: false` and
+  `captureOutput: false`, still remove that content from what telemetry.dev receives, but they are
+  deprecated. Use
+  `exportPolicy: { span: () => ({ redact: true, inputs: true, outputs: true }) }` instead.
+  Turning content on is now `otel({ tracePolicy })`'s job.
+- On the client, `create()`, `send()`, and `respond()` return eve 1.x deliveries; the wrapper
+  follows them.
 
 ## Limitations
 
-- Pass options to exactly one entry point in a process. Initialization is one-shot so duplicate entry
-  points do not replace the first configuration.
-- `ClientSession.stream()` is not spanned.
-- The client wrapper exports a total cost only after an error-free terminal event. Each completed step must report a finite, non-negative `usage.costUsd` value, including zero. Otherwise, the wrapper omits the total but still records token usage. Model information is also necessary for server-side pricing.
-- When caller and server spans share a trace and matching Eve turn metadata, the caller cost replaces the server's main model-call costs. Tool and subagent costs stay separate. Without that match, the two reported totals stay unchanged.
-- The client wrapper ends its `invoke_agent` span after stream use or an abort signal. Without these actions, the span stays open.
-- Eve 0.50 gives `telemetryDevOtelIntegration()` no tracer-provider or parent-context hook. Thus, Eve provider spans cannot join the deterministic session trace.
-- Inline subagent child streams (`subagent.event`) are not fanned out in full; the hook logs
-  `subagent.started`, `subagent.called`, `subagent.completed`, and child failure events.
-- Eve workflow `$eve.*` run tags are a Vercel-dashboard surface and are not visible to OpenTelemetry,
-  so this package does not capture them.
+- `ClientSession.stream()`, `Client.info()`, and `Client.health()` are not spanned.
+- A wrapped turn whose process exits before eve settles the delivery is never exported. The
+  wrapper's read keeps a Node.js process running until the turn settles.
+- The hook names a failed tool or subagent from its `call.requested` event in the same process.
+  After a restart between the two, the log has the call id without the name.
 
 ## License
 
