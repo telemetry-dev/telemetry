@@ -468,12 +468,14 @@ An experiment run sends these requests in this sequence:
    then `invalid_api_key` (status 401), and its message is
    `The API key was not accepted, so no more items run: <export error>`.
    When the running items end, the SDK posts the item runs that finished and that it still holds,
-   also the one whose result set off a post that failed. Then it sends the request of step 4. It
-   fails with the first error and sends each later error, such as a failure of step 4, to
-   `onError` / `on_error`. The server then ends the experiment with the item runs that it has, or
-   fails it when it has none. Python does the same after `KeyboardInterrupt` and cancellation,
-   and then raises the interrupt or the cancel, also when an error of the run came first; that
-   error then goes to `on_error`.
+   also the one whose result set off a post that failed. Before them it posts again, once each
+   and each in a post of its own, the item runs of a post that failed with no answer or a 5xx
+   after its retries, since the outage may have ended; the runs of a post that the API refused
+   with a 4xx do not go again. Then it sends the request of step 4. It fails with the first error
+   and sends each later error, such as a failure of step 4, to `onError` / `on_error`. The server
+   then ends the experiment with the item runs that it has, or fails it when it has none. Python
+   does the same after `KeyboardInterrupt` and cancellation, and then raises the interrupt or the
+   cancel, also when an error of the run came first; that error then goes to `on_error`.
 4. `POST /v1/experiments/{id}/complete`, after `flush()`.
 5. `GET /v1/experiments/{id}`, after 1, 2, 4, and then each 5 seconds, until the `status` is
    `completed`, `failed`, or `stopped`, for 30 minutes at most (`timeout`).

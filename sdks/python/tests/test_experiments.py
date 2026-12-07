@@ -601,16 +601,45 @@ def test_a_post_that_fails_after_an_earlier_error_goes_to_on_error(make: MakeCli
     assert [getattr(error, "code", None) for error in errors] == ["item_not_found"]
 
 
-def test_the_run_whose_result_sets_off_a_failed_post_of_4_mib_is_posted() -> None:
-    posts = 0
+@pytest.mark.parametrize(
+    ("status", "code", "resent"),
+    [
+        (503, None, True),
+        (None, None, True),
+        (429, "rate_limited", False),
+        (422, None, False),
+        (401, None, False),
+        (429, "quota_exceeded", False),
+    ],
+    ids=[
+        "503, an outage that outlasts its retries",
+        "a network drop",
+        "429 rate_limited with a wait of 10 minutes",
+        "422, a refusal",
+        "401, a refused key",
+        "429 quota_exceeded",
+    ],
+)
+def test_a_failed_post_of_4_mib_keeps_the_run_that_set_it_off(
+    status: int | None, code: str | None, resent: bool
+) -> None:
+    # The request layer tries an outage 3 times. A 429 that asks for a wait over a minute is not
+    # tried again.
+    refusals = 3 if resent else 1
 
-    def fail_once(request: ApiRequest) -> Reply | None:
-        nonlocal posts
-        if request.path.endswith("/items"):
-            posts += 1
-            if posts == 1:
-                return answer_with(400, {"error": {"code": "internal", "message": "down"}})
-        return None
+    def fail_first(request: ApiRequest) -> Reply | Drop | None:
+        nonlocal refusals
+        # Every attempt of the first post fails.
+        if not request.path.endswith("/items") or refusals == 0:
+            return None
+        refusals -= 1
+        if status is None:
+            return Drop()
+        return answer_with(
+            status,
+            {"error": {"code": code or "refused", "message": "down"}},
+            {"retry-after": "600"} if status == 429 else None,
+        )
 
     started = 0
 
@@ -620,13 +649,88 @@ def test_the_run_whose_result_sets_off_a_failed_post_of_4_mib_is_posted() -> Non
         # About 200 KB of JSON, so that a run of about 21 sets off the post at 4 MiB.
         return "\U0001f600" * 60_000
 
-    with fake_api(items=[dataset_item(n) for n in range(1, 41)], override=fail_once) as api:
-        with pytest.raises(ExperimentError):
+    with fake_api(items=[dataset_item(n) for n in range(1, 41)], override=fail_first) as api:
+        with pytest.raises(ExperimentError) as caught:
             experiment(api, task=task, concurrency=1)
 
-    first, later = api.posts()
-    assert len(later) == 1
-    assert len(first) + len(later) == started
+    assert caught.value.status == status
+    first = api.posts()[0]
+    # The resend goes in a post of its own, before the runs that the batch still holds.
+    assert len(api.posts()) == (5 if resent else 2)
+    if resent:
+        assert api.posts()[3] == first
+    assert len(api.posts()[-1]) == 1
+    assert len(api.stored) == (started if resent else started - len(first))
+    assert api.requests[-1].path.endswith("/complete")
+
+
+def test_a_resend_that_fails_again_goes_to_on_error_and_does_not_keep_the_later_runs(
+    make: MakeClient,
+) -> None:
+    errors: list[BaseException] = []
+    make(environment="experiment", on_error=errors.append)
+
+    failed = 0
+
+    def first_item(request: ApiRequest) -> Reply | None:
+        nonlocal failed
+        runs: list[dict[str, Any]] = (
+            request.body["items"] if request.path.endswith("/items") else []
+        )
+        if not any(run["itemId"] == item_id(1) for run in runs):
+            return None
+        # Which results go in the first post depends on the order the threads add them.
+        failed = len(runs)
+        return answer_with(500, "upstream")
+
+    started = 0
+
+    def task(item: ExperimentItem) -> str:
+        nonlocal started
+        started += 1
+        return "ok"
+
+    with fake_api(items=[dataset_item(n) for n in range(1, 151)], override=first_item) as api:
+        with pytest.raises(ExperimentError) as caught:
+            experiment(api, task=task, concurrency=4)
+
+    assert caught.value.code == "http_500"
+    assert started > failed
+    assert len(api.stored) == started - failed
+    assert [getattr(error, "code", None) for error in errors] == ["http_500"]
+    assert api.routes()[-1] == f"POST /v1/experiments/{EXPERIMENT_ID}/complete"
+
+
+def test_a_ctrl_c_during_the_final_posts_still_reports_each_error_and_completes(
+    make: MakeClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    errors: list[BaseException] = []
+    make(environment="experiment", on_error=errors.append)
+    posts: list[int] = []
+    request = experiments_module.request
+
+    def interrupted(*args: Any, **kwargs: Any) -> object:
+        if not args[3].endswith("/items"):
+            return request(*args, **kwargs)
+        posts.append(len(kwargs["body"]["items"]))
+        # The post of 4 MiB fails, then its resend; Ctrl-C comes during the post after it.
+        if len(posts) <= 2:
+            raise ExperimentError("unavailable", "down", 503)
+        raise KeyboardInterrupt
+
+    def task(item: ExperimentItem) -> str:
+        # About 200 KB of JSON, so that a run of about 21 sets off the post at 4 MiB.
+        return "\U0001f600" * 60_000
+
+    monkeypatch.setattr(experiments_module, "request", interrupted)
+
+    with fake_api(items=[dataset_item(n) for n in range(1, 41)]) as api:
+        with pytest.raises(KeyboardInterrupt):
+            experiment(api, task=task, concurrency=1)
+
+    assert posts[0] == posts[1] and posts[2] == 1
+    assert [getattr(error, "code", None) for error in errors] == ["unavailable", "unavailable"]
+    assert api.routes()[-1] == f"POST /v1/experiments/{EXPERIMENT_ID}/complete"
 
 
 class UnreadableError(Exception):
