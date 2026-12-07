@@ -94,6 +94,9 @@ beforeEach(async () => {
     agentAndTool: true,
     empty: false,
     findings: true,
+    possibleIssues: true,
+    onlyPossibleIssues: false,
+    refuseKind: false,
   });
 
   return () => rm(home, { recursive: true, force: true });
@@ -1824,7 +1827,10 @@ test("findings lists what went wrong since a time and exits 3, or 0 when nothing
 
   const human = await run("findings", "--since", "2026-11-06T14:00:00Z");
   expect(human.code).toBe(3);
-  expect(human.stdout).toMatch(/^2 findings from .* · 1 alert \(1 open\) · 1 failed check\n/);
+  expect(human.stdout).toMatch(
+    /^4 findings from .* · 1 alert \(1 open\) · 1 failed check · 2 possible issues, judged by a model, which don't set exit code 3\n/,
+  );
+  expect(human.stdout).toContain("reported_failure  not_a_problem");
   expect(human.stdout).toContain(
     "lookup_order fails more often: lookup_order failed on 40% of calls.",
   );
@@ -1860,6 +1866,56 @@ test("findings lists what went wrong since a time and exits 3, or 0 when nothing
 
   const bad = await run("findings", "--kind", "alerts");
   expect(bad.code).toBe(2);
+});
+
+test("findings lists possible issues without failing a run on them unless --kind names them", async () => {
+  await signIn(PROJECTS[0]);
+
+  // Naming a possible kind sets exit 3 when there is one; a model judges them, so a run that
+  // doesn't name them fails only on alerts and checks.
+  const possible = await run("findings", "--kind", "reported_failure");
+  expect(possible.code).toBe(3);
+  expect(possible.stdout).toMatch(/^1 finding from [^·]* · 1 reported failure\n/);
+  expect(possible.stdout).not.toContain("failed check");
+  expect(possible.stderr).toContain(
+    `Inspect the run of the newest possible issue: telemetry trace ${PARALLEL_TRACE_ID}`,
+  );
+  expect(calls.at(-1)?.args).toMatchObject({ kind: "reported_failure" });
+
+  const breaks = await run("findings", "--kind", "policy_break");
+  expect(breaks.code).toBe(3);
+  expect(breaks.stdout).toMatch(/^1 finding from [^·]* · 1 policy break\n/);
+  expect(breaks.stdout).toContain("policy_break");
+
+  serverState.onlyPossibleIssues = true;
+  const unnamed = await run("findings");
+  expect(unnamed.code).toBe(0);
+  expect(unnamed.stdout).toMatch(
+    /^2 findings from .* · 2 possible issues, judged by a model, which don't set exit code 3\n/,
+  );
+  serverState.onlyPossibleIssues = false;
+
+  // The newest failed check stays the suggestion when a possible issue is newer.
+  const all = await run("findings");
+  expect(all.stderr).toContain(`Inspect the newest failed check: telemetry trace ${TRACE_ID}`);
+});
+
+test("findings against a deployment from before possible issues counts what it lists", async () => {
+  await signIn(PROJECTS[0]);
+  serverState.possibleIssues = false;
+
+  const human = await run("findings");
+  expect(human.code).toBe(3);
+  expect(human.stdout).toMatch(/^2 findings from .* · 1 alert \(1 open\) · 1 failed check\n/);
+
+  const refused = await run("findings", "--kind", "policy_break", "--json");
+  expect(refused).toMatchObject({ code: 1, stdout: "" });
+  expect(JSON.parse(refused.stderr).error).toMatchObject({ code: "server_unsupported" });
+
+  // Only the refusal of a possible kind means an older server: other refusals stay tool errors.
+  serverState.refuseKind = true;
+  const other = await run("findings", "--kind", "check", "--json");
+  expect(JSON.parse(other.stderr).error).toMatchObject({ code: "tool_error" });
 });
 
 test("findings against a deployment from before findings says so instead of a raw tool error", async () => {

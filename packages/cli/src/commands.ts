@@ -1587,11 +1587,20 @@ export async function logsCommand(context: Context) {
   });
 }
 
-const KINDS = { alert: "alert", check: "check" } as const;
+const KINDS = {
+  alert: "alert",
+  check: "check",
+  reported_failure: "reported_failure",
+  policy_break: "policy_break",
+} as const;
+
+const POSSIBLE_KINDS: readonly string[] = [KINDS.reported_failure, KINDS.policy_break];
 
 /**
- * Lists the window's findings, newest first. Any finding in the window sets exit code 3, so a CI
- * step or a coding agent can run it after a deploy and act on what it found.
+ * Lists the window's findings, newest first. An alert or a failed check in the window sets exit
+ * code 3, so a CI step or a coding agent can run it after a deploy and act on what it found. A
+ * possible issue sets it only when --kind names its kind: a model judges them, and one can be
+ * wrong or come from a user's message rather than the deploy.
  */
 export async function findingsCommand(context: Context) {
   const window = timeWindow(context);
@@ -1622,24 +1631,57 @@ export async function findingsCommand(context: Context) {
           );
         }
 
+        // A deployment from before possible issues refuses their kinds with its MCP SDK's own
+        // text and no error code, such as "…: kind: Expected \"alert\" | \"check\"".
+        if (
+          error instanceof CliError &&
+          error.code === "tool_error" &&
+          kind !== undefined &&
+          POSSIBLE_KINDS.includes(kind) &&
+          /\bkind: Expected/.test(error.message)
+        ) {
+          throw new CliError(
+            `This telemetry.dev deployment doesn't list ${kind} findings yet. Run the command without --kind ${kind}.`,
+            { code: "server_unsupported" },
+          );
+        }
+
         throw error;
       });
 
     const { counts } = result;
-    const total = counts.alerts + counts.checks;
+    // A server from before possible issues counts none.
+    const reported = counts.reported_failures ?? 0;
+    const broken = counts.policy_breaks ?? 0;
+    const total = counts.alerts + counts.checks + reported + broken;
 
-    if (total > 0) process.exitCode = EXIT.findings;
+    const gating =
+      kind === KINDS.reported_failure
+        ? reported
+        : kind === KINDS.policy_break
+          ? broken
+          : counts.alerts + counts.checks;
+
+    if (gating > 0) process.exitCode = EXIT.findings;
 
     if (json(context)) return printJson(result);
 
     const count = (n: number, one: string, many: string) =>
       `${formatInteger(n)} ${n === 1 ? one : many}`;
 
-    // The server counts 0 for the kind that --kind leaves out, so only the asked kinds show.
+    const asked = (one: string) => kind === undefined || kind === one;
+
+    // The server counts 0 for the kinds that --kind leaves out, so only the asked kinds show. A
+    // server from before possible issues sends no count of them, and 0 would claim it checked.
     const byKind = [
-      kind !== "check" &&
+      asked(KINDS.alert) &&
         `${count(counts.alerts, "alert", "alerts")} (${formatInteger(counts.open_alerts)} open)`,
-      kind !== "alert" && count(counts.checks, "failed check", "failed checks"),
+      asked(KINDS.check) && count(counts.checks, "failed check", "failed checks"),
+      kind === undefined &&
+        counts.reported_failures !== undefined &&
+        `${count(reported + broken, "possible issue", "possible issues")}, judged by a model, which don't set exit code 3`,
+      kind === KINDS.reported_failure && count(reported, "reported failure", "reported failures"),
+      kind === KINDS.policy_break && count(broken, "policy break", "policy breaks"),
     ].filter((part) => part !== false);
 
     out(
@@ -1668,7 +1710,7 @@ export async function findingsCommand(context: Context) {
         oneLine(finding.kind),
         {
           text: oneLine(finding.status),
-          paint: finding.status === "resolved" ? style.green : style.red,
+          paint: statusPaint(finding.status),
         },
         oneLine(finding.summary ? `${finding.title}: ${finding.summary}` : finding.title),
       ]),
@@ -1689,7 +1731,13 @@ export async function findingsCommand(context: Context) {
 
     noteCapped(context, result.window);
 
-    const check = result.findings.find((finding) => finding.trace_id !== null);
+    const check = result.findings.find(
+      (finding) => finding.kind === KINDS.check && finding.trace_id !== null,
+    );
+
+    const possible = result.findings.find(
+      (finding) => POSSIBLE_KINDS.includes(finding.kind) && finding.trace_id !== null,
+    );
 
     suggest(
       context,
@@ -1698,11 +1746,27 @@ export async function findingsCommand(context: Context) {
             "Inspect the newest failed check",
             suggestion(context, "trace", [check.trace_id]),
           )
-        : undefined,
+        : possible?.trace_id
+          ? labelled(
+              "Inspect the run of the newest possible issue",
+              suggestion(context, "trace", [possible.trace_id]),
+            )
+          : undefined,
       nextPage(context, result.next_cursor),
     );
   });
 }
+
+/**
+ * A finding's status: red while something is wrong, green once an alert resolved or a member
+ * marked a possible issue fixed, and dim when a member said a possible issue was not a problem.
+ */
+const statusPaint = (status: string) =>
+  status === "resolved" || status === "fixed"
+    ? style.green
+    : status === "not_a_problem"
+      ? dim
+      : style.red;
 
 /** The change from the previous range; red or green only where up is worse. */
 const change = (current: number, previous: number | undefined, worseWhenUp?: boolean) => {

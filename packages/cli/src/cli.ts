@@ -236,7 +236,7 @@ const COMMANDS: Readonly<Record<string, Command>> = {
     run: logsCommand,
   },
   findings: {
-    summary: "List alerts and failed checks; exit 3 when there are any",
+    summary: "List alerts, failed checks, and possible issues; exit 3 on alerts and checks",
     usage: `${BIN} findings [options]`,
     options: {
       since: {
@@ -247,8 +247,9 @@ const COMMANDS: Readonly<Record<string, Command>> = {
       until,
       kind: {
         type: "string",
-        value: "alert|check",
-        description: "Only alerts, or only failed checks",
+        value: "alert|check|reported_failure|policy_break",
+        description:
+          "Only one kind; naming reported_failure or policy_break also makes them set exit code 3",
       },
       limit,
       cursor,

@@ -163,25 +163,42 @@ export type UsageSummary = {
 };
 
 export type Finding = {
-  kind: "alert" | "check";
+  /**
+   * An alert, a failed check, or a possible issue of the Issues page: a run whose user said in the
+   * next message that the agent's work failed (`reported_failure`), or a run that made a call its
+   * instructions or the user ruled out (`policy_break`). A model judges possible issues.
+   */
+  kind: "alert" | "check" | "reported_failure" | "policy_break";
   id: string;
-  /** When the alert opened or the check failed. */
+  /** When the alert opened, the check failed, the user said the next message, or the run started. */
   at: string;
-  status: "open" | "resolved" | "failed";
+  /** A possible issue's status is a member's mark: `fixed` when it was right, `not_a_problem` when not. */
+  status: "open" | "resolved" | "failed" | "fixed" | "not_a_problem";
   resolved_at: string | null;
-  /** The alert rule's kind, or the evaluator's name. */
+  /** The alert rule's kind, or the evaluator's name; the kind of a possible issue. */
   source: string;
   title: string;
   summary: string | null;
-  /** The alert's page, or the trace at the span that was checked. */
+  /** The alert's page, or the trace at the span that was checked or the run's turn. */
   url: string;
   trace_id: string | null;
   span_id: string | null;
+  /** A reported failure's next message. Absent from servers from before possible issues. */
+  next_message_url?: string | null;
+  /** A policy break's ruled-out calls. Absent from servers from before possible issues. */
+  breaks?: Record<string, string | null>[] | null;
 };
 
 export type FindingPage = {
   window: Window;
-  counts: { alerts: number; open_alerts: number; checks: number };
+  counts: {
+    alerts: number;
+    open_alerts: number;
+    checks: number;
+    /** Absent from servers from before possible issues. */
+    reported_failures?: number;
+    policy_breaks?: number;
+  };
   findings: Finding[];
   next_cursor: string | null;
 };
