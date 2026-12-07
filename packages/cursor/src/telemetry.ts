@@ -632,7 +632,8 @@ export function createCursorTelemetry(
         ensureTurn(event);
         const edits = event.edits;
         emit(event, "info", "File edited", {
-          "cursor.file_path": str(event, "file_path"),
+          // The tool arguments that carry the same path obey captureInput too.
+          "cursor.file_path": captureEnabled("input") ? str(event, "file_path") : undefined,
           "cursor.edit_count": Array.isArray(edits) ? edits.length : 0,
         });
 

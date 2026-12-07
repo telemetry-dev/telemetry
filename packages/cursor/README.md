@@ -148,7 +148,8 @@ two settings is `true`. When `captureInput` is `false`, turn spans keep the
 `invoke_agent …` name instead of the chat title or a name from the prompt or
 task, because Cursor generates chat titles from the prompt. A subagent that
 `subagentStop` reports with status `error` then records `SubagentError`
-without its task text.
+without its task text, and `File edited` logs leave out the path of the
+edited file (`cursor.file_path`).
 
 Span exception messages and stack traces, including the `error_message` of
 `sessionEnd` and of a failed tool or `Task` call, are recorded only when both
@@ -156,7 +157,7 @@ settings are `true`.
 
 The two settings do not cover these values, which are always exported:
 
-- The user email, workspace and file paths, and conversation, generation,
+- The user email, the workspace path, and conversation, generation,
   subagent, and tool call ids.
 - Model, tool, and subagent names, and lifecycle metadata such as statuses,
   durations, compaction counts, and edit counts.
