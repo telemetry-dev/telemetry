@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.7](https://github.com/telemetry-dev/telemetry/compare/otel-v0.2.6...otel-v0.2.7) (2026-12-07)
+
+
+### Bug Fixes
+
+* **sdk:** leave coding-agent paths out while the project's capture is off ([#254](https://github.com/telemetry-dev/telemetry/issues/254)) ([1077ffe](https://github.com/telemetry-dev/telemetry/commit/1077ffefb7f91488fd84febf539a975fe02f9720))
+
 ## [0.2.6](https://github.com/telemetry-dev/telemetry/compare/otel-v0.2.5...otel-v0.2.6) (2026-12-06)
 
 

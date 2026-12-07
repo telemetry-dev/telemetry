@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.1.5](https://github.com/telemetry-dev/telemetry/compare/openai-agents-v0.1.4...openai-agents-v0.1.5) (2026-12-07)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @telemetry-dev/sdk bumped to 0.2.12
+
 ## [0.1.4](https://github.com/telemetry-dev/telemetry/compare/openai-agents-v0.1.3...openai-agents-v0.1.4) (2026-12-06)
 
 

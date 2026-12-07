@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.2.9](https://github.com/telemetry-dev/telemetry/compare/ai-sdk-v0.2.8...ai-sdk-v0.2.9) (2026-12-07)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @telemetry-dev/otel bumped to 0.2.7
+
 ## [0.2.8](https://github.com/telemetry-dev/telemetry/compare/ai-sdk-v0.2.7...ai-sdk-v0.2.8) (2026-12-06)
 
 

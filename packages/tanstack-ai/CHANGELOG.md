@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.2.7](https://github.com/telemetry-dev/telemetry/compare/tanstack-ai-v0.2.6...tanstack-ai-v0.2.7) (2026-12-07)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @telemetry-dev/otel bumped to 0.2.7
+
 ## [0.2.6](https://github.com/telemetry-dev/telemetry/compare/tanstack-ai-v0.2.5...tanstack-ai-v0.2.6) (2026-12-06)
 
 

@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.2.12](https://github.com/telemetry-dev/telemetry/compare/sdk-v0.2.11...sdk-v0.2.12) (2026-12-07)
+
+
+### Bug Fixes
+
+* **sdk:** keep experiment runs of a failed post and the user's cursor hooks ([#252](https://github.com/telemetry-dev/telemetry/issues/252)) ([5b7b49e](https://github.com/telemetry-dev/telemetry/commit/5b7b49eda07f38579a553cf696a82d711e6f94f5))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @telemetry-dev/otel bumped to 0.2.7
+
 ## [0.2.11](https://github.com/telemetry-dev/telemetry/compare/sdk-v0.2.10...sdk-v0.2.11) (2026-12-06)
 
 
