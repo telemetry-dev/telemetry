@@ -372,14 +372,30 @@ export const logs = () => ({
 /** The findings of `kind`, as the server counts and lists them; `paged` returns the first of two pages. */
 const ofKind = (kind: unknown, paged: boolean, window: unknown) => {
   const all = findings();
-  const listed = all.findings.filter((finding) => kind === undefined || finding.kind === kind);
+
+  const listed = all.findings.filter(
+    (finding) =>
+      (kind === undefined || finding.kind === kind) &&
+      (serverState.possibleIssues || ["alert", "check"].includes(finding.kind)) &&
+      (!serverState.onlyPossibleIssues || !["alert", "check"].includes(finding.kind)),
+  );
+
+  const counted = (one: string, n: number) =>
+    (kind === undefined || kind === one) &&
+    (!serverState.onlyPossibleIssues || !["alert", "check"].includes(one))
+      ? n
+      : 0;
 
   return {
     window,
     counts: {
-      alerts: kind === "check" ? 0 : all.counts.alerts,
-      open_alerts: kind === "check" ? 0 : all.counts.open_alerts,
-      checks: kind === "alert" ? 0 : all.counts.checks,
+      alerts: counted("alert", all.counts.alerts),
+      open_alerts: counted("alert", all.counts.open_alerts),
+      checks: counted("check", all.counts.checks),
+      ...(serverState.possibleIssues && {
+        reported_failures: counted("reported_failure", all.counts.reported_failures),
+        policy_breaks: counted("policy_break", all.counts.policy_breaks),
+      }),
     },
     findings: paged ? listed.slice(0, 1) : listed,
     next_cursor: paged ? "page-2" : null,
@@ -387,8 +403,38 @@ const ofKind = (kind: unknown, paged: boolean, window: unknown) => {
 };
 
 export const findings = () => ({
-  counts: { alerts: 1, open_alerts: 1, checks: 1 },
+  counts: { alerts: 1, open_alerts: 1, checks: 1, reported_failures: 1, policy_breaks: 1 },
   findings: [
+    {
+      kind: "reported_failure",
+      id: "a".repeat(64),
+      at: minutesAgo(5),
+      status: "not_a_problem",
+      resolved_at: null,
+      source: "reported_failure",
+      title: "The person said the agent's work failed",
+      summary: null,
+      url: `https://telemetry.dev/o/org_1/p/proj_1/traces/${PARALLEL_TRACE_ID}`,
+      trace_id: PARALLEL_TRACE_ID,
+      span_id: null,
+      next_message_url: `https://telemetry.dev/o/org_1/p/proj_1/traces/${QUIET_TRACE_ID}`,
+      breaks: null,
+    },
+    {
+      kind: "policy_break",
+      id: "b".repeat(64),
+      at: minutesAgo(8),
+      status: "open",
+      resolved_at: null,
+      source: "policy_break",
+      title: "The agent made a call its instructions rule out",
+      summary: null,
+      url: `https://telemetry.dev/o/org_1/p/proj_1/traces/${QUIET_TRACE_ID}?span=b1`,
+      trace_id: QUIET_TRACE_ID,
+      span_id: "b1",
+      next_message_url: null,
+      breaks: [{ call: "cancel_order", rule_source: "instructions" }],
+    },
     {
       kind: "check",
       id: "5d0f7a1c-2b3e-4f50-8a6b-7c8d9e0f1a2b",
@@ -716,7 +762,16 @@ const server = () => {
             findings: [],
             next_cursor: null,
           }
-        : ofKind(args.kind, args.limit === 1, window);
+        : serverState.refuseKind ||
+            (!serverState.possibleIssues &&
+              args.kind !== undefined &&
+              args.kind !== "alert" &&
+              args.kind !== "check")
+          ? new ToolFailure(
+              'Input validation error: Invalid arguments for tool list_findings: kind: Expected "alert" | "check"',
+              undefined,
+            )
+          : ofKind(args.kind, args.limit === 1, window);
     });
   }
 
@@ -765,6 +820,12 @@ export const serverState = {
   empty: false,
   /** The server has list_findings; false acts as a server from before findings. */
   findings: true,
+  /** list_findings lists possible issues; false acts as a server from before them. */
+  possibleIssues: true,
+  /** list_findings finds possible issues and no alert or failed check. */
+  onlyPossibleIssues: false,
+  /** list_findings refuses every call with the kind validation error, to test refusals of kinds that aren't possible ones. */
+  refuseKind: false,
 };
 
 /**

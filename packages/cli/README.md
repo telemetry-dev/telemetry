@@ -62,7 +62,7 @@ telemetry sessions --range 7d --errors   # conversations with a failed trace
 telemetry logs --level error
 telemetry usage --range 30d --by user
 telemetry payload <trace-id> <span-id> --field output
-telemetry findings --since 2h            # alerts and failed checks; exits 3 when there are any
+telemetry findings --since 2h            # alerts, failed checks, and possible issues; exits 3 on alerts and checks
 ```
 
 Run `telemetry <command> --help` to see each command's options and examples. Options go after the command: `telemetry traces --json`, not `telemetry --json traces`.
@@ -75,9 +75,15 @@ List commands return 20 results by default. Use `--limit` to return from 1 to 50
 
 ### Findings
 
-`telemetry findings` lists what telemetry.dev found wrong in the project, newest first: alerts that opened, such as a runaway trace or a tool failure cluster, and failed checks, which are fail scores from an automatic pass/fail evaluator such as an LLM judge. Each finding has a link to its alert page, or to the trace at the span that was checked. Without `--since`, it lists the last 7 days. `--kind alert` or `--kind check` lists one kind.
+`telemetry findings` lists what telemetry.dev found wrong in the project, newest first:
 
-The command exits with 3 when the window has at least one finding, also with `--json`, and with 0 when it has none. To check a deploy from CI or a coding agent, pass the time of the deploy:
+- alerts that opened, such as a runaway trace or a tool failure cluster;
+- failed checks, which are fail scores from an automatic pass/fail evaluator such as an LLM judge;
+- possible issues from the project's Issues page: runs whose user said in the next message that the agent's work failed (`reported_failure`), and runs that made a call the agent's instructions or the user ruled out (`policy_break`).
+
+A model judges possible issues, so one can be wrong. Their status is what a project member marked: `open`, `fixed` when it was right, or `not_a_problem` when it was wrong. Each finding has a link to its alert page, or to the trace at the span that was checked or at the run. Without `--since`, it lists the last 7 days. `--kind` lists one kind: `alert`, `check`, `reported_failure`, or `policy_break`.
+
+The command exits with 3 when the window has at least one alert or failed check, also with `--json`, and with 0 when it has none. Possible issues set exit code 3 only when `--kind` names their kind, because they can be wrong, and a user's message can report a failure that the deploy didn't cause. With `--kind`, a possible issue that a member marked counts too, as a resolved alert does. To check a deploy from CI or a coding agent, pass the time of the deploy:
 
 ```sh
 telemetry findings --since 2026-11-06T14:00:00Z --json
@@ -121,20 +127,20 @@ The results of `traces`, `sessions`, `logs`, and `findings` include the window t
 
 `logs` and `findings` results also have `next_cursor`, which is `null` on the last page. In `logs` results, `range_days` is `null` when the command used `--since` or `--until`.
 
-An older telemetry.dev deployment may ignore `--since`, `--until`, the `traces` filters, and `logs --cursor` and return unfiltered results, or the first page of logs again. So when the CLI sends one of them and the result has no `window`, or no `next_cursor` for `logs --cursor`, the command fails with `server_unsupported` and prints no results. A deployment that refuses `--agent` or `--tool` because it doesn't know them also fails with `server_unsupported`; one that refuses another argument fails with `tool_error`. `findings` on a deployment from before findings also fails with `server_unsupported`.
+An older telemetry.dev deployment may ignore `--since`, `--until`, the `traces` filters, and `logs --cursor` and return unfiltered results, or the first page of logs again. So when the CLI sends one of them and the result has no `window`, or no `next_cursor` for `logs --cursor`, the command fails with `server_unsupported` and prints no results. A deployment that refuses `--agent` or `--tool` because it doesn't know them also fails with `server_unsupported`; one that refuses another argument fails with `tool_error`. `findings` on a deployment from before findings also fails with `server_unsupported`, and so does `findings --kind reported_failure` or `--kind policy_break` on a deployment from before possible issues.
 
 `telemetry trace` and `telemetry payload` read every page of a trace or a captured text, up to a limit: 2,000 spans for a trace, and 1,000,000 characters for each payload field. Their JSON output has `complete: false` when the limit cut it short, and human output says so on stderr.
 
 Captured text comes from your users, models, and tools. telemetry.dev removes ANSI color and cursor sequences, bidirectional overrides, and Unicode tag characters from results before they reach the CLI; it does not clean the text of error messages. Human-readable output, including `payload --field`, removes the remaining escape sequences and control characters. JSON output escapes them instead of removing them, so use `--json` when you need everything the server sent.
 
-| Exit code | Meaning                                                         |
-| --------- | --------------------------------------------------------------- |
-| 0         | Success                                                         |
-| 1         | The request failed                                              |
-| 2         | The command or its options were not valid                       |
-| 3         | `findings` found at least one finding in its window             |
-| 4         | You are not signed in, the sign-in expired, or access is denied |
-| 130       | Interrupted with Ctrl-C                                         |
+| Exit code | Meaning                                                                                                 |
+| --------- | ------------------------------------------------------------------------------------------------------- |
+| 0         | Success                                                                                                 |
+| 1         | The request failed                                                                                      |
+| 2         | The command or its options were not valid                                                               |
+| 3         | `findings` found an alert or failed check in its window, or a possible issue of the kind `--kind` names |
+| 4         | You are not signed in, the sign-in expired, or access is denied                                         |
+| 130       | Interrupted with Ctrl-C                                                                                 |
 
 With `--json`, an error is one line of JSON on stderr, and stdout stays empty. Ctrl-C exits with 130 and no JSON, and `status --json` reports a missing sign-in as data on stdout with exit code 4. `status` checks a saved sign-in with telemetry.dev, so one that expired, was revoked, or lost access to the workspace is reported the same way, with `"signed_in": false`. When the check itself fails, for example offline or while telemetry.dev can't renew the sign-in, `status` still reports the saved sign-in and says on stderr that it couldn't check it. With `--json`, `"sign_in_verified": false` says the same.
 
