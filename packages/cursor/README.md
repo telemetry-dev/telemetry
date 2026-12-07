@@ -120,9 +120,10 @@ invoke_agent cursor               (prompt input, last assistant text output)
 - The events `sessionStart`, `sessionEnd`, `afterFileEdit`, `subagentStart`,
   and `preCompact` become logs with the hook event as `eventName`.
 - Each span and log contains `gen_ai.conversation.id` (the `conversation_id`
-  from Cursor), `cursor.generation_id`, `cursor.workspace`, and
-  `cursor.user_email`. All turns of one conversation share one trace, each
-  turn as a sibling in start order.
+  from Cursor), `cursor.generation_id`, `cursor.workspace` (except while the
+  project's capture setting is off; see below), and `cursor.user_email`. All
+  turns of one conversation share one trace, each turn as a sibling in start
+  order.
 - Tool spans start at the `preToolUse` timestamp when it is available. If it
   is not available, they use the host-reported `duration`.
 - The `stop` and `sessionEnd` events close the turn with status `completed`,
@@ -162,7 +163,10 @@ The two settings do not cover these values, which are always exported:
 - The `error_message` of `sessionEnd` in the `cursor.error.message` log
   attribute.
 
-To export none of this, set `enabled` to `false`.
+While the project's capture setting is off, the exporter leaves out the
+workspace path (`cursor.workspace`) and the edited file paths
+(`cursor.file_path`); the rest is still exported. To export none of this, set
+`enabled` to `false`.
 
 ## Limitations
 
