@@ -6,17 +6,20 @@ import {
   type TelemetryOptions,
 } from "@telemetry-dev/sdk";
 
-/** Options accepted by every @telemetry-dev/eve entry point. */
-export type TelemetryDevEveOptions = Omit<TelemetryOptions, "registerGlobal" | "sdkName">;
+/** Options accepted by `telemetryDevHook()` and `wrapEveClient()`. */
+export type TelemetryDevEveOptions = Omit<
+  TelemetryOptions,
+  "registerGlobal" | "sdkName" | "sessionRootOf"
+>;
 
 export type { ClientOverrides };
 
 let initialized = false;
 
-// eve's agent spans ("eve" in agent/instrumentation.ts, "eve.agent" in the provider layout), the
-// AI SDK's model-call and tool spans ("gen_ai", emitted by @ai-sdk/otel), and this SDK's own
-// client-wrapper spans. Everything else on the global provider (better-auth, Nitro, eve's
-// "workflow" engine) is not AI telemetry.
+// eve's agent spans ("eve.agent": invoke_agent, agent.step, chat, execute_tool), the AI SDK's
+// spans ("gen_ai") when an AI SDK telemetry integration is registered, eve's lifecycle
+// instrumentation ("eve"), and this SDK's own client-wrapper spans. Everything else eve's provider
+// carries (eve's "workflow" engine, "eve.channel" requests, Nitro) is not AI telemetry.
 const AI_SCOPES = {
   eve: true,
   "eve.agent": true,
@@ -27,11 +30,9 @@ const AI_SCOPES = {
 export const isAiScope = (scope: string): boolean => Object.hasOwn(AI_SCOPES, scope);
 
 /**
- * Initializes the telemetry.dev SDK exactly once per process for this integration.
- * registerGlobal:true lets eve's tracers resolve to the SDK provider. spanFilter defaults to
- * exporting only AI scopes (see AI_SCOPES); pass spanFilter: () => true to export every span.
- * eve starts each `ai.eve.turn` under a workflow-engine span of its own trace, so the turn is
- * re-rooted under the session parent and every turn of a session lands in one trace.
+ * Initializes the telemetry.dev SDK once per process for the hook and the client wrapper.
+ * It never registers the global tracer provider: eve registers its own at startup and fails
+ * to start when another one is already there.
  */
 export function ensureInit(
   options: TelemetryDevEveOptions = {},
@@ -39,20 +40,7 @@ export function ensureInit(
 ): void {
   if (initialized) return;
   initialized = true;
-  init(
-    {
-      ...options,
-      sdkName: "@telemetry-dev/eve",
-      registerGlobal: true,
-      spanFilter: options.spanFilter ?? ((span) => isAiScope(span.instrumentationScope.name)),
-      sessionRootOf: (name, attributes) => {
-        const sessionId = attributes["eve.session.id"];
-
-        return name === "ai.eve.turn" && typeof sessionId === "string" ? sessionId : undefined;
-      },
-    },
-    overrides,
-  );
+  init({ ...options, sdkName: "@telemetry-dev/eve", registerGlobal: false }, overrides);
 }
 
 /** Test seam for unit tests that need a fresh SDK singleton. */

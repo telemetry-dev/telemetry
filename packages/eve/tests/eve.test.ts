@@ -1,4 +1,4 @@
-import { context as apiContext, SpanStatusCode, trace } from "@opentelemetry/api";
+import { SpanStatusCode } from "@opentelemetry/api";
 import { InMemoryLogRecordExporter } from "@opentelemetry/sdk-logs";
 import {
   BasicTracerProvider,
@@ -6,37 +6,15 @@ import {
   type ReadableSpan,
 } from "@opentelemetry/sdk-trace-base";
 import { flush, type ClientOverrides } from "@telemetry-dev/sdk";
-import { Client } from "eve/client";
-import type { MessageStreamEvent } from "eve/client";
-import type {
-  InstrumentationDefinition,
-  InstrumentationStepStartedEventInput,
-} from "eve/instrumentation";
+import { Client, SessionStore, type SessionEvent } from "eve/client";
 import type { HookContext } from "eve/hooks";
+import type { InstrumentationModelStartedInput } from "eve/instrumentation";
 import { afterEach, expect, test, vi } from "vitest";
 
 import { wrapEveClient } from "../src/client.ts";
 import { resetForTesting } from "../src/config.ts";
 import { telemetryDevHook } from "../src/hook.ts";
 import { telemetryDevOtelIntegration } from "../src/otel.ts";
-import {
-  telemetryDevInstrumentation,
-  type TelemetryDevInstrumentationOptions,
-} from "../src/instrumentation.ts";
-
-type ExportedServiceName = ReadableSpan["resource"]["attributes"][string] | undefined;
-
-type TestValue =
-  | string
-  | number
-  | boolean
-  | bigint
-  | null
-  | undefined
-  | readonly TestValue[]
-  | { readonly [key: string]: TestValue };
-
-const originalOtelServiceName = process.env.OTEL_SERVICE_NAME;
 
 interface Exporters extends ClientOverrides {
   logs: InMemoryLogRecordExporter;
@@ -60,181 +38,6 @@ function telemetryOptions<TOptions extends object>(options?: TOptions) {
   };
 }
 
-function setupInstrumentation(
-  options: TelemetryDevInstrumentationOptions,
-  overrides: Exporters,
-): InstrumentationDefinition {
-  const definition = telemetryDevInstrumentation(telemetryOptions(options), overrides);
-  definition.setup?.({ agentName: "agent-from-setup" });
-
-  return definition;
-}
-
-async function exportedServiceName(
-  options: TelemetryDevInstrumentationOptions,
-  envServiceName: string | undefined,
-  agentName: string,
-): Promise<ExportedServiceName> {
-  await resetForTesting();
-
-  if (envServiceName === undefined) {
-    delete process.env.OTEL_SERVICE_NAME;
-  } else {
-    process.env.OTEL_SERVICE_NAME = envServiceName;
-  }
-
-  const exporters = makeExporters();
-
-  try {
-    const definition = telemetryDevInstrumentation(telemetryOptions(options), exporters);
-    definition.setup?.({ agentName });
-    trace.getTracer("eve").startSpan(`service-${agentName}`).end();
-    await flush();
-
-    return exporters.spans.getFinishedSpans()[0]?.resource.attributes["service.name"];
-  } finally {
-    await resetForTesting();
-  }
-}
-
-function stepInput(auth?: {
-  current?: string;
-  initiator?: string;
-}): InstrumentationStepStartedEventInput {
-  const channel = { kind: "unit" } as never;
-
-  return {
-    channel,
-    modelInput: { instructions: undefined, messages: [] },
-    session: {
-      auth: {
-        current: auth?.current
-          ? {
-              attributes: {},
-              authenticator: "test",
-              principalId: auth.current,
-              principalType: "user",
-            }
-          : null,
-        initiator: auth?.initiator
-          ? {
-              attributes: {},
-              authenticator: "test",
-              principalId: auth.initiator,
-              principalType: "user",
-            }
-          : null,
-      },
-      id: "session-1",
-    },
-    step: { index: 1 },
-    turn: { id: "turn-1", sequence: 2 },
-  };
-}
-
-function hookContext(): HookContext {
-  return {
-    agent: { name: "support-agent" },
-    channel: { kind: "web" },
-    getSandbox: async () => {
-      throw new Error("not used");
-    },
-    getSkill: () => {
-      throw new Error("not used");
-    },
-    session: {
-      auth: { current: null, initiator: null },
-      id: "session-log",
-      turn: { id: "turn-ctx", sequence: 7 },
-    },
-  };
-}
-
-async function invokeHook(event: MessageStreamEvent, exporters: Exporters): Promise<void> {
-  const hook = telemetryDevHook(telemetryOptions(), exporters);
-  await hook.events?.["*"]?.(event, hookContext());
-  await flush();
-}
-
-type EventPayload<TType extends MessageStreamEvent["type"]> =
-  Extract<MessageStreamEvent, { type: TType }> extends { data: infer TData } ? TData : never;
-
-function event<TType extends MessageStreamEvent["type"]>(
-  type: TType,
-  ...args: EventPayload<TType> extends never ? [] : [data: EventPayload<TType>]
-): Extract<MessageStreamEvent, { type: TType }> {
-  const [data] = args;
-
-  const result = {
-    meta: { at: "2026-01-02T03:04:05.000Z", id: `evt_${type}` },
-    type,
-  };
-
-  if (data !== undefined) Object.assign(result, { data });
-
-  return result as Extract<MessageStreamEvent, { type: TType }>;
-}
-
-type UnsafeEventData = TestValue;
-
-function unsafeEvent(type: string, data?: UnsafeEventData): MessageStreamEvent {
-  return {
-    data,
-    meta: { at: "2026-01-02T03:04:05.000Z", id: `evt_${type}` },
-    type,
-  } as MessageStreamEvent;
-}
-
-function jsonResponse(body: TestValue, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    headers: { "content-type": "application/json" },
-    status,
-  });
-}
-
-function textResponse(body: string, status: number): Response {
-  return new Response(body, { status });
-}
-
-function ndjsonResponse(events: readonly MessageStreamEvent[]): Response {
-  const encoder = new TextEncoder();
-
-  const body = new ReadableStream<Uint8Array>({
-    start(controller) {
-      for (const item of events) {
-        controller.enqueue(encoder.encode(`${JSON.stringify(item)}\n`));
-      }
-
-      controller.close();
-    },
-  });
-
-  return new Response(body, {
-    headers: {
-      "content-type": "application/x-ndjson; charset=utf-8",
-      "x-eve-stream-version": "25",
-    },
-    status: 200,
-  });
-}
-
-function stubFetchSequence(responses: Response[]) {
-  const requests: Array<Parameters<typeof fetch>> = [];
-
-  const fetchMock = vi.fn(async (...args: Parameters<typeof fetch>) => {
-    requests.push(args);
-    const response = responses.shift();
-
-    if (!response) throw new Error("unexpected fetch");
-
-    return response;
-  });
-
-  vi.stubGlobal("fetch", fetchMock);
-
-  return { requests };
-}
-
 function requestUrl(input: Parameters<typeof fetch>[0]): string {
   if (input instanceof URL) return input.href;
 
@@ -243,235 +46,158 @@ function requestUrl(input: Parameters<typeof fetch>[0]): string {
   return String(input);
 }
 
-function wrapClient(exporters: Exporters) {
-  return wrapEveClient(
-    new Client({ host: "https://eve.test" }),
-    telemetryOptions({
-      apiKey: "td_live_test",
-      agentName: "wrapped-agent",
-      serviceName: "wrapped-service",
-    }),
-    exporters,
-  );
-}
-
-function successfulTurnEvents(): MessageStreamEvent[] {
-  return [
-    event("step.completed", {
-      finishReason: "stop",
-      sequence: 1,
-      stepIndex: 0,
-      turnId: "turn-success",
-      usage: {
-        cacheReadTokens: 2,
-        cacheWriteTokens: 3,
-        costUsd: 0.01,
-        outputTokens: 13,
-        inputTokens: 11,
-      },
-    }),
-    event("step.completed", {
-      finishReason: "stop",
-      sequence: 2,
-      stepIndex: 1,
-      turnId: "turn-success",
-      usage: { costUsd: 0.02 },
-    }),
-    event("message.completed", {
-      finishReason: "stop",
-      message: "final answer",
-      sequence: 3,
-      stepIndex: 0,
-      turnId: "turn-success",
-    }),
-    event("result.completed", {
-      result: { ok: true },
-      sequence: 4,
-      stepIndex: 0,
-      turnId: "turn-success",
-    }),
-    event("session.completed"),
-  ];
-}
-
-function onlySpan(exporters: Exporters): ReadableSpan {
-  const spans = exporters.spans.getFinishedSpans();
-  expect(spans).toHaveLength(1);
-
-  return spans[0]!;
-}
-
-function onlyLog(exporters: Exporters) {
-  const records = exporters.logs.getFinishedLogRecords();
-  expect(records).toHaveLength(1);
-
-  return records[0]!;
-}
-
 afterEach(async () => {
-  vi.useRealTimers();
   vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
   vi.restoreAllMocks();
-
-  if (originalOtelServiceName === undefined) {
-    delete process.env.OTEL_SERVICE_NAME;
-  } else {
-    process.env.OTEL_SERVICE_NAME = originalOtelServiceName;
-  }
-
   await resetForTesting();
 });
 
-test("instrumentation setup chooses serviceName by explicit option, OTEL_SERVICE_NAME, then agentName", async () => {
-  await expect(
-    exportedServiceName({ serviceName: "explicit-service" }, "env-service", "agent-service"),
-  ).resolves.toBe("explicit-service");
-  await expect(exportedServiceName({}, "env-service", "agent-service")).resolves.toBe(
-    "env-service",
-  );
-  await expect(exportedServiceName({}, undefined, "agent-service")).resolves.toBe("agent-service");
-});
+type Auth = { principalId: string; principalType: string } | null;
 
-test("instrumentation default global filter keeps eve and SDK spans, drops other libraries", async () => {
-  const exporters = makeExporters();
-  setupInstrumentation({}, exporters);
+function modelStarted(current: Auth, initiator: Auth = null): InstrumentationModelStartedInput {
+  const context = (auth: Auth) =>
+    auth && { ...auth, attributes: {}, authenticator: "test", issuer: undefined };
 
-  trace.getTracer("eve").startSpan("eve-span").end();
-  trace.getTracer("eve.agent").startSpan("agent-span").end();
-  trace.getTracer("gen_ai").startSpan("ai.streamText").end();
-  trace.getTracer("@telemetry-dev/sdk").startSpan("sdk-span").end();
-  trace.getTracer("workflow").startSpan("step.execute").end();
-  trace.getTracer("better-auth").startSpan("GET /get-session").end();
-  await flush();
-
-  expect(exporters.spans.getFinishedSpans().map((span) => span.name)).toEqual([
-    "eve-span",
-    "agent-span",
-    "ai.streamText",
-    "sdk-span",
-  ]);
-});
-
-test("instrumentation custom spanFilter narrows global eve spans", async () => {
-  const exporters = makeExporters();
-  setupInstrumentation(
-    { spanFilter: (span) => span.instrumentationScope.name === "eve.agent" },
-    exporters,
-  );
-
-  trace.getTracer("eve").startSpan("drop-eve").end();
-  trace.getTracer("eve.agent").startSpan("keep-agent").end();
-  await flush();
-
-  expect(exporters.spans.getFinishedSpans().map((span) => span.name)).toEqual(["keep-agent"]);
-});
-
-test("instrumentation puts every ai.eve.turn of a session in the session trace", async () => {
-  const exporters = makeExporters();
-  setupInstrumentation({ apiKey: "td_live_test" }, exporters);
-  const eve = trace.getTracer("eve");
-  const genAi = trace.getTracer("gen_ai");
-
-  for (const turnId of ["turn_0", "turn_1"]) {
-    // eve runs each turn inside a workflow-engine span that starts its own trace.
-    const engine = trace.getTracer("workflow").startSpan("workflow.execute");
-
-    const turn = eve.startSpan(
-      "ai.eve.turn",
-      { attributes: { "eve.session.id": "session-1", "eve.turn.id": turnId } },
-      trace.setSpan(apiContext.active(), engine),
-    );
-
-    genAi.startSpan("ai.streamText", {}, trace.setSpan(apiContext.active(), turn)).end();
-    turn.end();
-    engine.end();
-  }
-
-  await flush();
-
-  // sha256("td_live_test\0session-1"): trace id = digest[0:16], session parent = digest[16:24]
-  const spans = exporters.spans.getFinishedSpans();
-  expect(spans.map((span) => span.name)).toEqual([
-    "ai.streamText",
-    "ai.eve.turn",
-    "ai.streamText",
-    "ai.eve.turn",
-  ]);
-
-  for (const span of spans) {
-    expect(span.spanContext().traceId).toBe("1382eccf84291f6161a535bdd642e06c");
-  }
-
-  for (const span of spans.filter((span) => span.name === "ai.eve.turn")) {
-    expect(span.parentSpanContext?.spanId).toBe("da259c4698ed3d9f");
-  }
-});
+  return {
+    channel: { kind: "http", metadata: {} },
+    modelInput: { messages: [] },
+    run: { attempt: 0, id: "run_0" },
+    session: { auth: { current: context(current), initiator: context(initiator) }, id: "s1" },
+  } as never;
+}
 
 test.each([
-  { capture: { captureInput: false }, recordInputs: false, recordOutputs: true },
-  { capture: { captureOutput: false }, recordInputs: true, recordOutputs: false },
-])(
-  "instrumentation maps $capture to eve recordInputs and recordOutputs",
-  ({ capture, recordInputs, recordOutputs }) => {
-    const definition = telemetryDevInstrumentation(telemetryOptions(capture));
-
-    expect([definition.recordInputs, definition.recordOutputs]).toEqual([
-      recordInputs,
-      recordOutputs,
-    ]);
+  {
+    name: "the current caller",
+    current: { principalId: "alice", principalType: "user" },
+    initiator: { principalId: "bob", principalType: "user" },
+    expected: { "user.id": "alice" },
   },
-);
+  {
+    name: "the initiator when there is no current caller",
+    current: null,
+    initiator: { principalId: "bob", principalType: "user" },
+    expected: { "user.id": "bob" },
+  },
+  {
+    name: "the user who started a session a service continues",
+    current: { principalId: "deploy-bot", principalType: "service" },
+    initiator: { principalId: "bob", principalType: "user" },
+    expected: { "user.id": "bob" },
+  },
+  {
+    name: "no one for a scheduled run",
+    current: { principalId: "eve:app", principalType: "runtime" },
+    initiator: null,
+    expected: undefined,
+  },
+  {
+    name: "no one for an anonymous caller",
+    current: { principalId: "anonymous", principalType: "anonymous" },
+    initiator: null,
+    expected: undefined,
+  },
+])("server integration adds user.id from $name", ({ current, initiator, expected }) => {
+  const integration = telemetryDevOtelIntegration({ logLevel: "silent" } as never);
 
-test("provider integration forwards content capture flags", () => {
-  const integration = telemetryDevOtelIntegration({
-    recordInputs: false,
-    recordOutputs: false,
+  expect(integration.runtimeContext?.(modelStarted(current, initiator))).toEqual(expected);
+});
+
+test("server integration merges the caller's runtime context over user.id and survives its errors", () => {
+  const errors: string[] = [];
+  const input = modelStarted({ principalId: "alice", principalType: "user" });
+
+  const merged = telemetryDevOtelIntegration({
+    runtimeContext: () => ({ "team.id": "support", "user.id": "override" }),
   });
 
-  expect(integration.content).toEqual({ recordInputs: false, recordOutputs: false });
+  expect(merged.runtimeContext?.(input)).toEqual({ "team.id": "support", "user.id": "override" });
+
+  const failing = telemetryDevOtelIntegration({
+    onError: (error) => {
+      errors.push(error.message);
+      throw new Error("onError must not escape");
+    },
+    runtimeContext: () => {
+      throw new Error("bad context");
+    },
+  });
+
+  expect(failing.runtimeContext?.(input)).toEqual({ "user.id": "alice" });
+  expect(errors).toEqual(["bad context"]);
 });
 
 test.each([
-  { name: "omitted", options: {}, httpExports: 0, totalExports: 1 },
+  { name: "default", options: {}, exported: ["invoke_agent support", "ai.streamText", "sdk-span"] },
   {
-    name: "explicitly undefined",
-    options: { spanFilter: undefined },
-    httpExports: 0,
-    totalExports: 1,
+    name: "custom",
+    options: { spanFilter: (span: ReadableSpan) => span.instrumentationScope.name === "workflow" },
+    exported: ["step.execute"],
   },
-  {
-    name: "custom allow-all",
-    options: { spanFilter: () => true },
-    httpExports: 1,
-    totalExports: 2,
-  },
-  {
-    name: "custom HTTP-only",
-    options: {
-      spanFilter: (span: ReadableSpan) => span.instrumentationScope.name === "unrelated-http",
+])("server integration exports spans by the $name filter", async ({ options, exported }) => {
+  const sent: string[] = [];
+  const bodies: string[] = [];
+
+  const integration = telemetryDevOtelIntegration({
+    apiKey: "td_live_test",
+    baseUrl: "https://ingest.test",
+    exportMode: "immediate",
+    metrics: false,
+    fetch: async (input, init) => {
+      if (!new Headers(init?.headers).has("x-telemetry-dev-capture-probe")) {
+        sent.push(requestUrl(input));
+        bodies.push(Buffer.from(init?.body as Uint8Array).toString("latin1"));
+      }
+
+      return new Response(null, { status: 200 });
     },
-    httpExports: 1,
-    totalExports: 1,
-  },
+    ...options,
+  });
+
+  const provider = new BasicTracerProvider({
+    spanProcessors: integration.spanProcessors.filter((processor) => typeof processor !== "string"),
+  });
+
+  try {
+    provider.getTracer("eve.agent").startSpan("invoke_agent support").end();
+    provider.getTracer("gen_ai").startSpan("ai.streamText").end();
+    provider.getTracer("@telemetry-dev/sdk").startSpan("sdk-span").end();
+    provider.getTracer("workflow").startSpan("step.execute").end();
+    provider.getTracer("eve.channel").startSpan("POST /eve/v1/session").end();
+    await provider.forceFlush();
+  } finally {
+    await provider.shutdown();
+  }
+
+  // Each exported span is one immediate export request; span names are plain strings in the
+  // protobuf body.
+  expect(sent).toEqual(Array(exported.length).fill("https://ingest.test/v1/traces"));
+  const names = ["invoke_agent support", "ai.streamText", "sdk-span", "step.execute", "POST /eve"];
+  expect(names.filter((name) => bodies.some((body) => body.includes(name)))).toEqual(exported);
+});
+
+test.each([
+  { name: "recordInputs", option: { recordInputs: false } },
+  { name: "captureInput", option: { captureInput: false } },
 ])(
-  "provider integration applies the $name filter to actual exports",
-  async ({ options, httpExports, totalExports }) => {
-    const requests: string[] = [];
+  "server integration still removes content that the 0.x $name switch turned off",
+  async ({ option }) => {
+    const bodies: string[] = [];
 
     const integration = telemetryDevOtelIntegration({
       apiKey: "td_live_test",
       baseUrl: "https://ingest.test",
       exportMode: "immediate",
       metrics: false,
-      fetch: async (input, init) => {
-        // The capture probe asks for the project's answer; it is not an export.
+      ...option,
+      fetch: async (_input, init) => {
         if (!new Headers(init?.headers).has("x-telemetry-dev-capture-probe")) {
-          requests.push(requestUrl(input));
+          bodies.push(Buffer.from(init?.body as Uint8Array).toString("latin1"));
         }
 
         return new Response(null, { status: 200 });
       },
-      ...options,
     });
 
     const provider = new BasicTracerProvider({
@@ -481,855 +207,873 @@ test.each([
     });
 
     try {
-      provider.getTracer("unrelated-http").startSpan("GET /health").end();
+      provider
+        .getTracer("eve.agent")
+        .startSpan("invoke_agent support", {
+          attributes: {
+            "gen_ai.input.messages": "the prompt",
+            "gen_ai.output.messages": "the reply",
+          },
+        })
+        .end();
       await provider.forceFlush();
-      expect(requests).toEqual(Array(httpExports).fill("https://ingest.test/v1/traces"));
-
-      provider.getTracer("eve").startSpan("ai.eve.turn").end();
-      await provider.forceFlush();
-      expect(requests).toEqual(Array(totalExports).fill("https://ingest.test/v1/traces"));
     } finally {
       await provider.shutdown();
     }
+
+    expect(bodies).toHaveLength(1);
+    expect(bodies[0]).not.toContain("the prompt");
+    expect(bodies[0]).toContain("the reply");
   },
 );
 
-test("step.started merges integration context and lets the user callback win", () => {
-  const definition = telemetryDevInstrumentation(
-    telemetryOptions({
-      runtimeContext: { tenant: "acme", "user.id": "static-user" },
-      stepStarted: () => ({
-        runtimeContext: { requestId: "request-1", "user.id": "callback-user" },
-      }),
-    }),
-  );
-
-  expect(definition.events?.["step.started"]?.(stepInput({ initiator: "initiator-user" }))).toEqual(
-    {
-      runtimeContext: {
-        requestId: "request-1",
-        tenant: "acme",
-        "user.id": "callback-user",
-      },
+function hookContext(sessionId = "session-log"): HookContext<"*"> {
+  return {
+    agent: { name: "support-agent" },
+    channel: { kind: "http", metadata: {} },
+    session: {
+      auth: { current: null, initiator: null },
+      id: sessionId,
+      turn: { id: "turn_3", sequence: 3 },
     },
-  );
-});
+  } as never;
+}
 
-test("step.started adds the current user id when there is no initiator", () => {
-  const definition = telemetryDevInstrumentation(telemetryOptions());
-
-  expect(definition.events?.["step.started"]?.(stepInput({ current: "current-user" }))).toEqual({
-    runtimeContext: { "user.id": "current-user" },
-  });
-});
-
-test("step.started returns undefined when no context is available", () => {
-  const definition = telemetryDevInstrumentation(telemetryOptions());
-
-  expect(definition.events?.["step.started"]?.(stepInput())).toBeUndefined();
-});
-
-test("step.started swallows user callback errors and reports them", () => {
-  const onError = vi.fn();
-  const thrown = new Error("callback failed");
-
-  const definition = telemetryDevInstrumentation(
-    telemetryOptions({
-      onError,
-      stepStarted: () => {
-        throw thrown;
-      },
-    }),
-  );
-
-  expect(definition.events?.["step.started"]?.(stepInput())).toBeUndefined();
-  expect(onError).toHaveBeenCalledWith(thrown);
-});
-
-test("step.started swallows callback and onError failures while preserving integration context", () => {
-  const definition = telemetryDevInstrumentation(
-    telemetryOptions({
-      onError: () => {
-        throw new Error("onError failed");
-      },
-      stepStarted: () => {
-        throw new Error("callback failed");
-      },
-    }),
-  );
-
-  expect(definition.events?.["step.started"]?.(stepInput({ current: "current-user" }))).toEqual({
-    runtimeContext: { "user.id": "current-user" },
-  });
-});
-
-test("instrumentation setup called twice does not reinitialize the SDK", async () => {
-  const first = makeExporters();
-  const second = makeExporters();
-  telemetryDevInstrumentation(telemetryOptions({ serviceName: "first-service" }), first).setup?.({
-    agentName: "first-agent",
-  });
-  telemetryDevInstrumentation(telemetryOptions({ serviceName: "second-service" }), second).setup?.({
-    agentName: "second-agent",
-  });
-
-  trace.getTracer("eve").startSpan("after-second-setup").end();
-  await flush();
-
-  expect(first.spans.getFinishedSpans()).toHaveLength(1);
-  expect(second.spans.getFinishedSpans()).toHaveLength(0);
-  expect(first.spans.getFinishedSpans()[0]?.resource.attributes["service.name"]).toBe(
-    "first-service",
-  );
-});
-
-test("hook logs subagent session parent turn id", async () => {
+/** Runs events through the hook; an event's `session` names another session than the default. */
+async function hookLogs(
+  events: ReadonlyArray<SessionEvent & { session?: string }>,
+  onError?: (error: Error) => void,
+) {
   const exporters = makeExporters();
-
-  await invokeHook(
-    event("session.started", {
-      invocation: {
-        kind: "subagent",
-        name: "researcher",
-        parentCallId: "call-1",
-        parentSessionId: "parent-session",
-        parentTurnId: "parent-turn",
-      },
-      runtime: { agentId: "agent-1", eveVersion: "0.50.0" },
-    }),
-    exporters,
-  );
-
-  const record = onlyLog(exporters);
-  expect(record?.attributes).toMatchObject({
-    "eve.parent.call_id": "call-1",
-    "eve.parent.session_id": "parent-session",
-    "eve.parent.turn_id": "parent-turn",
-    "eve.subagent.name": "researcher",
-  });
-});
-
-test("hook logs step.completed with severity, message, event name, base attrs, and usage attrs", async () => {
-  const exporters = makeExporters();
-
-  await invokeHook(
-    event("step.completed", {
-      finishReason: "stop",
-      sequence: 4,
-      stepIndex: 2,
-      turnId: "turn-log",
-      usage: { cacheReadTokens: 1, cacheWriteTokens: 2, inputTokens: 9, outputTokens: 10 },
-    }),
-    exporters,
-  );
-
-  const record = onlyLog(exporters);
-  expect(record?.severityText).toBe("INFO");
-  expect(record?.body).toBe("Step completed (stop): 9 in / 10 out tokens");
-  expect(record?.eventName).toBe("step.completed");
-  expect(record?.attributes).toMatchObject({
-    "eve.channel.kind": "web",
-    "eve.step.index": 2,
-    "eve.turn.id": "turn-log",
-    "eve.turn.sequence": 4,
-    "eve.usage.cache_read_tokens": 1,
-    "eve.usage.cache_write_tokens": 2,
-    "gen_ai.agent.name": "support-agent",
-    "gen_ai.conversation.id": "session-log",
-    "gen_ai.usage.input_tokens": 9,
-    "gen_ai.usage.output_tokens": 10,
-  });
-});
-
-test("hook logs turn.failed with error attrs and JSON details", async () => {
-  const exporters = makeExporters();
-
-  await invokeHook(
-    event("turn.failed", {
-      code: "MODEL_ERROR",
-      details: { retryable: false },
-      message: "model exploded",
-      sequence: 5,
-      turnId: "turn-failed",
-    }),
-    exporters,
-  );
-
-  const record = onlyLog(exporters);
-  expect(record?.severityText).toBe("ERROR");
-  expect(record?.body).toBe("Turn failed: model exploded");
-  expect(record?.eventName).toBe("turn.failed");
-  expect(record?.attributes).toMatchObject({
-    "error.code": "MODEL_ERROR",
-    "eve.error.details": JSON.stringify({ retryable: false }),
-    "eve.turn.id": "turn-failed",
-    "eve.turn.sequence": 5,
-    "gen_ai.agent.name": "support-agent",
-    "gen_ai.conversation.id": "session-log",
-  });
-});
-
-test("hook logs turn.cancelled with turn correlation attributes", async () => {
-  const exporters = makeExporters();
-
-  await invokeHook(event("turn.cancelled", { sequence: 6, turnId: "turn-cancelled" }), exporters);
-
-  const record = onlyLog(exporters);
-  expect(record.severityText).toBe("WARN");
-  expect(record.body).toBe("Turn cancelled");
-  expect(record.eventName).toBe("turn.cancelled");
-  expect(record.attributes).toMatchObject({
-    "eve.turn.id": "turn-cancelled",
-    "eve.turn.sequence": 6,
-    "gen_ai.agent.name": "support-agent",
-    "gen_ai.conversation.id": "session-log",
-  });
-});
-
-test("hook logs subagent.called with child and tool attrs", async () => {
-  const exporters = makeExporters();
-
-  await invokeHook(
-    event("subagent.called", {
-      callId: "call-1",
-      childSessionId: "child-1",
-      childStreamPath: "/eve/v1/session/child-1/stream",
-      sessionId: "parent-session",
-      name: "researcher",
-      remote: { url: "https://remote.eve" },
-      sequence: 6,
-      toolName: "delegate_research",
-      turnId: "turn-subagent",
-      workflowId: "workflow-1",
-    }),
-    exporters,
-  );
-
-  const record = onlyLog(exporters);
-  expect(record?.severityText).toBe("INFO");
-  expect(record?.body).toBe("Subagent called: researcher");
-  expect(record?.eventName).toBe("subagent.called");
-  expect(record?.attributes).toMatchObject({
-    "eve.child.session_id": "child-1",
-    "eve.remote.url": "https://remote.eve",
-    "eve.subagent.name": "researcher",
-    "eve.turn.id": "turn-subagent",
-    "eve.turn.sequence": 6,
-    "eve.workflow.id": "workflow-1",
-    "gen_ai.agent.name": "support-agent",
-    "gen_ai.conversation.id": "session-log",
-    "gen_ai.tool.call.id": "call-1",
-    "gen_ai.tool.name": "delegate_research",
-  });
-});
-
-test("hook logs subagent.completed with subagent name and call id", async () => {
-  const exporters = makeExporters();
-
-  await invokeHook(
-    event("subagent.completed", {
-      callId: "call-1",
-      output: "summary",
-      subagentName: "researcher",
-    }),
-    exporters,
-  );
-
-  const record = onlyLog(exporters);
-  expect(record?.severityText).toBe("INFO");
-  expect(record?.body).toBe("Subagent completed");
-  expect(record?.eventName).toBe("subagent.completed");
-  expect(record?.attributes).toMatchObject({
-    "eve.subagent.name": "researcher",
-    "gen_ai.tool.call.id": "call-1",
-  });
-});
-
-test("hook preserves failed subagent action result identity", async () => {
-  const exporters = makeExporters();
-
-  await invokeHook(
-    event("action.result", {
-      error: { code: "SUBAGENT_EXECUTION_FAILED", message: "subagent failed to start" },
-      result: {
-        callId: "call-subagent",
-        isError: true,
-        kind: "subagent-result",
-        origin: "dispatch",
-        output: { code: "SUBAGENT_EXECUTION_FAILED" },
-        subagentName: "researcher",
-      },
-      sequence: 9,
-      stepIndex: 3,
-      status: "failed",
-      turnId: "turn-action",
-    }),
-    exporters,
-  );
-
-  const record = onlyLog(exporters);
-  expect(record?.severityText).toBe("ERROR");
-  expect(record?.body).toBe("Tool failed: subagent failed to start");
-  expect(record?.eventName).toBe("action.result");
-  expect(record?.attributes).toMatchObject({
-    "error.code": "SUBAGENT_EXECUTION_FAILED",
-    "eve.subagent.name": "researcher",
-    "gen_ai.tool.call.id": "call-subagent",
-    "gen_ai.tool.name": "eve:subagent:researcher",
-  });
-});
-
-test("hook logs subagent.started and failed child events with subagent attrs", async () => {
-  const exporters = makeExporters();
-  const hook = telemetryDevHook(telemetryOptions(), exporters);
-
-  await hook.events?.["*"]?.(
-    event("subagent.started", { callId: "call-start", subagentName: "researcher" }),
-    hookContext(),
-  );
-  await hook.events?.["*"]?.(
-    event("subagent.event", {
-      callId: "call-start",
-      event: {
-        data: {
-          code: "CHILD_TURN_FAILED",
-          details: { retryable: false },
-          message: "child turn broke",
-          sequence: 8,
-          turnId: "child-turn",
-        },
-        type: "turn.failed",
-      },
-      subagentName: "researcher",
-    }),
-    hookContext(),
-  );
-  await flush();
-
-  const records = exporters.logs.getFinishedLogRecords();
-  expect(records.map((record) => record.eventName)).toEqual(["subagent.started", "subagent.event"]);
-  expect(records[0]?.severityText).toBe("INFO");
-  expect(records[0]?.body).toBe("Subagent started");
-  expect(records[0]?.attributes).toMatchObject({
-    "eve.subagent.name": "researcher",
-    "gen_ai.tool.call.id": "call-start",
-  });
-  expect(records[1]?.severityText).toBe("ERROR");
-  expect(records[1]?.body).toBe("Subagent turn failed: child turn broke");
-  expect(records[1]?.attributes).toMatchObject({
-    "error.code": "CHILD_TURN_FAILED",
-    "eve.error.details": JSON.stringify({ retryable: false }),
-    "eve.subagent.name": "researcher",
-    "eve.turn.id": "child-turn",
-    "eve.turn.sequence": 8,
-    "gen_ai.tool.call.id": "call-start",
-  });
-});
-
-test("hook ignores message.appended and malformed event data does not throw", async () => {
-  const exporters = makeExporters();
-  const hook = telemetryDevHook(telemetryOptions(), exporters);
-
-  expect(
-    hook.events?.["*"]?.(unsafeEvent("message.appended", "bad-data"), hookContext()),
-  ).toBeUndefined();
-  await flush();
-  expect(exporters.logs.getFinishedLogRecords()).toHaveLength(0);
-
-  expect(hook.events?.["*"]?.(unsafeEvent("turn.failed", null), hookContext())).toBeUndefined();
-  await flush();
-  expect(onlyLog(exporters).body).toBe("Turn failed: ");
-});
-
-test("hook swallows event processing errors even when onError throws", async () => {
-  const exporters = makeExporters();
-  const thrown = new Error("event data failed");
-
-  const onError = vi.fn(() => {
-    throw new Error("onError failed");
-  });
-
   const hook = telemetryDevHook(telemetryOptions({ onError }), exporters);
 
-  const brokenEvent = {
-    get data() {
-      throw thrown;
-    },
-    meta: { at: "2026-01-02T03:04:05.000Z" },
-    type: "turn.failed",
-  } as never;
+  for (const { session, ...event } of events) {
+    await hook.events["*"]?.(event as never, hookContext(session));
+  }
 
-  await hook.events?.["*"]?.(brokenEvent, hookContext());
   await flush();
 
-  expect(onError).toHaveBeenCalledWith(thrown);
-  expect(exporters.logs.getFinishedLogRecords()).toHaveLength(0);
+  return exporters.logs.getFinishedLogRecords().map((record) => ({
+    body: record.body,
+    eventName: record.eventName,
+    severity: record.severityText,
+    attributes: record.attributes,
+  }));
+}
+
+test("hook logs failures with their codes and names the tool or subagent that failed", async () => {
+  const scope = { runId: "run_0", turnId: "turn_3" };
+
+  const logs = await hookLogs([
+    {
+      type: "call.requested",
+      scope,
+      data: {
+        callId: "call-1",
+        capability: { kind: "tool", name: "lookup" },
+        owner: { runId: "run_0" },
+      },
+    },
+    // Call ids come from the model and repeat across sessions.
+    {
+      type: "call.requested",
+      session: "session-other",
+      scope,
+      data: {
+        callId: "call-1",
+        capability: { kind: "tool", name: "delete_file" },
+        owner: { runId: "run_0" },
+      },
+    },
+    {
+      type: "call.requested",
+      scope,
+      data: {
+        callId: "call-2",
+        capability: { kind: "agent", name: "researcher" },
+        owner: { runId: "run_0" },
+      },
+    },
+    { type: "call.settled", scope, data: { callId: "call-0", outcome: "completed" } },
+    {
+      type: "call.settled",
+      scope,
+      data: { callId: "call-1", outcome: "failed", error: { code: "TOOL_ERROR", message: "boom" } },
+    },
+    {
+      type: "call.settled",
+      scope,
+      data: { callId: "call-2", outcome: "rejected", reason: "declined" },
+    },
+    {
+      type: "context.settled",
+      data: {
+        changeId: "change_1",
+        kind: "compaction",
+        outcome: "failed",
+        error: { code: "COMPACTION_FAILED", message: "summary too long" },
+      },
+    },
+    {
+      type: "turn.settled",
+      scope: { turnId: "turn_3" },
+      data: {
+        turnId: "turn_3",
+        outcome: "failed",
+        error: { code: "MODEL_CALL_FAILED", message: "provider down", id: "err_1" },
+      },
+    },
+  ]);
+
+  expect(logs).toEqual([
+    {
+      body: "Tool failed: boom",
+      eventName: "call.settled",
+      severity: "ERROR",
+      attributes: expect.objectContaining({
+        "gen_ai.conversation.id": "session-log",
+        "gen_ai.agent.name": "support-agent",
+        "eve.turn.id": "turn_3",
+        "eve.run.id": "run_0",
+        "gen_ai.tool.call.id": "call-1",
+        "gen_ai.tool.name": "lookup",
+        "eve.call.outcome": "failed",
+        "error.code": "TOOL_ERROR",
+      }),
+    },
+    {
+      body: "Subagent rejected: declined",
+      eventName: "call.settled",
+      severity: "WARN",
+      attributes: expect.objectContaining({
+        "gen_ai.tool.name": "eve:subagent:researcher",
+        "eve.subagent.name": "researcher",
+      }),
+    },
+    {
+      body: "Context compaction failed: summary too long",
+      eventName: "context.settled",
+      severity: "ERROR",
+      attributes: expect.objectContaining({ "error.code": "COMPACTION_FAILED" }),
+    },
+    {
+      body: "Turn failed: provider down",
+      eventName: "turn.settled",
+      severity: "ERROR",
+      attributes: expect.objectContaining({
+        "error.code": "MODEL_CALL_FAILED",
+        "eve.error.id": "err_1",
+      }),
+    },
+  ]);
 });
 
-test("wrapped eve client streams a successful turn and records usage on the turn span", async () => {
-  const exporters = makeExporters();
-  stubFetchSequence([
-    jsonResponse({ sessionId: "session-1" }),
-    ndjsonResponse([
-      event("turn.started", {
-        sequence: 0,
-        turnId: "turn-success",
-        trace: {
-          traceId: "1382eccf84291f6161a535bdd642e06c",
-          spanId: "0123456789abcdef",
-          traceFlags: 1,
+test("hook logs usage and input requests but never message, tool, or reply content", async () => {
+  const scope = { runId: "run_0", turnId: "turn_3" };
+
+  const logs = await hookLogs([
+    {
+      type: "delivery.consumed",
+      scope: { turnId: "turn_3" },
+      data: {
+        deliveryId: "d1",
+        turnId: "turn_3",
+        parts: [{ kind: "text", text: "my card is 4111 1111" }],
+      },
+    },
+    {
+      type: "call.requested",
+      scope,
+      data: {
+        callId: "call-1",
+        capability: { kind: "tool", name: "charge" },
+        input: { card: "4111 1111" },
+        owner: { runId: "run_0" },
+      },
+    },
+    {
+      type: "interaction.opened",
+      scope: { turnId: "turn_3" },
+      data: {
+        interactionId: "i1",
+        subject: { callId: "call-1" },
+        request: { kind: "approval", prompt: "Charge 4111 1111?" },
+      },
+    },
+    {
+      type: "interaction.settled",
+      scope: { turnId: "turn_3" },
+      data: { interactionId: "i1", outcome: "declined", response: { note: "4111 1111" } },
+    },
+    {
+      type: "content.completed",
+      scope,
+      data: { kind: "text", partId: "p1", phase: "reply", value: "charged 4111 1111" },
+    },
+    {
+      type: "usage.recorded",
+      scope,
+      data: {
+        kind: "model",
+        usage: { inputTokens: 11, outputTokens: 7, cacheReadTokens: 2, cacheWriteTokens: 3 },
+      },
+    },
+  ]);
+
+  expect(logs.map(({ body, severity }) => [body, severity])).toEqual([
+    ["Message received", "DEBUG"],
+    ["Input requested (approval)", "INFO"],
+    ["Input declined (approval)", "WARN"],
+    ["Usage recorded (model): 11 in / 7 out tokens", "INFO"],
+  ]);
+  expect(logs.at(-1)?.attributes).toEqual(
+    expect.objectContaining({
+      "gen_ai.usage.input_tokens": 11,
+      "gen_ai.usage.output_tokens": 7,
+      "eve.usage.cache_read_tokens": 2,
+      "eve.usage.cache_write_tokens": 3,
+    }),
+  );
+  expect(JSON.stringify(logs)).not.toContain("4111");
+});
+
+test("hook swallows its own failures even when onError throws", async () => {
+  const errors: string[] = [];
+
+  const logs = await hookLogs(
+    [{ type: "turn.paused", scope: { turnId: "turn_3" }, data: null } as never],
+    (error) => {
+      errors.push(error.message);
+      throw new Error("onError must not escape");
+    },
+  );
+
+  expect(logs).toEqual([]);
+  expect(errors).toHaveLength(1);
+});
+
+const SESSION = "wrun_test";
+
+type Line = { at: string; facts: SessionEvent[] } | { progress: SessionEvent };
+
+const commit = (...facts: SessionEvent[]): Line => ({ at: "2026-12-07T19:33:42.212Z", facts });
+
+function turnLines(
+  deliveryId: string,
+  turnId: string,
+  ending: readonly Line[],
+  middle: readonly Line[] = [],
+): Line[] {
+  return [
+    commit({
+      type: "delivery.admitted",
+      data: { deliveryId, principal: { id: "alice", type: "user" } },
+    }),
+    commit(
+      {
+        type: "turn.started",
+        scope: { turnId },
+        data: { turnId, cause: { deliveryId }, follows: null },
+      },
+      {
+        type: "delivery.consumed",
+        scope: { turnId },
+        data: { deliveryId, turnId, parts: [{ kind: "text", text: "hi" }] },
+      },
+    ),
+    ...middle,
+    ...ending,
+  ];
+}
+
+function settled(
+  deliveryId: string,
+  turnId: string,
+  turn: Record<string, unknown>,
+  delivery: string,
+): Line[] {
+  return [
+    commit(
+      { type: "turn.settled", scope: { turnId }, data: { turnId, ...turn } } as never,
+      { type: "delivery.settled", data: { deliveryId, outcome: delivery, turnId } } as never,
+    ),
+  ];
+}
+
+const content = (runId: string, text: string, phase: string, finishReason = "stop"): Line[] => [
+  {
+    progress: {
+      type: "content.delta",
+      scope: { runId },
+      data: { partId: `${runId}.0`, kind: "text", delta: text },
+    },
+  },
+  commit({
+    type: "content.completed",
+    scope: { runId },
+    data: { kind: "text", partId: `${runId}.0`, phase, runId, value: text },
+  }),
+  commit(
+    {
+      type: "model.settled",
+      scope: { runId },
+      data: { runId, outcome: "completed", finishReason },
+    },
+    {
+      type: "usage.recorded",
+      scope: { runId },
+      data: {
+        kind: "model",
+        owner: { runId },
+        usage: {
+          inputTokens: 120,
+          outputTokens: 30,
+          cacheReadTokens: 20,
+          cacheWriteTokens: 0,
+          costUsd: 0.01,
         },
-      }),
-      ...successfulTurnEvents(),
-    ]),
-  ]);
-  const client = wrapClient(exporters);
+      },
+    },
+  ),
+];
 
-  const { response } = await client.sessions.create({ message: "hello" });
-  const seen: string[] = [];
+/**
+ * A fake eve server: POSTs accept the next delivery, and stream reads serve the session's
+ * stored lines from the requested index, as eve 1.9's HTTP channel does.
+ */
+function stubEve(
+  deliveries: ReadonlyArray<{ id: string; lines: readonly Line[] }>,
+  postStatus = 202,
+  /** When set, stream reads need this authorization header. */
+  authorize?: string,
+  /** How each stream read ends: a lease end makes the reader reconnect, an end stops it. */
+  streamEnd: "stream.lease-ended" | "stream.ended" = "stream.lease-ended",
+) {
+  const stored: Line[] = [
+    commit({ type: "session.started", data: { runtime: { agentId: "a", eveVersion: "1.9.0" } } }),
+  ];
+  const queue = [...deliveries];
+  const posts: unknown[] = [];
+  const reads: Array<{ startIndex: number; authorization: string | null }> = [];
 
-  for await (const item of response) seen.push(item.type);
-  await flush();
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      const url = new URL(requestUrl(input));
 
-  expect(seen).toEqual([
-    "turn.started",
-    "step.completed",
-    "step.completed",
-    "message.completed",
-    "result.completed",
-    "session.completed",
-  ]);
-  const span = onlySpan(exporters);
-  expect(span.name).toBe("invoke_agent");
-  expect(span.attributes).toMatchObject({
-    "td.eve.turn_root": "1382eccf84291f6161a535bdd642e06c/0123456789abcdef",
-    "eve.turn.id": "turn-success",
-    "gen_ai.agent.name": "wrapped-agent",
-    "gen_ai.conversation.id": "session-1",
-    "gen_ai.input.messages": "hello",
-    "gen_ai.operation.name": "invoke_agent",
-    "gen_ai.output.messages": JSON.stringify({ ok: true }),
-    "gen_ai.response.finish_reasons": ["stop"],
-    "gen_ai.usage.cache_creation.input_tokens": 3,
-    "gen_ai.usage.cache_read.input_tokens": 2,
-    "gen_ai.usage.input_tokens": 11,
-    "gen_ai.usage.output_tokens": 13,
-    "gen_ai.usage.cost": 0.03,
+      if (init?.method === "POST") {
+        posts.push(typeof init.body === "string" ? JSON.parse(init.body) : null);
+
+        if (postStatus >= 400) return new Response("unavailable", { status: postStatus });
+        const next = queue.shift();
+
+        if (!next) throw new Error("unexpected POST");
+        stored.push(...next.lines);
+
+        return Response.json(
+          { ok: true, sessionId: SESSION, deliveryId: next.id },
+          { status: 202, headers: { "x-eve-session-id": SESSION } },
+        );
+      }
+
+      const start = Number(url.searchParams.get("startIndex") ?? 0);
+      const authorization = new Headers(init?.headers).get("authorization");
+      reads.push({ startIndex: start, authorization });
+
+      if (authorize && authorization !== authorize) {
+        return new Response("unauthorized", { status: 401 });
+      }
+
+      const body = stored
+        .slice(start)
+        .map((line) => `${JSON.stringify(line)}\n`)
+        .join("");
+
+      return new Response(`${body}${JSON.stringify({ $eve: streamEnd })}\n`, {
+        headers: {
+          "content-type": "application/x-ndjson; charset=utf-8",
+          "x-eve-session-id": SESSION,
+          "x-eve-stream-format": "ndjson",
+          "x-eve-stream-version": "27",
+        },
+      });
+    }),
+  );
+
+  return { posts, reads };
+}
+
+function wrapClient(exporters: Exporters) {
+  return wrapEveClient(
+    new Client({ baseUrl: "https://eve.test" }),
+    telemetryOptions({ apiKey: "td_live_test", agentName: "wrapped-agent" }),
+    exporters,
+  );
+}
+
+async function finishedSpans(exporters: Exporters, count: number): Promise<ReadableSpan[]> {
+  await vi.waitFor(async () => {
+    await flush();
+    expect(exporters.spans.getFinishedSpans()).toHaveLength(count);
   });
+
+  return exporters.spans.getFinishedSpans();
+}
+
+test("wrapped client traces a turn from its input to its reply, without usage", async () => {
+  stubEve([
+    {
+      id: "d1",
+      lines: turnLines(
+        "d1",
+        "turn_0",
+        settled("d1", "turn_0", { outcome: "completed", reply: ["run_1.0", "run_2.0"] }, "handled"),
+        [
+          ...content("run_0", "Checking.", "narration", "tool-calls"),
+          ...content("run_1", "It is sunny.", "reply", "tool-calls"),
+          ...content("run_2", "Take a hat.", "reply"),
+        ],
+      ),
+    },
+  ]);
+  const exporters = makeExporters();
+
+  const { delivery } = await wrapClient(exporters).sessions.create({ message: "Weather?" });
+
+  // The caller's own read is unaffected by the wrapper's.
+  await expect(delivery.result()).resolves.toMatchObject({ reply: "It is sunny.\nTake a hat." });
+
+  const [span] = await finishedSpans(exporters, 1);
+
+  expect(span!.name).toBe("invoke_agent");
+  expect(span!.status.code).not.toBe(SpanStatusCode.ERROR);
+  expect(span!.attributes).toEqual(
+    expect.objectContaining({
+      "gen_ai.operation.name": "invoke_agent",
+      "gen_ai.agent.name": "wrapped-agent",
+      "gen_ai.conversation.id": SESSION,
+      "gen_ai.input.messages": "Weather?",
+      "gen_ai.output.messages": "It is sunny.\nTake a hat.",
+      "gen_ai.response.finish_reasons": ["stop"],
+      "eve.delivery.id": "d1",
+      "eve.delivery.outcome": "handled",
+      "eve.turn.id": "turn_0",
+    }),
+  );
+  expect(span!.attributes["gen_ai.response.time_to_first_chunk"]).toEqual(expect.any(Number));
+  // The server's spans count each call; eve 1.x never puts them in the caller's trace.
+  expect(
+    Object.keys(span!.attributes).filter((key) => key.includes("usage") || key.includes("cost")),
+  ).toEqual([]);
+});
+
+test("wrapped client traces each turn of an idle-created session, and respond() answers", async () => {
+  const waiting = commit(
+    {
+      type: "interaction.opened",
+      scope: { turnId: "turn_0" },
+      data: {
+        interactionId: "i1",
+        subject: { turnId: "turn_0" },
+        request: { kind: "approval", prompt: "ok?" },
+      },
+    },
+    {
+      type: "turn.paused",
+      scope: { turnId: "turn_0" },
+      data: { turnId: "turn_0", awaiting: [{ interactionId: "i1" }] },
+    },
+    {
+      type: "delivery.settled",
+      data: { deliveryId: "d1", outcome: "awaiting-input", turnId: "turn_0" },
+    },
+  );
+  const { posts } = stubEve([
+    { id: "d0", lines: [] },
+    { id: "d1", lines: turnLines("d1", "turn_0", [waiting]) },
+    {
+      id: "d2",
+      lines: turnLines(
+        "d2",
+        "turn_1",
+        settled("d2", "turn_1", { outcome: "completed" }, "handled"),
+      ),
+    },
+  ]);
+  const exporters = makeExporters();
+
+  const { session } = await wrapClient(exporters).sessions.create();
+  await session.send("Delete the file");
+  await finishedSpans(exporters, 1);
+  // The wrapper reads through a handle of its own, so the caller's stored cursor stays put.
+  expect(session.state.streamIndex).toBe(0);
+  await session.respond([{ interactionId: "i1", optionId: "approve" }] as never);
+  const spans = await finishedSpans(exporters, 2);
+
+  expect(posts).toEqual([
+    null,
+    { message: "Delete the file" },
+    { answers: [{ interactionId: "i1", optionId: "approve" }] },
+  ]);
+  expect(spans.map((span) => span.attributes["eve.delivery.outcome"])).toEqual([
+    "awaiting-input",
+    "handled",
+  ]);
+  expect(spans[0]!.status.code).not.toBe(SpanStatusCode.ERROR);
+  expect(spans[0]!.events.map((event) => event.name)).toEqual(["input.requested"]);
+  expect(spans[1]!.attributes["gen_ai.input.messages"]).toContain("approve");
+});
+
+test.each<{ name: string; lines: Line[]; code: string | undefined; finishReason: string }>([
+  {
+    name: "a failed turn, by the turn's error code",
+    lines: turnLines(
+      "d1",
+      "turn_0",
+      settled(
+        "d1",
+        "turn_0",
+        { outcome: "failed", error: { code: "MODEL_CALL_FAILED", message: "provider down" } },
+        "failed",
+      ),
+    ),
+    code: "MODEL_CALL_FAILED",
+    finishReason: "error",
+  },
+  {
+    name: "a refused delivery",
+    lines: turnLines("d1", "turn_0", [
+      commit({
+        type: "delivery.settled",
+        data: { deliveryId: "d1", outcome: "refused", reason: "busy" },
+      }),
+    ]),
+    code: "delivery_refused",
+    finishReason: "error",
+  },
+  {
+    name: "a failed session, by the session's error code",
+    lines: turnLines("d1", "turn_0", [
+      commit(
+        {
+          type: "turn.settled",
+          scope: { turnId: "turn_0" },
+          data: { turnId: "turn_0", outcome: "cancelled" },
+        },
+        {
+          type: "delivery.settled",
+          data: { deliveryId: "d1", outcome: "handled", turnId: "turn_0" },
+        },
+        {
+          type: "session.ended",
+          data: {
+            outcome: "failed",
+            cause: { turnId: "turn_0" },
+            error: { code: "SESSION_CRASHED", message: "worker lost" },
+          },
+        } as never,
+      ),
+    ]),
+    code: "SESSION_CRASHED",
+    finishReason: "error",
+  },
+  {
+    name: "a message a failed session cut before any turn took it, by the session's error code",
+    lines: [
+      commit({
+        type: "delivery.admitted",
+        data: { deliveryId: "d1", principal: { id: "alice", type: "user" } },
+      }),
+      commit(
+        {
+          type: "delivery.settled",
+          data: { deliveryId: "d1", outcome: "failed", reason: "session-ended" },
+        },
+        {
+          type: "session.ended",
+          data: { outcome: "failed", error: { code: "MODEL_ERROR", message: "boom" } },
+        } as never,
+      ),
+    ],
+    code: "MODEL_ERROR",
+    finishReason: "error",
+  },
+  {
+    name: "a cancelled turn",
+    lines: turnLines("d1", "turn_0", settled("d1", "turn_0", { outcome: "cancelled" }, "handled")),
+    code: undefined,
+    finishReason: "cancelled",
+  },
+])("wrapped client marks $name as an error", async ({ lines, code, finishReason }) => {
+  stubEve([{ id: "d1", lines }]);
+  const exporters = makeExporters();
+
+  await wrapClient(exporters).sessions.create({ message: "hi" });
+  const [span] = await finishedSpans(exporters, 1);
+
+  expect(span!.status.code).toBe(SpanStatusCode.ERROR);
+  expect(span!.attributes["error.code"]).toBe(code);
+  expect(span!.attributes["gen_ai.response.finish_reasons"]).toEqual([finishReason]);
+});
+
+test("wrapped client keeps another turn's events off its span", async () => {
+  const other = { turnId: "turn_other" };
+  // Queued behind turn_other: admitted while it still streams, consumed once it settles.
+  const [admitted, consumed] = turnLines("d1", "turn_0", []);
+
+  stubEve([
+    {
+      id: "d1",
+      lines: [
+        admitted!,
+        {
+          progress: {
+            type: "content.delta",
+            scope: { runId: "run_x" },
+            data: { partId: "run_x.0", kind: "text", delta: "earlier" },
+          },
+        },
+        commit(
+          {
+            type: "model.settled",
+            scope: { runId: "run_x" },
+            data: { runId: "run_x", outcome: "completed", finishReason: "length" },
+          },
+          {
+            type: "child.opened",
+            scope: { runId: "run_x" },
+            data: { name: "researcher", owner: { callId: "c" }, sessionId: "child", stream: {} },
+          } as never,
+          {
+            type: "turn.settled",
+            scope: other,
+            data: {
+              turnId: "turn_other",
+              outcome: "failed",
+              error: { code: "OTHER", message: "x" },
+            },
+          },
+        ),
+        consumed!,
+        // This turn's model call has no settlement, so a leaked finish reason would show.
+        ...content("run_0", "Done.", "reply").slice(0, 2),
+        ...settled("d1", "turn_0", { outcome: "completed", reply: ["run_0.0"] }, "handled"),
+      ],
+    },
+  ]);
+  const exporters = makeExporters();
+
+  await wrapClient(exporters).sessions.create({ message: "hi" });
+  const [span] = await finishedSpans(exporters, 1);
+
+  expect(span!.status.code).not.toBe(SpanStatusCode.ERROR);
+  expect(span!.events).toEqual([]);
+  expect(span!.attributes["gen_ai.response.finish_reasons"]).toBeUndefined();
+  expect(span!.attributes["gen_ai.output.messages"]).toBe("Done.");
+});
+
+test("wrapped client records a turn's structured result as its output", async () => {
+  stubEve([
+    {
+      id: "d1",
+      lines: turnLines(
+        "d1",
+        "turn_0",
+        settled("d1", "turn_0", { outcome: "completed", reply: ["run_0.0", "run_0.1"] }, "handled"),
+        [
+          ...content("run_0", "Here it is.", "reply"),
+          commit({
+            type: "content.completed",
+            scope: { runId: "run_0" },
+            data: {
+              kind: "result",
+              partId: "run_0.1",
+              phase: "reply",
+              runId: "run_0",
+              value: { answer: 42 },
+            },
+          }),
+        ],
+      ),
+    },
+  ]);
+  const exporters = makeExporters();
+
+  await wrapClient(exporters).sessions.create({ message: "hi" });
+  const [span] = await finishedSpans(exporters, 1);
+
+  expect(span!.attributes["gen_ai.output.messages"]).toBe(JSON.stringify({ answer: 42 }));
+});
+
+test("wrapped client does not read the session when telemetry has no API key", async () => {
+  vi.stubEnv("TELEMETRY_DEV_API_KEY", "");
+  stubEve([
+    {
+      id: "d1",
+      lines: turnLines(
+        "d1",
+        "turn_0",
+        settled("d1", "turn_0", { outcome: "completed" }, "handled"),
+      ),
+    },
+  ]);
+  const client = wrapEveClient(new Client({ baseUrl: "https://eve.test" }), telemetryOptions());
+
+  await client.sessions.create({ message: "hi" });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+
+  expect(vi.mocked(fetch).mock.calls.map(([, init]) => init?.method ?? "GET")).toEqual(["POST"]);
+});
+
+test("wrapped client reads a turn with the request's own headers", async () => {
+  const { reads } = stubEve(
+    [
+      {
+        id: "d1",
+        lines: turnLines(
+          "d1",
+          "turn_0",
+          settled("d1", "turn_0", { outcome: "completed", reply: ["run_0.0"] }, "handled"),
+          content("run_0", "Hello.", "reply"),
+        ),
+      },
+    ],
+    202,
+    "Bearer user-token",
+  );
+  const exporters = makeExporters();
+
+  await wrapClient(exporters).sessions.create({
+    message: "hi",
+    headers: { authorization: "Bearer user-token" },
+  });
+  const [span] = await finishedSpans(exporters, 1);
+
+  expect(span!.status.code).not.toBe(SpanStatusCode.ERROR);
+  expect(span!.attributes["gen_ai.output.messages"]).toBe("Hello.");
+  expect(reads.map((read) => read.authorization)).toEqual(["Bearer user-token"]);
+});
+
+test("wrapped client starts each turn's read where its last read of the session stopped", async () => {
+  const { reads } = stubEve([
+    {
+      id: "d1",
+      lines: turnLines(
+        "d1",
+        "turn_0",
+        settled("d1", "turn_0", { outcome: "completed" }, "handled"),
+      ),
+    },
+    {
+      id: "d2",
+      lines: turnLines(
+        "d2",
+        "turn_1",
+        settled("d2", "turn_1", { outcome: "completed" }, "handled"),
+      ),
+    },
+  ]);
+  const exporters = makeExporters();
+
+  // The caller never reads, so its own cursor stays at the start of the session.
+  const { session } = await wrapClient(exporters).sessions.create({ message: "first" });
+  await finishedSpans(exporters, 1);
+  await session.send("second");
+  await finishedSpans(exporters, 2);
+
+  // The wrapper reads the first turn from 0, eve opens its own early stream for send() at the
+  // caller's cursor (0), and the wrapper reads the second turn after session.started and the
+  // first turn's three lines.
+  expect(reads.map((read) => read.startIndex)).toEqual([0, 0, 4]);
+  expect(session.state.streamIndex).toBe(0);
+});
+
+test("wrapped client traces the turns eve's SessionStore sends after the first", async () => {
+  const { posts } = stubEve([
+    {
+      id: "d1",
+      lines: turnLines(
+        "d1",
+        "turn_0",
+        settled("d1", "turn_0", { outcome: "completed" }, "handled"),
+      ),
+    },
+    {
+      id: "d2",
+      lines: turnLines(
+        "d2",
+        "turn_1",
+        settled("d2", "turn_1", { outcome: "completed" }, "handled"),
+      ),
+    },
+  ]);
+  const exporters = makeExporters();
+  const store = new SessionStore({ client: wrapClient(exporters) });
+
+  await store.send({ message: "first" });
+  await finishedSpans(exporters, 1);
+  await store.send({ message: "second" });
+  const spans = await finishedSpans(exporters, 2);
+
+  expect(posts).toHaveLength(2);
+  expect(spans.map((span) => span.attributes["eve.delivery.id"])).toEqual(["d1", "d2"]);
 });
 
 test.each([
-  { name: "missing later cost", costs: [0.01, undefined], expected: undefined },
-  { name: "missing earlier cost", costs: [undefined, 0.02], expected: undefined },
-  { name: "all known costs", costs: [0.01, 0.02], expected: 0.03 },
-  { name: "known zero costs", costs: [0, 0], expected: 0 },
-  { name: "null cost", costs: [0.01, null], expected: undefined },
-  { name: "string cost", costs: [0.01, "0.02"], expected: undefined },
-  { name: "negative cost", costs: [0.01, -0.02], expected: undefined },
   {
-    name: "overflowing total",
-    costs: [Number.MAX_VALUE, Number.MAX_VALUE],
-    expected: undefined,
+    name: "a stream that ends before the delivery settles",
+    stub: () =>
+      stubEve([{ id: "d1", lines: turnLines("d1", "turn_0", []) }], 202, undefined, "stream.ended"),
+    code: "stream_incomplete",
   },
-])("wrapped eve client publishes only complete cost totals: $name", async ({ costs, expected }) => {
-  const exporters = makeExporters();
-  stubFetchSequence([
-    jsonResponse({ sessionId: "session-cost" }),
-    ndjsonResponse([
-      unsafeEvent("step.completed", {
-        finishReason: "tool-calls",
-        sequence: 1,
-        stepIndex: 0,
-        turnId: "turn-cost",
-        usage: { costUsd: costs[0], inputTokens: 10, outputTokens: 5 },
-      }),
-      unsafeEvent("step.completed", {
-        finishReason: "stop",
-        sequence: 2,
-        stepIndex: 1,
-        turnId: "turn-cost",
-        usage: { costUsd: costs[1], inputTokens: 20, outputTokens: 10 },
-      }),
-      event("session.completed"),
-    ]),
-  ]);
-  const client = wrapClient(exporters);
-  await (await client.sessions.create({ message: "calculate cost" })).response.result();
-  await flush();
-
-  const span = onlySpan(exporters);
-  expect(span.attributes["gen_ai.usage.input_tokens"]).toBe(30);
-  expect(span.attributes["gen_ai.usage.output_tokens"]).toBe(15);
-  expect(span.attributes["gen_ai.usage.cost"]).toBe(expected);
-});
-
-test("wrapped eve client puts every turn of one session in the session trace", async () => {
-  const exporters = makeExporters();
-
-  const responses = [
-    jsonResponse({ sessionId: "session-1" }),
-    ndjsonResponse(successfulTurnEvents()),
-    jsonResponse({ sessionId: "session-1" }),
-    ndjsonResponse(successfulTurnEvents()),
-  ];
-
-  // Each request takes a minute on a frozen clock: a span that started when its
-  // POST resolved would start a minute after its turn was sent.
-  vi.useFakeTimers({ now: Date.parse("2026-01-02T03:04:05.000Z"), toFake: ["Date"] });
-  vi.stubGlobal(
-    "fetch",
-    vi.fn(async () => {
-      vi.setSystemTime(Date.now() + 60_000);
-
-      return responses.shift()!;
-    }),
-  );
-  const client = wrapClient(exporters);
-
-  const sentAt = [Date.now()];
-  const { response, session } = await client.sessions.create({ message: "first" });
-  await response.result();
-  sentAt.push(Date.now());
-  await (await session.send("second")).result();
-  await flush();
-
-  // sha256("td_live_test\0session-1"): trace id = digest[0:16], session parent = digest[16:24]
-  const expected = { traceId: "1382eccf84291f6161a535bdd642e06c", spanId: "da259c4698ed3d9f" };
-  const spans = exporters.spans.getFinishedSpans();
-  expect(spans.map((s) => s.name)).toEqual(["invoke_agent", "invoke_agent"]);
-  const ms = ([sec, nano]: [number, number]) => sec * 1000 + nano / 1e6;
-
-  for (const span of spans) {
-    expect(span.spanContext().traceId).toBe(expected.traceId);
-    expect(span.parentSpanContext?.spanId).toBe(expected.spanId);
-    expect(span.attributes["gen_ai.conversation.id"]).toBe("session-1");
-  }
-
-  expect(spans.map((span) => ms(span.startTime))).toEqual(sentAt);
-});
-
-test("wrapped eve client marks streams without terminal events as errored spans", async () => {
-  const exporters = makeExporters();
-  stubFetchSequence([
-    jsonResponse({ sessionId: "session-incomplete" }),
-    ndjsonResponse([
-      event("message.completed", {
-        finishReason: "stop",
-        message: "partial answer",
-        sequence: 1,
-        stepIndex: 0,
-        turnId: "turn-incomplete",
-      }),
-    ]),
-  ]);
-  const client = wrapClient(exporters);
-
-  const result = await (
-    await client.sessions.create({
-      message: "hello",
-      streamReconnectPolicy: { reconnect: false },
-    })
-  ).response.result();
-
-  await flush();
-
-  expect(result.status).toBe("completed");
-  const span = onlySpan(exporters);
-  expect(span.status.code).toBe(SpanStatusCode.ERROR);
-  expect(span.attributes["error.type"]).toBe("stream_incomplete");
-  expect(span.attributes["gen_ai.response.finish_reasons"]).toEqual(["error"]);
-});
-
-test("wrapped eve client result() aggregates output, message, input requests, and status", async () => {
-  const exporters = makeExporters();
-
-  const inputRequest = {
-    action: { callId: "call-approval", input: {}, kind: "tool-call" as const, toolName: "approve" },
-    kind: "tool-approval" as const,
-    prompt: "Approve?",
-    requestId: "approval-1",
-  };
-
-  stubFetchSequence([
-    jsonResponse({ sessionId: "session-2" }),
-    ndjsonResponse([
-      event("input.requested", {
-        requests: [inputRequest],
-        sequence: 1,
-        stepIndex: 0,
-        turnId: "turn-waiting",
-      }),
-      event("message.completed", {
-        finishReason: "stop",
-        message: "needs approval",
-        sequence: 2,
-        stepIndex: 0,
-        turnId: "turn-waiting",
-      }),
-      event("result.completed", {
-        result: { needsApproval: true },
-        sequence: 3,
-        stepIndex: 0,
-        turnId: "turn-waiting",
-      }),
-      event("session.waiting", { continuationToken: "cont-2", wait: "next-user-message" }),
-    ]),
-  ]);
-  const client = wrapClient(exporters);
-
-  const result = await (
-    await client.sessions.create({ message: "approve this" })
-  ).response.result();
-
-  await flush();
-
-  expect(result).toMatchObject({
-    data: { needsApproval: true },
-    inputRequests: [inputRequest],
-    message: "needs approval",
-    sessionId: "session-2",
-    status: "waiting",
-  });
-  expect(result.events.map((item: MessageStreamEvent) => item.type)).toEqual([
-    "input.requested",
-    "message.completed",
-    "result.completed",
-    "session.waiting",
-  ]);
-  expect(onlySpan(exporters).events.map((item) => item.name)).toEqual(["input.requested"]);
-});
-
-test("wrapped eve client marks turn.failed streams as errored spans", async () => {
-  const exporters = makeExporters();
-  stubFetchSequence([
-    jsonResponse({ sessionId: "session-3" }),
-    ndjsonResponse([
-      event("turn.failed", {
-        code: "TURN_FAILED",
-        details: { reason: "bad" },
-        message: "turn broke",
-        sequence: 1,
-        turnId: "turn-broken",
-      }),
-      event("session.failed", {
-        code: "SESSION_FAILED",
-        message: "session broke",
-        sessionId: "session-3",
-      }),
-    ]),
-  ]);
-  const client = wrapClient(exporters);
-
-  const result = await (await client.sessions.create({ message: "break" })).response.result();
-  await flush();
-
-  expect(result.status).toBe("failed");
-  const span = onlySpan(exporters);
-  expect(span.status.code).toBe(SpanStatusCode.ERROR);
-  expect(span.attributes["error.code"]).toBe("TURN_FAILED");
-  expect(span.attributes["error.type"]).toBe("TURN_FAILED");
-  expect(span.attributes["gen_ai.response.finish_reasons"]).toEqual(["error"]);
-});
-
-test("wrapped eve client marks turn.cancelled streams as cancelled spans", async () => {
-  const exporters = makeExporters();
-  stubFetchSequence([
-    jsonResponse({ sessionId: "session-cancelled" }),
-    ndjsonResponse([
-      event("turn.cancelled", { sequence: 1, turnId: "turn-cancelled" }),
-      event("session.waiting", { continuationToken: "cont", wait: "next-user-message" }),
-    ]),
-  ]);
-  const client = wrapClient(exporters);
-
-  const result = await (await client.sessions.create({ message: "cancel" })).response.result();
-  await flush();
-
-  expect(result.status).toBe("waiting");
-  const span = onlySpan(exporters);
-  expect(span.status.code).toBe(SpanStatusCode.ERROR);
-  expect(span.attributes["error.type"]).toBe("cancelled");
-  expect(span.attributes["gen_ai.response.finish_reasons"]).toEqual(["cancelled"]);
-});
-
-test("wrapped eve client marks aborted streams as cancelled spans", async () => {
-  const exporters = makeExporters();
-  const controller = new AbortController();
-  const requests: Array<Parameters<typeof fetch>> = [];
-  vi.stubGlobal(
-    "fetch",
-    vi.fn(async (...args: Parameters<typeof fetch>) => {
-      requests.push(args);
-
-      if (requests.length === 1) return jsonResponse({ sessionId: "session-4" });
-      controller.abort();
-      const abortError = new DOMException("The operation was aborted.", "AbortError");
-
-      return new Response(
-        new ReadableStream<Uint8Array>({
-          start(streamController) {
-            streamController.error(abortError);
+  {
+    name: "a read the server rejects",
+    stub: () =>
+      stubEve(
+        [
+          {
+            id: "d1",
+            lines: turnLines(
+              "d1",
+              "turn_0",
+              settled("d1", "turn_0", { outcome: "completed" }, "handled"),
+            ),
           },
-        }),
-        { headers: { "content-type": "application/x-ndjson; charset=utf-8" } },
-      );
-    }),
-  );
-  const client = wrapClient(exporters);
-
-  const result = await (
-    await client.sessions.create({ message: "cancel", signal: controller.signal })
-  ).response.result();
-
-  expect(result.events).toEqual([]);
-  await flush();
-
-  const span = onlySpan(exporters);
-  expect(span.status.code).toBe(SpanStatusCode.ERROR);
-  expect(span.attributes["error.type"]).toBe("cancelled");
-  expect(span.attributes["gen_ai.response.finish_reasons"]).toEqual(["cancelled"]);
-});
-
-test.each(["create", "send", "respond"] as const)(
-  "wrapped eve client closes an unconsumed %s span when its signal aborts",
-  async (method) => {
-    const exporters = makeExporters();
-    const controller = new AbortController();
-
-    const inputRequest = {
-      action: { callId: "call-1", input: {}, kind: "tool-call" as const, toolName: "approve" },
-      kind: "tool-approval" as const,
-      prompt: "Approve?",
-      requestId: "approval-1",
-    };
-
-    stubFetchSequence([
-      ...(method === "create" ? [] : [jsonResponse({ sessionId: "session-abort" })]),
-      jsonResponse({ sessionId: "session-abort" }),
-    ]);
-    const client = wrapClient(exporters);
-
-    if (method === "create") {
-      await client.sessions.create({ message: "hello", signal: controller.signal });
-    } else {
-      const session = client.sessions.attach("session-abort");
-
-      if (method === "send") {
-        await session.send("hello", { signal: controller.signal });
-      } else {
-        await session.respond([inputRequest], { signal: controller.signal });
-      }
-    }
-
-    controller.abort();
-    await flush();
-
-    const span = onlySpan(exporters);
-    expect(span.status.code).toBe(SpanStatusCode.ERROR);
-    expect(span.attributes["error.type"]).toBe("cancelled");
-    expect(span.attributes["gen_ai.response.finish_reasons"]).toEqual(["cancelled"]);
+        ],
+        202,
+        "Bearer only-this",
+      ),
+    code: "stream_failed",
   },
-);
-
-test("wrapped eve client closes an unconsumed span for an already aborted signal", async () => {
+])("wrapped client names $name", async ({ stub, code }) => {
+  stub();
   const exporters = makeExporters();
-  const controller = new AbortController();
-  stubFetchSequence([jsonResponse({ sessionId: "session-abort" })]);
-  const client = wrapClient(exporters);
-  controller.abort();
 
-  await client.sessions.create({ message: "hello", signal: controller.signal });
-  await flush();
+  await wrapClient(exporters).sessions.create({ message: "hi" });
+  const [span] = await finishedSpans(exporters, 1);
 
-  const span = onlySpan(exporters);
-  expect(span.status.code).toBe(SpanStatusCode.ERROR);
-  expect(span.attributes["error.type"]).toBe("cancelled");
+  expect(span!.status.code).toBe(SpanStatusCode.ERROR);
+  expect(span!.attributes["error.code"]).toBe(code);
 });
 
-test("wrapped eve client keeps completed streams successful when abort races after terminal event", async () => {
+test("wrapped client records a failed send and rethrows it", async () => {
+  stubEve([], 503);
   const exporters = makeExporters();
-  const controller = new AbortController();
-  const requests: Array<Parameters<typeof fetch>> = [];
+
+  await expect(wrapClient(exporters).sessions.create({ message: "hi" })).rejects.toThrow();
+  const [span] = await finishedSpans(exporters, 1);
+
+  expect(span!.status.code).toBe(SpanStatusCode.ERROR);
+  expect(span!.attributes["gen_ai.input.messages"]).toBe("hi");
+});
+
+test("wrapped client keeps the client's own methods working", async () => {
   vi.stubGlobal(
     "fetch",
-    vi.fn(async (...args: Parameters<typeof fetch>) => {
-      requests.push(args);
-
-      if (requests.length === 1) return jsonResponse({ sessionId: "session-4b" });
-      controller.abort();
-
-      return ndjsonResponse([event("session.completed")]);
-    }),
+    vi.fn(async () => Response.json({ ok: true, status: "ready", workflowId: "w" })),
   );
-  const client = wrapClient(exporters);
+  const client = wrapClient(makeExporters());
 
-  const result = await (
-    await client.sessions.create({ message: "complete despite abort", signal: controller.signal })
-  ).response.result();
-
-  await flush();
-
-  expect(result.status).toBe("completed");
-  const span = onlySpan(exporters);
-  expect(span.status.code).not.toBe(SpanStatusCode.ERROR);
-  expect(span.attributes["error.type"]).toBeUndefined();
-  expect(span.attributes["gen_ai.response.finish_reasons"]).toBeUndefined();
-});
-
-test("wrapped eve client marks an already aborted POST rejection as a cancelled span", async () => {
-  const exporters = makeExporters();
-  const controller = new AbortController();
-  const abortError = new DOMException("The operation was aborted.", "AbortError");
-  vi.stubGlobal(
-    "fetch",
-    vi.fn(async () => {
-      throw abortError;
-    }),
-  );
-  const client = wrapClient(exporters);
-  controller.abort();
-
-  await expect(
-    client.sessions.create({ message: "cancel before post", signal: controller.signal }),
-  ).rejects.toBe(abortError);
-  await flush();
-
-  const span = onlySpan(exporters);
-  expect(span.status.code).toBe(SpanStatusCode.ERROR);
-  expect(span.attributes["error.type"]).toBe("cancelled");
-  expect(span.attributes["gen_ai.response.finish_reasons"]).toEqual(["cancelled"]);
-});
-
-test("wrapped eve client rethrows POST 500 errors and records the failed send", async () => {
-  const exporters = makeExporters();
-  stubFetchSequence([textResponse("server exploded", 500)]);
-  const client = wrapClient(exporters);
-
-  await expect(client.sessions.create({ message: "explode" })).rejects.toMatchObject({
-    body: "server exploded",
-    name: "ClientError",
-    status: 500,
-  });
-  await flush();
-
-  const span = onlySpan(exporters);
-  expect(span.status.code).toBe(SpanStatusCode.ERROR);
-  expect(span.attributes["error.type"]).toBe("ClientError");
-});
-
-test("wrapped eve client binds private-field methods for health and session state", async () => {
-  const exporters = makeExporters();
-
-  const { requests } = stubFetchSequence([
-    jsonResponse({ ok: true, status: "ready", workflowId: "wf-1" }),
-  ]);
-
-  const client = wrapClient(exporters);
-
-  await expect(client.health()).resolves.toEqual({ ok: true, status: "ready", workflowId: "wf-1" });
-  expect(client.sessions.attach("session-9").state).toEqual({
-    sessionId: "session-9",
-    streamIndex: 0,
-  });
-  expect(requests.map(([url]) => requestUrl(url))).toEqual(["https://eve.test/eve/v1/health"]);
+  await expect(client.health()).resolves.toMatchObject({ ok: true });
+  expect(client.sessions.attach("s1").id).toBe("s1");
 });
