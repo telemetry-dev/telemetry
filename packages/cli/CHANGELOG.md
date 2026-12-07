@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.9](https://github.com/telemetry-dev/telemetry/compare/cli-v0.1.8...cli-v0.1.9) (2026-12-07)
+
+
+### Features
+
+* **cli:** list possible issues in findings ([#255](https://github.com/telemetry-dev/telemetry/issues/255)) ([db489f8](https://github.com/telemetry-dev/telemetry/commit/db489f85d8cd5a1af13e86517af6fa3f11a47555))
+
 ## [0.1.8](https://github.com/telemetry-dev/telemetry/compare/cli-v0.1.7...cli-v0.1.8) (2026-11-07)
 
 

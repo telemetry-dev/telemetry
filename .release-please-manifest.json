@@ -21,7 +21,7 @@
   "sdks/python-litellm": "0.2.10",
   "sdks/python-openai": "0.2.9",
   "sdks/python-openrouter": "0.2.8",
-  "packages/cli": "0.1.8",
+  "packages/cli": "0.1.9",
   "actions/experiment": "1.0.3",
   "packages/langchain": "0.1.6",
   "packages/openai-agents": "0.1.5",
