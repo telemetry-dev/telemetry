@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.2.13](https://github.com/telemetry-dev/telemetry/compare/opencode-v0.2.12...opencode-v0.2.13) (2026-12-07)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @telemetry-dev/sdk bumped to 0.2.12
+
 ## [0.2.12](https://github.com/telemetry-dev/telemetry/compare/opencode-v0.2.11...opencode-v0.2.12) (2026-12-06)
 
 

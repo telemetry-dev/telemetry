@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.2.13](https://github.com/telemetry-dev/telemetry/compare/omp-v0.2.12...omp-v0.2.13) (2026-12-07)
+
+
+### Bug Fixes
+
+* **sdk:** leave coding-agent paths out while the project's capture is off ([#254](https://github.com/telemetry-dev/telemetry/issues/254)) ([1077ffe](https://github.com/telemetry-dev/telemetry/commit/1077ffefb7f91488fd84febf539a975fe02f9720))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @telemetry-dev/sdk bumped to 0.2.12
+
 ## [0.2.12](https://github.com/telemetry-dev/telemetry/compare/omp-v0.2.11...omp-v0.2.12) (2026-12-06)
 
 

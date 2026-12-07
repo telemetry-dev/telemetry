@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.2.12](https://github.com/telemetry-dev/telemetry/compare/cursor-v0.2.11...cursor-v0.2.12) (2026-12-07)
+
+
+### Bug Fixes
+
+* **sdk:** keep experiment runs of a failed post and the user's cursor hooks ([#252](https://github.com/telemetry-dev/telemetry/issues/252)) ([5b7b49e](https://github.com/telemetry-dev/telemetry/commit/5b7b49eda07f38579a553cf696a82d711e6f94f5))
+* **sdk:** leave coding-agent paths out while the project's capture is off ([#254](https://github.com/telemetry-dev/telemetry/issues/254)) ([1077ffe](https://github.com/telemetry-dev/telemetry/commit/1077ffefb7f91488fd84febf539a975fe02f9720))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @telemetry-dev/sdk bumped to 0.2.12
+
 ## [0.2.11](https://github.com/telemetry-dev/telemetry/compare/cursor-v0.2.10...cursor-v0.2.11) (2026-12-06)
 
 
