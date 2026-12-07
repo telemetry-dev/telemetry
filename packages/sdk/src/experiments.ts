@@ -600,7 +600,7 @@ async function runItems(
   await Promise.all(Array.from({ length: run.concurrency }, worker));
 
   // Also after a failure, so that the server ends the experiment with the runs that finished.
-  await batch.flush().catch(stop);
+  for (const error of await batch.flush()) stop(error);
 
   if (failure !== undefined) {
     await runs.return(undefined);
@@ -642,11 +642,30 @@ function traces(): { traced: boolean; tracesError?: string } {
   return rejected ? { traced: false, tracesError: rejected.message } : { traced: true };
 }
 
-/** Collects item results and posts them in order, one post at a time. */
+/**
+ * Collects item results and posts them in order, one post at a time. The results of a post that
+ * failed with no answer or a 5xx, after its retries, go again in a post of their own when the
+ * batch is flushed: the outage may have ended by then. A post that the API refused with a 4xx is
+ * not sent again: it would be refused again, or a rate limit would refuse it before its wait ends.
+ */
 function itemBatch(post: (results: ItemResult[]) => Promise<unknown>) {
   let pending: ItemResult[] = [];
   let bytes = 0;
   let queue: Promise<unknown> = Promise.resolve();
+  const unsent: ItemResult[][] = [];
+
+  const postKeeping = async (results: ItemResult[]) => {
+    try {
+      await post(results);
+    } catch (error) {
+      // An outage: a timeout or a network error has no status.
+      const outage =
+        error instanceof ExperimentError && (error.status === undefined || error.status >= 500);
+      if (outage) unsent.push(results);
+
+      throw error;
+    }
+  };
 
   // Each step starts when the one before it ends, also when its post failed, so that a result
   // that finishes later is still kept for the flush at the end of the run.
@@ -660,7 +679,7 @@ function itemBatch(post: (results: ItemResult[]) => Promise<unknown>) {
     const results = pending;
     pending = [];
     bytes = 0;
-    await post(results);
+    await postKeeping(results);
   };
 
   return {
@@ -673,7 +692,7 @@ function itemBatch(post: (results: ItemResult[]) => Promise<unknown>) {
           const earlier = pending;
           pending = [result];
           bytes = size;
-          await post(earlier);
+          await postKeeping(earlier);
         } else {
           pending.push(result);
           bytes += size;
@@ -682,8 +701,18 @@ function itemBatch(post: (results: ItemResult[]) => Promise<unknown>) {
         if (pending.length >= MAX_BATCH_ITEMS) await send();
       });
     },
-    flush(): Promise<unknown> {
-      return enqueue(async () => (pending.length > 0 ? send() : undefined));
+    /** Resolves with the errors of its posts, so that the caller sees each one. */
+    flush(): Promise<unknown[]> {
+      const errors: unknown[] = [];
+
+      return enqueue(async () => {
+        const batches = unsent.splice(0);
+        if (pending.length > 0) batches.push(pending);
+        pending = [];
+        bytes = 0;
+
+        for (const results of batches) await post(results).catch((error) => errors.push(error));
+      }).then(() => errors);
     },
   };
 }

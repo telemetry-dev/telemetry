@@ -583,12 +583,17 @@ def _fetch_page(api: Api, run: _Run, version: int | None, cursor: str | None) ->
 
 
 class _Batch:
-    """Collects item results and posts them in order, one post at a time."""
+    """Collects item results and posts them in order, one post at a time. The results of a post
+    that failed with no answer or a 5xx, after its retries, go again in a post of their own when
+    the batch is flushed: the outage may have ended by then. A post that the API refused with a
+    4xx is not sent again: it would be refused again, or a rate limit would refuse it before its
+    wait ends."""
 
     def __init__(self, post: Callable[[list[dict[str, Any]]], object]) -> None:
         self._post = post
         self._pending: list[dict[str, Any]] = []
         self._bytes = 0
+        self._unsent: list[list[dict[str, Any]]] = []
         self._lock = threading.Lock()
 
     def add(self, result: dict[str, Any]) -> None:
@@ -599,23 +604,43 @@ class _Batch:
                 earlier = self._pending
                 self._pending = [result]
                 self._bytes = size
-                self._post(earlier)
+                self._post_keeping(earlier)
             else:
                 self._pending.append(result)
                 self._bytes += size
             if len(self._pending) >= _MAX_BATCH_ITEMS:
                 self._send()
 
-    def flush(self) -> None:
+    def flush(self, errors: list[Exception]) -> None:
+        """Adds the errors of its posts to ``errors`` as they happen, so that the caller sees
+        each one, also when an interrupt stops the flush."""
         with self._lock:
+            batches = self._unsent
+            self._unsent = []
             if self._pending:
-                self._send()
+                batches.append(self._pending)
+            self._pending = []
+            self._bytes = 0
+            for results in batches:
+                try:
+                    self._post(results)
+                except Exception as exc:
+                    errors.append(exc)
 
     def _send(self) -> None:
         results = self._pending
         self._pending = []
         self._bytes = 0
-        self._post(results)
+        self._post_keeping(results)
+
+    def _post_keeping(self, results: list[dict[str, Any]]) -> None:
+        try:
+            self._post(results)
+        except ExperimentError as exc:
+            # An outage: a timeout or a network error has no status.
+            if exc.status is None or exc.status >= 500:
+                self._unsent.append(results)
+            raise
 
 
 def _batch(api: Api, created: _Created) -> _Batch:
@@ -764,9 +789,14 @@ def _end_items(api: Api, batch: _Batch, runs: _Runs, failures: list[BaseExceptio
     ends the experiment with the runs that finished. Then raises the first failure; a stop such
     as Ctrl-C or a cancel goes before an error of the run, so that the caller's interrupt or
     timeout still works, and the error then goes to on_error."""
+    errors: list[Exception] = []
     try:
-        batch.flush()
-    except Exception as exc:
+        batch.flush(errors)
+    except BaseException as exc:
+        # A Ctrl-C during the posts: it is raised below, and the errors of the run still go to
+        # on_error.
+        failures.append(exc)
+    for exc in errors:
         _stop(api, failures, exc)
     if failures:
         runs.close()

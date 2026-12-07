@@ -192,7 +192,7 @@ function fakeApi(
       .filter((request) => request.url.pathname.endsWith("/items"))
       .map((request) => request.body.items);
 
-  return { fetch: fetch as unknown as typeof globalThis.fetch, requests, posts };
+  return { fetch: fetch as unknown as typeof globalThis.fetch, requests, posts, stored };
 }
 
 function routes(requests: Request[]): string[] {
@@ -586,31 +586,96 @@ test("after a failed post of items, the runs that finish later are still posted 
   expect(routes(api.requests).at(-1)).toBe(`POST /v1/experiments/${EXPERIMENT_ID}/complete`);
 });
 
-test("the run whose result sets off a failed post of 4 MiB is posted before the complete", async () => {
-  let posts = 0;
+test.each<{ name: string; status?: number; code?: string; resent: boolean }>([
+  { name: "503, an outage that outlasts its retries", status: 503, resent: true },
+  { name: "a network drop", resent: true },
+  {
+    name: "429 rate_limited with a wait of 10 minutes",
+    status: 429,
+    code: "rate_limited",
+    resent: false,
+  },
+  { name: "422, a refusal", status: 422, resent: false },
+  { name: "401, a refused key", status: 401, resent: false },
+  { name: "429 quota_exceeded", status: 429, code: "quota_exceeded", resent: false },
+])(
+  "a failed post of 4 MiB keeps the run that set it off: $name",
+  async ({ status, code, resent }) => {
+    // The request layer tries an outage 3 times. A 429 that asks for a wait over a minute is
+    // not tried again.
+    let refusals = resent ? 3 : 1;
+    const api = fakeApi({
+      items: Array.from({ length: 40 }, (_, index) => datasetItem(index + 1)),
+      override: (request) => {
+        // Every attempt of the first post fails.
+        if (!request.url.pathname.endsWith("/items") || refusals === 0) return undefined;
+        refusals -= 1;
+
+        if (status === undefined) return Promise.reject(new TypeError("fetch failed"));
+
+        return Response.json(
+          { error: { code: code ?? "refused", message: "down" } },
+          { status, headers: status === 429 ? { "retry-after": "600" } : {} },
+        );
+      },
+    });
+    let started = 0;
+
+    await expect(
+      experiment(api, {
+        concurrency: 1,
+        task: () => {
+          started += 1;
+
+          // About 200 KB of JSON, so that a run of about 21 sets off the post at 4 MiB.
+          return "😀".repeat(60_000);
+        },
+      }),
+    ).rejects.toMatchObject({ status });
+
+    const first = api.posts()[0]!;
+    // The resend goes in a post of its own, before the runs that the batch still holds.
+    expect(api.posts()).toHaveLength(resent ? 5 : 2);
+    if (resent) expect(api.posts()[3]).toEqual(first);
+    expect(api.posts().at(-1)).toHaveLength(1);
+    expect(api.stored.size).toBe(resent ? started : started - first.length);
+    expect(routes(api.requests).at(-1)).toBe(`POST /v1/experiments/${EXPERIMENT_ID}/complete`);
+  },
+  30_000,
+);
+
+test("a resend that fails again goes to onError and does not keep the later runs from the server", async () => {
+  const errors: Error[] = [];
+  setup({ environment: "experiment", onError: (error) => errors.push(error) });
+  let failed = 0;
   const api = fakeApi({
-    items: Array.from({ length: 40 }, (_, index) => datasetItem(index + 1)),
-    override: (request) =>
-      request.url.pathname.endsWith("/items") && posts++ === 0
-        ? Response.json({ error: { code: "internal", message: "down" } }, { status: 400 })
-        : undefined,
+    items: Array.from({ length: 150 }, (_, index) => datasetItem(index + 1)),
+    override: (request) => {
+      const runs: { itemId: string }[] = request.body?.items ?? [];
+      if (!runs.some((run) => run.itemId === datasetItem(1).id)) return undefined;
+      failed = runs.length;
+
+      return new Response("upstream", { status: 500 });
+    },
   });
   let started = 0;
 
-  await experiment(api, {
-    concurrency: 1,
-    task: () => {
-      started += 1;
+  await expect(
+    experiment(api, {
+      concurrency: 4,
+      task: () => {
+        started += 1;
 
-      // About 200 KB of JSON, so that a run of about 21 sets off the post at 4 MiB.
-      return "😀".repeat(60_000);
-    },
-  }).catch(() => undefined);
+        return "ok";
+      },
+    }),
+  ).rejects.toMatchObject({ code: "http_500" });
 
-  const [first, later] = api.posts();
-  expect(later).toHaveLength(1);
-  expect(first.length + later.length).toBe(started);
-});
+  expect(started).toBeGreaterThan(failed);
+  expect(api.stored.size).toBe(started - failed);
+  expect(errors.map((error) => (error as ExperimentError).code)).toEqual(["http_500"]);
+  expect(routes(api.requests).at(-1)).toBe(`POST /v1/experiments/${EXPERIMENT_ID}/complete`);
+}, 30_000);
 
 test.each<{ name: string; status: number; key: string; started: number; clientUrl?: string }>([
   {

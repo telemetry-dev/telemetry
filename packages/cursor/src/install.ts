@@ -6,8 +6,10 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { createConnection, type Socket } from "node:net";
@@ -63,7 +65,7 @@ export async function runInstall(cliPath: string, args: string[]): Promise<void>
 
   // The lock keeps an overlapping install from reading the file before this
   // one replaces it and then writing back the old capture settings.
-  const written = await withConfigLock(() => {
+  const refusal = await withConfigLock(() => {
     // Reinstalling, e.g. to rotate the key, must not silently turn capture back on,
     // so a config file that cannot be read stops the install instead of being replaced.
     let previous: JsonRecord;
@@ -71,14 +73,23 @@ export async function runInstall(cliPath: string, args: string[]): Promise<void>
     try {
       previous = readConfigFile() ?? {};
     } catch {
-      return false;
+      // Not the parser's message: it can quote file content, including the key.
+      return `${file} is not a readable JSON object. Fix or remove it`;
     }
+
+    const hooks = readHooks(hooksPath);
+
+    // Removing hooks.json would remove the user's own hooks, so only the config file may go.
+    if (typeof hooks === "string") return `${hooksPath} ${hooks}. Fix it`;
 
     const captureInput = captureInputFlag ?? previous.captureInput;
     const captureOutput = captureOutputFlag ?? previous.captureOutput;
-    writeSecretJson(file, { ...config, enabled: previous.enabled, captureInput, captureOutput });
+    writeJsonFile(
+      file,
+      { ...config, enabled: previous.enabled, captureInput, captureOutput },
+      0o600,
+    );
 
-    const hooks = readJson(hooksPath);
     const table = (hooks.hooks ?? {}) as Record<string, HookEntry[]>;
 
     for (const event of HOOK_EVENTS) {
@@ -87,16 +98,13 @@ export async function runInstall(cliPath: string, args: string[]): Promise<void>
       table[event] = kept;
     }
 
-    writeJson(hooksPath, { version: 1, ...hooks, hooks: table });
+    writeHooks(hooksPath, { version: 1, ...hooks, hooks: table });
 
-    return true;
+    return undefined;
   });
 
-  if (!written) {
-    // Not the parser's message: it can quote file content, including the key.
-    process.stderr.write(
-      `${file} is not a readable JSON object. Fix or remove it, then run install again.\n`,
-    );
+  if (refusal !== undefined) {
+    process.stderr.write(`${refusal}, then run install again.\n`);
     process.exit(1);
   }
 
@@ -112,8 +120,11 @@ export async function runInstall(cliPath: string, args: string[]): Promise<void>
 export async function runUninstall(): Promise<void> {
   const hooksPath = join(homedir(), ".cursor", "hooks.json");
 
-  await withConfigLock(() => {
-    const hooks = readJson(hooksPath);
+  const problem = await withConfigLock(() => {
+    const hooks = readHooks(hooksPath);
+
+    if (typeof hooks === "string") return hooks;
+
     const table = (hooks.hooks ?? {}) as Record<string, HookEntry[]>;
 
     for (const [event, entries] of Object.entries(table)) {
@@ -122,8 +133,16 @@ export async function runUninstall(): Promise<void> {
       if (table[event].length === 0) delete table[event];
     }
 
-    writeJson(hooksPath, { ...hooks, hooks: table });
+    writeHooks(hooksPath, { ...hooks, hooks: table });
+
+    return undefined;
   });
+
+  if (problem !== undefined) {
+    process.stderr.write(`${hooksPath} ${problem}. Fix it, then run uninstall again.\n`);
+    process.exit(1);
+  }
+
   await stopDaemon();
   process.stdout.write(`Removed telemetry-dev hooks from ${hooksPath}.\n`);
 }
@@ -219,21 +238,62 @@ function hookCommand(cliPath: string): string {
   return `${exe} ${cli} hook`;
 }
 
-function readJson(path: string): JsonRecord {
-  try {
-    const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
+/**
+ * Reads ~/.cursor/hooks.json, which holds the user's own hooks too. Returns its record, or an
+ * empty record when the file is absent or blank. When the file cannot be read or has the wrong
+ * shape, returns the problem instead, so that a typo in it does not lose or break the user's
+ * hooks.
+ */
+function readHooks(path: string): JsonRecord | string {
+  let text: string;
 
-    if (parsed !== null && !(parsed instanceof Function) && Object(parsed) === parsed) {
-      return parsed as JsonRecord;
-    }
-  } catch {
-    // Missing or invalid file; start fresh.
+  try {
+    // Windows PowerShell 5 writes UTF-8 with a byte order mark.
+    text = readFileSync(path, "utf8").replace(/^\uFEFF/, "");
+  } catch (error) {
+    const code = error instanceof Error && "code" in error ? String(error.code) : "unknown";
+
+    if (code !== "ENOENT") return `cannot be read (${code})`;
+
+    return lstatSync(path, { throwIfNoEntry: false }) ? "is a symlink whose target is missing" : {};
   }
 
-  return {};
+  // An empty file, such as one made with touch, holds no hooks to keep.
+  if (text.trim() === "") return {};
+
+  let parsed: unknown;
+
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    // Not the parser's message: it can quote the file.
+    return "is not valid JSON";
+  }
+
+  const hooks = isRecord(parsed) ? parsed.hooks : [];
+  const valid =
+    hooks === undefined ||
+    hooks === null ||
+    (isRecord(hooks) &&
+      Object.values(hooks).every((entries) => Array.isArray(entries) && entries.every(isRecord)));
+
+  return valid ? (parsed as JsonRecord) : "does not hold a list of hooks for each event";
 }
 
-function writeSecretJson<T>(path: string, value: T): void {
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/** Writes through a symlink, such as one into a dotfiles repository, and keeps the file's mode. */
+function writeHooks<T>(path: string, value: T): void {
+  const target = lstatSync(path, { throwIfNoEntry: false }) ? realpathSync(path) : path;
+  const mode = statSync(target, { throwIfNoEntry: false })?.mode;
+
+  writeJsonFile(target, value, mode === undefined ? 0o644 : mode & 0o777);
+}
+
+/** Writes a temp file and renames it, so that a crash never leaves a cut file. */
+function writeJsonFile<T>(path: string, value: T, mode: number): void {
   const dir = dirname(path);
   mkdirSync(dir, { recursive: true });
   const current = lstatSync(path, { throwIfNoEntry: false });
@@ -246,8 +306,8 @@ function writeSecretJson<T>(path: string, value: T): void {
   let handle: number | undefined;
 
   try {
-    handle = openSync(temp, "wx", 0o600);
-    fchmodSync(handle, 0o600);
+    handle = openSync(temp, "wx", mode);
+    fchmodSync(handle, mode);
     writeFileSync(handle, `${JSON.stringify(value, null, 2)}\n`, "utf8");
     closeSync(handle);
     handle = undefined;
@@ -256,9 +316,4 @@ function writeSecretJson<T>(path: string, value: T): void {
     if (handle !== undefined) closeSync(handle);
     rmSync(temp, { force: true });
   }
-}
-
-function writeJson<T>(path: string, value: T): void {
-  mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, `${JSON.stringify(value, null, 2)}\n`, "utf8");
 }
