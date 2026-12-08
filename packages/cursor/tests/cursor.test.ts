@@ -148,7 +148,7 @@ describe("turn lifecycle", () => {
     expect(agent!.attributes["gen_ai.agent.name"]).toBe("cursor");
     expect(agent!.attributes["gen_ai.input.messages"]).toContain("fix the bug");
     expect(agent!.attributes["gen_ai.response.finish_reasons"]).toEqual(["completed"]);
-    expect(agent!.attributes["cursor.user_email"]).toBe("dev@example.com");
+    expect(agent!.attributes["cursor.user_email"]).toBeUndefined();
     expect(agent!.attributes["cursor.workspace"]).toBe("/tmp/project");
   });
 
@@ -886,13 +886,16 @@ describe("titles", () => {
       expect(exception?.attributes?.["exception.type"]).toBe("SubagentError");
       expect(exception?.attributes?.["exception.message"]).toBe(message);
 
+      const exported = JSON.stringify([
+        finished(spans).map((s) => [s.name, s.attributes, s.events]),
+        logs.getFinishedLogRecords().map((r) => [r.body, r.attributes]),
+      ]);
+      expect(exported).toContain("Subagent started");
+      // Cursor puts the account email in each hook payload; no setting exports it.
+      expect(exported).not.toContain("dev@example.com");
+
       if (!captureInput) {
         expect(exception?.attributes?.["exception.stacktrace"]).toBeUndefined();
-        const exported = JSON.stringify([
-          finished(spans).map((s) => [s.name, s.attributes, s.events]),
-          logs.getFinishedLogRecords().map((r) => [r.body, r.attributes]),
-        ]);
-        expect(exported).toContain("Subagent started");
         expect(exported).not.toContain("secret");
       }
     },
