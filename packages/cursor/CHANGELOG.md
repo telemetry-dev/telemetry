@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.2.13](https://github.com/telemetry-dev/telemetry/compare/cursor-v0.2.12...cursor-v0.2.13) (2026-12-08)
+
+
+### Bug Fixes
+
+* **sdk-cursor:** leave edited file paths out when captureInput is false ([#257](https://github.com/telemetry-dev/telemetry/issues/257)) ([89738e1](https://github.com/telemetry-dev/telemetry/commit/89738e1a1aae8871b56d409eaedf5f2404b9bc89))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @telemetry-dev/sdk bumped to 0.2.13
+
 ## [0.2.12](https://github.com/telemetry-dev/telemetry/compare/cursor-v0.2.11...cursor-v0.2.12) (2026-12-07)
 
 

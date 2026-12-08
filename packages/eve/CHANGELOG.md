@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.3.0](https://github.com/telemetry-dev/telemetry/compare/eve-v0.2.12...eve-v0.3.0) (2026-12-08)
+
+
+### ⚠ BREAKING CHANGES
+
+* **sdk-eve:** eve 0.x is no longer supported, and telemetryDevInstrumentation() is removed. For eve 0.x, use @telemetry-dev/eve 0.2. The README lists the upgrade steps.
+
+### Features
+
+* **sdk-eve:** support eve 1.x ([#259](https://github.com/telemetry-dev/telemetry/issues/259)) ([05217b3](https://github.com/telemetry-dev/telemetry/commit/05217b32ea146ef844a11dc798ae0e8f35fb2450))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @telemetry-dev/sdk bumped to 0.2.13
+
 ## [0.2.12](https://github.com/telemetry-dev/telemetry/compare/eve-v0.2.11...eve-v0.2.12) (2026-12-07)
 
 

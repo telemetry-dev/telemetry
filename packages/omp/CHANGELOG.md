@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.2.14](https://github.com/telemetry-dev/telemetry/compare/omp-v0.2.13...omp-v0.2.14) (2026-12-08)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @telemetry-dev/sdk bumped to 0.2.13
+
 ## [0.2.13](https://github.com/telemetry-dev/telemetry/compare/omp-v0.2.12...omp-v0.2.13) (2026-12-07)
 
 
