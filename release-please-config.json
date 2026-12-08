@@ -19,7 +19,8 @@
     },
     "packages/sdk": {
       "component": "sdk",
-      "release-type": "node"
+      "release-type": "node",
+      "release-as": "0.2.13"
     },
     "packages/ai": {
       "component": "ai-sdk",
