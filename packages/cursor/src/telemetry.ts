@@ -181,9 +181,6 @@ export function createCursorTelemetry(
     const generationId = str(event, "generation_id");
 
     if (generationId) attributes["cursor.generation_id"] = generationId;
-    const email = str(event, "user_email");
-
-    if (email) attributes["cursor.user_email"] = email;
     const roots = event.workspace_roots;
     const workspace = Array.isArray(roots) ? readString(roots[0]) : undefined;
 
