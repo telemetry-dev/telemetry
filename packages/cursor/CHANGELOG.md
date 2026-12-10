@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.14](https://github.com/telemetry-dev/telemetry/compare/cursor-v0.2.13...cursor-v0.2.14) (2026-12-10)
+
+
+### Bug Fixes
+
+* **sdk-cursor:** stop exporting the cursor account email ([#261](https://github.com/telemetry-dev/telemetry/issues/261)) ([745c776](https://github.com/telemetry-dev/telemetry/commit/745c776b31d184ef823decb1c4dd779b38de34d4))
+
 ## [0.2.13](https://github.com/telemetry-dev/telemetry/compare/cursor-v0.2.12...cursor-v0.2.13) (2026-12-08)
 
 

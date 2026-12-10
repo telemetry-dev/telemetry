@@ -4,7 +4,7 @@
   "packages/ai": "0.2.9",
   "packages/anthropic": "0.2.14",
   "packages/bedrock": "0.3.6",
-  "packages/cursor": "0.2.13",
+  "packages/cursor": "0.2.14",
   "packages/eve": "0.3.0",
   "packages/google-genai": "0.2.13",
   "packages/mcp": "0.3.6",
