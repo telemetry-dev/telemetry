@@ -33,6 +33,11 @@
       "component": "bedrock",
       "release-type": "node"
     },
+    "packages/claude-agent-sdk": {
+      "component": "claude-agent-sdk",
+      "release-type": "node",
+      "initial-version": "0.1.0"
+    },
     "packages/cli": {
       "component": "cli",
       "release-type": "node",
