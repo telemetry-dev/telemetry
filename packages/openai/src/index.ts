@@ -659,6 +659,7 @@ function providerForClient<T>(client: T): string {
     ["deepseek.com", "deepseek"],
     ["together.xyz", "together_ai"],
     ["fireworks.ai", "fireworks_ai"],
+    ["anthropic.com", "anthropic"],
   ];
 
   for (const [domain, provider] of compatibleProviders) {
