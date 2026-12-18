@@ -306,6 +306,28 @@ there the root also ends when a top-level `task` or `agent` span ends with an er
 Agents SDK ends the trace either way. A processor keeps the roots of the 10,000
 most recently active traces, so spans that end later still nest under them.
 
+## Claude Agent SDK
+
+`@telemetry-dev/claude-agent-sdk` makes its spans from the message stream of `query()` only, with
+no hooks: a hook would change how the SDK ends a run, and the Python SDK has fewer hook events, so
+the stream is the one source both languages share. The wrapper turns on `includePartialMessages`
+and `forwardSubagentText` and removes what the application did not ask for.
+
+| Stream source                                                                                      | Span name                 | `type`       | Fields                                                                                                                                                                                                                                                                                                                        |
+| -------------------------------------------------------------------------------------------------- | ------------------------- | ------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| first message of a turn, to its `result`                                                           | `invoke_agent {name}`     | `agent`      | input: the user messages that `user_message_uuids` names; output: the result text; `gen_ai.conversation.id` from `session_id` unless propagated; `claude_agent_sdk.{result.subtype,terminal_reason,num_turns,turn.origin,turn.cancelled,permission_denials,mcp_servers.failed,system_prompt.preset}`; failed unless cancelled |
+| `message_start` to the last block of one assistant message ID                                      | `chat {model}`            | `generation` | `provider: "anthropic"`, model, `responseId` (message ID), `anthropic.request.id`, history input, output, system instructions, `gen_ai.tool.definitions`, finish reason, `http.request.resend_count` and `api_retry` events; usage from stream events only                                                                    |
+| growth of `modelUsage` that no `chat` span recorded, per `result`                                  | `chat {model}`            | `generation` | model, usage, `claude_agent_sdk.usage_only`; none for the first result of a resumed session or a result with zero usage                                                                                                                                                                                                       |
+| `tool_use` block to its `tool_result` block                                                        | `execute_tool {name}`     | `tool`       | `toolName`, `toolCallId`, input, output, `claude_agent_sdk.mcp_server`; `claude_agent_sdk.permission.{decision,source,reason}`; `claude_agent_sdk.tool.detached`; failed on `is_error` unless denied                                                                                                                          |
+| `task_started` of an Agent tool call, to its result or, in the background, its `task_notification` | `invoke_agent {subagent}` | `agent`      | `agentName` (subagent type), `agentId`, input: the prompt; its `chat` spans get the prompt of `options.agents` as system instructions                                                                                                                                                                                         |
+
+Only `chat` spans with stream events, today those of the main loop, and usage spans carry
+tokens, so each token counts once. A streamed `chat` span ends at `message_stop`, also when a tool
+result arrives before it. The wrapper never sends `total_cost_usd`. It removes
+`TELEMETRY_DEV_API_KEY` from the environment of Claude Code, and sets Claude Code's
+`OTEL_TRACES_EXPORTER` without `otlp` when its trace endpoint is telemetry.dev, since two client
+spans of one model call would both count.
+
 ## Prompts
 
 `getPrompt(name, options)` / `get_prompt(name, ...)` send `GET {baseUrl}/v1/prompts?name=<name>`
