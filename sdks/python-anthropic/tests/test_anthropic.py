@@ -1785,8 +1785,9 @@ def provider_clients(
 ) -> dict[str, tuple[Any, Any]]:
     # Bedrock signs requests with botocore; the resource classes under test do not need it.
     # anthropic 2.7 and later import the signer into the client module when it loads; earlier
-    # versions import it from anthropic.lib.bedrock._auth on each request.
-    bedrock_client = importlib.import_module("anthropic.lib.bedrock._client")
+    # versions import it from anthropic.lib.bedrock._auth on each request. The client module
+    # moved in 2.22, so it is found from the class.
+    bedrock_client = sys.modules[AnthropicBedrock.__module__]
     if hasattr(bedrock_client, "get_auth_headers"):
         monkeypatch.setattr(bedrock_client, "get_auth_headers", no_bedrock_signing)
     else:
