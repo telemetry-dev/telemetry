@@ -3080,7 +3080,11 @@ async def test_beta_stream_helper_records_one_span_sync_and_async(
 
 def test_missing_provider_beta_module_is_skipped(monkeypatch: pytest.MonkeyPatch) -> None:
     # A future SDK may rename these private modules; importing must still fail open.
-    monkeypatch.setitem(sys.modules, "anthropic.lib.bedrock._beta_messages", None)
+    for module_name in (
+        "anthropic._cloud_clients.bedrock._beta_messages",
+        "anthropic.lib.bedrock._beta_messages",
+    ):
+        monkeypatch.setitem(sys.modules, module_name, None)
     classes = telemetry_dev_anthropic._provider_beta_classes()  # pyright: ignore[reportPrivateUsage]
 
     assert (
@@ -3088,6 +3092,28 @@ def test_missing_provider_beta_module_is_skipped(monkeypatch: pytest.MonkeyPatch
         in classes
     )
     assert all("bedrock" not in cls.__module__ for cls in classes)
+
+
+def test_provider_beta_classes_do_not_need_the_old_module_paths(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # anthropic 2.22 left re-exports at anthropic.lib.*; a later release may remove them.
+    if importlib.util.find_spec("anthropic._cloud_clients") is None:
+        pytest.skip("anthropic before 2.22 has no _cloud_clients modules")
+    for module_name in (
+        "anthropic.lib.bedrock._beta_messages",
+        "anthropic.lib.vertex._beta_messages",
+    ):
+        monkeypatch.setitem(sys.modules, module_name, None)
+    classes = telemetry_dev_anthropic._provider_beta_classes()  # pyright: ignore[reportPrivateUsage]
+
+    for client in (
+        AnthropicBedrock(aws_region="us-east-1", aws_access_key="a", aws_secret_key="b"),
+        AsyncAnthropicBedrock(aws_region="us-east-1", aws_access_key="a", aws_secret_key="b"),
+        AnthropicVertex(region="us-east5", project_id="p", access_token="t"),
+        AsyncAnthropicVertex(region="us-east5", project_id="p", access_token="t"),
+    ):
+        assert client.beta.messages.__class__ in classes
 
 
 def test_beta_stream_compaction_delta_without_start_is_a_compaction_block(

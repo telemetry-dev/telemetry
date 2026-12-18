@@ -50,19 +50,35 @@ _OMIT = object()
 # Each of these issues its own request: parse() and stream() do not route through create().
 _RESPONSE_METHODS = ("create", "parse")
 # Bedrock and Vertex clients expose their own beta resource classes, which copy the
-# first-party methods instead of subclassing, so patching BetaMessages misses them.
+# first-party methods instead of subclassing, so patching BetaMessages misses them. anthropic
+# 2.22 moved them to _cloud_clients and left re-exports at the old paths, which are kept for
+# older versions.
 _PROVIDER_BETA_MODULES = (
-    "anthropic.lib.bedrock._beta_messages",
-    "anthropic.lib.vertex._beta_messages",
+    (
+        "anthropic._cloud_clients.bedrock._beta_messages",
+        "anthropic.lib.bedrock._beta_messages",
+    ),
+    (
+        "anthropic._cloud_clients.vertex._beta_messages",
+        "anthropic.lib.vertex._beta_messages",
+    ),
 )
+
+
+def _import_first(module_names: tuple[str, ...]) -> types.ModuleType | None:
+    for module_name in module_names:
+        try:
+            return importlib.import_module(module_name)
+        except ImportError:
+            continue
+    return None
 
 
 def _provider_beta_classes() -> tuple[type[Any], ...]:
     classes: list[type[Any]] = []
-    for module_name in _PROVIDER_BETA_MODULES:
-        try:
-            module = importlib.import_module(module_name)
-        except ImportError:
+    for module_names in _PROVIDER_BETA_MODULES:
+        module = _import_first(module_names)
+        if module is None:
             continue
         for name in ("Messages", "AsyncMessages"):
             cls = getattr(module, name, None)
