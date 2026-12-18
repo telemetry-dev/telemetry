@@ -1,6 +1,6 @@
 {
   "name": "@telemetry-dev/claude-agent-sdk",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "description": "Claude Agent SDK telemetry integration for telemetry.dev: agent turns, model calls, tool calls, and subagents as OpenTelemetry traces.",
   "keywords": [
     "agents",
