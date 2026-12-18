@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.10](https://github.com/telemetry-dev/telemetry/compare/python-anthropic-v0.2.9...python-anthropic-v0.2.10) (2026-12-18)
+
+
+### Bug Fixes
+
+* **sdk-python:** find bedrock and vertex beta classes in anthropic 2.22 ([#268](https://github.com/telemetry-dev/telemetry/issues/268)) ([ee199f9](https://github.com/telemetry-dev/telemetry/commit/ee199f9dada7d7d3ef87d6f9a5156234e03726cc))
+
 ## [0.2.9](https://github.com/telemetry-dev/telemetry/compare/python-anthropic-v0.2.8...python-anthropic-v0.2.9) (2026-12-01)
 
 

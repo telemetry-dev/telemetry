@@ -15,7 +15,7 @@
   "packages/pi": "0.2.13",
   "packages/tanstack-ai": "0.2.7",
   "sdks/python": "0.3.13",
-  "sdks/python-anthropic": "0.2.9",
+  "sdks/python-anthropic": "0.2.10",
   "sdks/python-bedrock": "0.3.2",
   "sdks/python-google-genai": "0.2.8",
   "sdks/python-litellm": "0.2.10",
@@ -25,5 +25,6 @@
   "actions/experiment": "1.0.3",
   "packages/langchain": "0.1.7",
   "packages/openai-agents": "0.1.6",
-  "sdks/python-openai-agents": "0.1.1"
+  "sdks/python-openai-agents": "0.1.1",
+  "packages/claude-agent-sdk": "0.1.0"
 }
