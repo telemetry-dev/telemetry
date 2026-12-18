@@ -114,7 +114,7 @@ client.
 
 OpenAI clients configured with `https://openrouter.ai/api/v1` as their base URL record provider `openrouter`. The same detection applies to OpenRouter subdomains; unrelated hosts containing `openrouter.ai` are not matched.
 
-OpenAI-compatible URLs on Groq, xAI, DeepSeek, Together, and Fireworks domains (including their subdomains) record the corresponding provider. Other compatible endpoints retain the `openai` default.
+OpenAI-compatible URLs on Groq, xAI, DeepSeek, Together, Fireworks, and Anthropic domains (including their subdomains) record the corresponding provider. Other compatible endpoints retain the `openai` default.
 
 ## Realtime WebSocket
 

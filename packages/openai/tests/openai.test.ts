@@ -4658,7 +4658,9 @@ test.each([
   ["https://api.deepseek.com/v1", "deepseek"],
   ["https://api.together.xyz/v1", "together_ai"],
   ["https://api.fireworks.ai/inference/v1", "fireworks_ai"],
+  ["https://api.anthropic.com/v1/", "anthropic"],
   ["https://api.groq.com.example.test/v1", "openai"],
+  ["https://anthropic.com.example.test/v1", "openai"],
 ])("attributes compatible provider host %s", async (baseURL, provider) => {
   const spans = setupSpans();
 

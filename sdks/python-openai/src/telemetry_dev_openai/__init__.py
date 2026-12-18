@@ -802,6 +802,7 @@ def _provider_for_client(client: object | None) -> str:
         ("deepseek.com", "deepseek"),
         ("together.xyz", "together_ai"),
         ("fireworks.ai", "fireworks_ai"),
+        ("anthropic.com", "anthropic"),
     ):
         if host == domain or (host is not None and host.endswith(f".{domain}")):
             return provider
