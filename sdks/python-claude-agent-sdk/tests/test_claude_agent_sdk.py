@@ -612,12 +612,21 @@ async def test_uninstrument_ends_the_open_turn_of_a_connected_client(
         def __eq__(self, other: object) -> bool:
             return self is other
 
+    async def wait_for_turn() -> None:
+        # The worker schedules span completion on the client's loop before returning.
+        while not spans_named(exporter, "invoke_agent"):
+            await asyncio.sleep(0.01)
+
     async with Client(transport=FakeCLI(claude)) as client:
         await client.query("Hello")
         async for message in client.receive_messages():
             if isinstance(message, AssistantMessage):
                 break
+        else:
+            pytest.fail("The stream ended before the assistant replied")
+        assert not spans_named(exporter, "invoke_agent")
         await asyncio.to_thread(uninstrument_claude_agent_sdk)
+        await asyncio.wait_for(wait_for_turn(), timeout=5)
         turn = only(exporter, "invoke_agent")
         assert (turn.attributes or {})["claude_agent_sdk.turn.cancelled"] is True
 
