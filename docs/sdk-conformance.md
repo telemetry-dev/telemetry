@@ -308,10 +308,13 @@ most recently active traces, so spans that end later still nest under them.
 
 ## Claude Agent SDK
 
-`@telemetry-dev/claude-agent-sdk` makes its spans from the message stream of `query()` only, with
-no hooks: a hook would change how the SDK ends a run, and the Python SDK has fewer hook events, so
-the stream is the one source both languages share. The wrapper turns on `includePartialMessages`
-and `forwardSubagentText` and removes what the application did not ask for.
+`@telemetry-dev/claude-agent-sdk` and `telemetry-dev-claude-agent-sdk` make their spans from the
+message stream only, with no hooks: a hook would change how the SDK ends a run, and the Python SDK
+has fewer hook events, so the stream is the one source both languages share. The TypeScript
+package traces `query()`; the Python package traces `query()` and `ClaudeSDKClient`, where each
+turn nests under the context of the `client.query()` call that sent its prompt. Both turn on
+`includePartialMessages` (`include_partial_messages`) and `forwardSubagentText`
+(`forward_subagent_text`) and remove what the application did not ask for.
 
 | Stream source                                                                                      | Span name                 | `type`       | Fields                                                                                                                                                                                                                                                                                                                        |
 | -------------------------------------------------------------------------------------------------- | ------------------------- | ------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -323,10 +326,17 @@ and `forwardSubagentText` and removes what the application did not ask for.
 
 Only `chat` spans with stream events, today those of the main loop, and usage spans carry
 tokens, so each token counts once. A streamed `chat` span ends at `message_stop`, also when a tool
-result arrives before it. The wrapper never sends `total_cost_usd`. It removes
-`TELEMETRY_DEV_API_KEY` from the environment of Claude Code, and sets Claude Code's
-`OTEL_TRACES_EXPORTER` without `otlp` when its trace endpoint is telemetry.dev, since two client
-spans of one model call would both count.
+result arrives before it. Neither package sends `total_cost_usd`. Both keep
+`TELEMETRY_DEV_API_KEY` from Claude Code: TypeScript removes it from the environment, and Python,
+whose SDK merges `options.env` over the inherited environment, sets it empty. Both set Claude
+Code's `OTEL_TRACES_EXPORTER` without `otlp` when its trace endpoint is telemetry.dev, since two
+client spans of one model call would both count. In Python these safeguards apply to the SDK's
+subprocess transport. Custom transports must clear the key and configure exporters themselves.
+
+The Python SDK's messages carry no request ID and no subagent ID, so Python `chat` spans have no
+`anthropic.request.id` and subagent spans no `agentId`. Python `tool()` handlers receive only
+their arguments, so a handler finds its tool call by the tool name and arguments of the SDK MCP
+`tools/call` request that carried the call ID.
 
 ## Prompts
 

@@ -9,8 +9,9 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 if [ "$#" -eq 0 ]; then
-  set -- sdks/python sdks/python-anthropic sdks/python-bedrock sdks/python-google-genai \
-    sdks/python-litellm sdks/python-openai sdks/python-openai-agents sdks/python-openrouter
+  set -- sdks/python sdks/python-anthropic sdks/python-bedrock sdks/python-claude-agent-sdk \
+    sdks/python-google-genai sdks/python-litellm sdks/python-openai sdks/python-openai-agents \
+    sdks/python-openrouter
 fi
 
 for package in "$@"; do

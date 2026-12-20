@@ -115,6 +115,11 @@
         },
         {
           "type": "toml",
+          "path": "/sdks/python-claude-agent-sdk/uv.lock",
+          "jsonpath": "$.package[?(@.name.value=='telemetry-dev')].version"
+        },
+        {
+          "type": "toml",
           "path": "/sdks/python-google-genai/uv.lock",
           "jsonpath": "$.package[?(@.name.value=='telemetry-dev')].version"
         },
@@ -161,6 +166,19 @@
           "type": "toml",
           "path": "uv.lock",
           "jsonpath": "$.package[?(@.name.value=='telemetry-dev-bedrock')].version"
+        }
+      ]
+    },
+    "sdks/python-claude-agent-sdk": {
+      "component": "python-claude-agent-sdk",
+      "package-name": "telemetry-dev-claude-agent-sdk",
+      "release-type": "python",
+      "initial-version": "0.1.0",
+      "extra-files": [
+        {
+          "type": "toml",
+          "path": "uv.lock",
+          "jsonpath": "$.package[?(@.name.value=='telemetry-dev-claude-agent-sdk')].version"
         }
       ]
     },

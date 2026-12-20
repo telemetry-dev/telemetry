@@ -73,7 +73,9 @@ function tracesExportersWithoutDuplicate(
   const exporters = (env.OTEL_TRACES_EXPORTER ?? "").split(",").map((name) => name.trim());
 
   if (!exporters.includes("otlp")) return undefined;
-  const endpoint = env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT ?? env.OTEL_EXPORTER_OTLP_ENDPOINT ?? "";
+  // OpenTelemetry reads a blank variable as unset.
+  const traces = env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT;
+  const endpoint = traces?.trim() ? traces : (env.OTEL_EXPORTER_OTLP_ENDPOINT ?? "");
 
   if (!isTelemetryDevEndpoint(endpoint, baseUrl)) return undefined;
 
