@@ -661,6 +661,7 @@ test("a run that fails before the first model call fails its turn with the API e
 });
 
 test("Claude Code gets no telemetry.dev key and no second trace export to telemetry.dev", async () => {
+  vi.stubEnv("TELEMETRY_DEV_BASE_URL", "https://api.telemetry.dev");
   vi.stubEnv("TELEMETRY_DEV_API_KEY", "td_live_secret");
   const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
   const { fake, calls } = fakeQuery(() => [init(), result()]);
@@ -689,6 +690,7 @@ test("Claude Code gets no telemetry.dev key and no second trace export to teleme
         env: {
           CLAUDE_CODE_ENABLE_TELEMETRY: "1",
           OTEL_TRACES_EXPORTER: "otlp",
+          OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: " ",
           OTEL_EXPORTER_OTLP_ENDPOINT: "https://api.telemetry.dev",
         },
       },
@@ -722,6 +724,25 @@ test("Claude Code gets no telemetry.dev key and no second trace export to teleme
     OTEL_EXPORTER_OTLP_ENDPOINT: "https://api.telemetry.dev",
   });
   expect(onlyOtlp.OTEL_TRACES_EXPORTER).toBe("none");
+  for (const [general, traces, expected] of [
+    ["https://api.telemetry.dev", "https://collector.example.com", "otlp"],
+    ["https://collector.example.com", "https://api.telemetry.dev", "none"],
+  ] as const) {
+    await drain(
+      sdk.query!({
+        prompt: "Hi",
+        options: {
+          env: {
+            CLAUDE_CODE_ENABLE_TELEMETRY: "1",
+            OTEL_TRACES_EXPORTER: "otlp",
+            OTEL_EXPORTER_OTLP_ENDPOINT: general,
+            OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: traces,
+          },
+        },
+      }),
+    );
+    expect(calls.at(-1)?.options?.env?.OTEL_TRACES_EXPORTER).toBe(expected);
+  }
   expect(
     warn.mock.calls.filter((args) => String(args.join(" ")).includes("removed otlp")),
   ).toHaveLength(1);
