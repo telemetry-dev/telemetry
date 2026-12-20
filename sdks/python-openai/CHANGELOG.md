@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.10](https://github.com/telemetry-dev/telemetry/compare/python-openai-v0.2.9...python-openai-v0.2.10) (2026-12-20)
+
+
+### Bug Fixes
+
+* **sdk-openai:** label clients on anthropic.com as anthropic ([#267](https://github.com/telemetry-dev/telemetry/issues/267)) ([3717949](https://github.com/telemetry-dev/telemetry/commit/3717949c046b5f521503060cc2631f1d0aab04cf))
+
 ## [0.2.9](https://github.com/telemetry-dev/telemetry/compare/python-openai-v0.2.8...python-openai-v0.2.9) (2026-12-01)
 
 
