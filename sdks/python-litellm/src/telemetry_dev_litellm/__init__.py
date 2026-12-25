@@ -653,7 +653,7 @@ def _responses_request(
             "top_p": _number(kwargs.get("top_p")),
             "max_tokens": _number(kwargs.get("max_output_tokens")),
             "output_type": _output_type(kwargs.get("text_format"))
-            or _output_type(kwargs.get("text")),
+            or _output_type(_field(kwargs.get("text"), "format")),
             "metadata": _request_metadata(kwargs, proxy_metadata_argument="litellm_metadata"),
             "attributes": attributes,
         },
@@ -1457,7 +1457,7 @@ class _InstrumentedResponsesStream:
                     summaries: list[dict[str, Any]] = []
                     remaining: list[dict[str, Any]] = []
                     for content_key, value in sorted(
-                        content.items(), key=lambda pair: repr(pair[0])
+                        content.items(), key=lambda pair: cast(tuple[str, Any], pair[0])
                     ):
                         materialized = self._materialize_partial(value)
                         target = (
@@ -1482,7 +1482,7 @@ class _InstrumentedResponsesStream:
             content = self._partial_content.get(key, {}).items()
             output.extend(
                 self._materialize_partial(value)
-                for _, value in sorted(content, key=lambda pair: repr(pair[0]))
+                for _, value in sorted(content, key=lambda pair: cast(tuple[str, Any], pair[0]))
             )
         return output
 

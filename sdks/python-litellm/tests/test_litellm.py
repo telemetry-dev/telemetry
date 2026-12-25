@@ -2357,6 +2357,7 @@ async def test_responses_and_aresponses_map_response_shape_and_modalities(
         temperature=0.2,
         top_p=0.8,
         max_output_tokens=64,
+        text={"format": {"type": "json_schema", "name": "scene", "schema": {"type": "object"}}},
         metadata={"tenant": "acme"},
     )
     instrument_litellm()
@@ -2370,6 +2371,7 @@ async def test_responses_and_aresponses_map_response_shape_and_modalities(
     assert sync_attrs["gen_ai.request.temperature"] == 0.2
     assert sync_attrs["gen_ai.request.top_p"] == 0.8
     assert sync_attrs["gen_ai.request.max_tokens"] == 64
+    assert sync_attrs["gen_ai.output.type"] == "json"
     assert sync_attrs["td.metadata.tenant"] == "acme"
     assert sync_attrs["gen_ai.response.id"] == "resp_123"
     assert sync_attrs["gen_ai.response.status"] == "completed"
@@ -3152,6 +3154,38 @@ def test_responses_stream_merges_seeded_textual_event_families(
     assert output[1]["content"][0]["annotations"][0]["url"] == "https://example.com"
     assert output[1]["content"][1]["transcript"] == "spoken"
     assert output[2]["code"] == "print(1)"
+
+
+@pytest.mark.parametrize("seeded", [True, False])
+def test_responses_stream_closed_early_keeps_more_than_ten_parts_in_order(
+    memory: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, seeded: bool
+) -> None:
+    texts = [f"part {index}" for index in range(12)]
+    events = [
+        SimpleNamespace(
+            type="response.reasoning_summary_text.delta",
+            output_index=0,
+            summary_index=index,
+            delta=text,
+        )
+        for index, text in enumerate(texts)
+    ]
+    if seeded:
+        item: dict[str, Any] = {"id": "reason", "type": "reasoning", "summary": []}
+        events.insert(
+            0, SimpleNamespace(type="response.output_item.added", output_index=0, item=item)
+        )
+    monkeypatch.setattr(litellm, "responses", fake_responses_stream(events))
+    instrument_litellm()
+
+    stream = llm.responses(input="hi", model="gpt-4.1-mini", stream=True)
+    for _ in events:
+        next(stream)
+    stream.close()
+
+    output = json_attr(attrs(only_span(memory))["gen_ai.output.messages"])
+    parts = output[0]["summary"] if seeded else output
+    assert [part["text"] for part in parts] == texts
 
 
 class _Opaque:
