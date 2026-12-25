@@ -1391,6 +1391,35 @@ def test_responses_send_maps_fields(memory: SimpleNamespace) -> None:
     assert json.loads(str(a["gen_ai.output.messages"])) == responses_payload()["output"]
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_responses_output_keeps_each_of_its_items(memory: SimpleNamespace, stream: bool) -> None:
+    payload = responses_payload()
+    payload["output"].insert(
+        0,
+        {
+            "id": "rs_1",
+            "type": "reasoning",
+            "summary": [{"type": "summary_text", "text": "They want a joke."}],
+        },
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if not stream:
+            return json_response(payload)
+        event = {"type": "response.completed", "sequence_number": 0, "response": payload}
+        return sse_response([event])
+
+    client = wrap_open_router(sync_client(handler))
+    result = cast(Any, client.responses.send)(
+        model="openai/gpt-4o-mini", input="Tell me a joke", stream=stream
+    )
+    if stream:
+        list(result)
+
+    a = attrs(only_span(memory))
+    assert json.loads(str(a["gen_ai.output.messages"])) == payload["output"]
+
+
 async def test_responses_send_async_maps_like_sync(memory: SimpleNamespace) -> None:
     async def handler(request: httpx.Request) -> httpx.Response:
         return json_response(responses_payload(response_id="resp_async"))
