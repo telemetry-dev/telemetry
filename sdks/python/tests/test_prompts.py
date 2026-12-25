@@ -345,6 +345,42 @@ def test_a_failed_refresh_returns_the_last_copy_and_reports_the_error(
     assert errors[1].code == "invalid_response"
 
 
+def test_a_fetch_whose_thread_cannot_start_is_a_failed_fetch(
+    server: CaptureServer,
+    make: MakeClient,
+    clock: list[float],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    errors: list[BaseException] = []
+    make(api_key="td_live_a", base_url=server.url, on_error=errors.append)
+    server.replies = [(200, reply()), (200, reply(version=13))]
+
+    class NoThread(threading.Thread):
+        def start(self) -> None:
+            raise RuntimeError("can't start new thread")
+
+    def version_without_threads() -> int | None:
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                prompts_module,
+                "threading",
+                SimpleNamespace(**{**vars(threading), "Thread": NoThread}),
+            )
+            return get_prompt("support/reply").version
+
+    with pytest.raises(PromptError) as caught:
+        version_without_threads()
+    assert caught.value.code == "network_error"
+    clock[0] += 10
+    assert get_prompt("support/reply").version == 12
+
+    clock[0] += 60
+    assert version_without_threads() == 12
+    assert [str(error) for error in errors] == ["can't start new thread"]
+    clock[0] += 60
+    wait_for(lambda: get_prompt("support/reply").version == 13)
+
+
 def test_with_no_copy_a_failed_fetch_returns_the_fallback_and_so_do_calls_for_10_seconds(
     server: CaptureServer, clock: list[float]
 ) -> None:

@@ -718,14 +718,22 @@ def _load(
             waiter = threading.Lock()
             waiter.acquire()
             pending.append(waiter)
-        if start:
+        response = entry.response
+        deadline = entry.deadline
+        pending_pid = entry.pending_pid
+    if start and pending is not None:
+        try:
             threading.Thread(
                 target=_refresh, args=(entry, pending, fetch, on_error), daemon=True
             ).start()
-        if entry.response is not None:
-            return entry.response
-        deadline = entry.deadline
-        pending_pid = entry.pending_pid
+        except Exception as exc:
+            if os.getpid() != pending_pid:
+                # A fork in a signal handler during the start, which then fails in the child.
+                return _load(key, ttl_seconds, fetch, on_error)
+            # The process is at its thread limit. As a failed fetch, it lets a later call try again.
+            _end_fetch(entry, pending, None, exc, on_error)
+    if response is not None:
+        return response
     if waiter is not None:
         while not waiter.acquire(timeout=max(0.0, min(_FORK_CHECK_S, deadline - monotonic()))):
             if os.getpid() != pending_pid:
@@ -757,6 +765,16 @@ def _refresh(
         response = fetch()
     except Exception as exc:
         error = exc
+    _end_fetch(entry, waiters, response, error, on_error)
+
+
+def _end_fetch(
+    entry: _Entry,
+    waiters: list[threading.Lock],
+    response: dict[str, Any] | None,
+    error: Exception | None,
+    on_error: Callable[[BaseException], None] | None,
+) -> None:
     with _cache_lock():
         stale = entry.response
         delay = (
