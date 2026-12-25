@@ -592,7 +592,10 @@ async function probeCapture(
   // One attempt, without the retries of an export: a failed probe only leaves content out of
   // the export that waits for it, so retrying would only delay that export.
   const sent = capture.sent();
-  const res = await transport.fetchImpl(target.url, {
+  // A plain call, not a method call: Workers and browsers reject a fetch whose `this` is not the
+  // global object.
+  const { fetchImpl } = transport;
+  const res = await fetchImpl(target.url, {
     method: "POST",
     headers: {
       ...target.headers,

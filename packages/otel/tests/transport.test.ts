@@ -1071,6 +1071,25 @@ describe("the project's capture answer", () => {
     expect(requests[1]!.text).not.toContain("telemetry.dev.capture.omitted");
   });
 
+  test("the probe calls fetch as a plain function, as Workers and browsers need", async () => {
+    const { requests, fetchImpl } = ingest([{ capture: "on" }]);
+    // A strict function called as a method of an object gets that object as `this`.
+    const strictFetch: typeof fetch = function (this: unknown, input, init) {
+      if (this !== undefined) throw new TypeError("Illegal invocation");
+
+      return fetchImpl(input, init);
+    };
+    const exporter = createTraceExporter(target, {
+      fetchImpl: strictFetch,
+      capture: createCapturePolicy(),
+    });
+
+    await exportSpans(exporter, [chatSpan()]);
+
+    expect(requests.map((request) => request.probe)).toEqual([true, false]);
+    expect(requests[1]!.text).toContain("secret-prompt");
+  });
+
   test("one probe serves the trace and log exporters of one policy", async () => {
     const { requests, fetchImpl } = ingest([{ capture: "on" }]);
     const capture = createCapturePolicy();
