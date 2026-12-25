@@ -27,6 +27,8 @@ const wrappedRealtimeConnections = new WeakSet<object>();
 let realtimeEventSequence = 0;
 const REALTIME_CORRELATION_KEY = "__telemetry_dev_response_id";
 const REALTIME_TRACE_TIMEOUT_MS = 5 * 60_000;
+// A timer with a longer delay fires after 1 ms.
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
 const REALTIME_MAX_NEW_ITEMS = 1_000;
 const REALTIME_MAX_IN_FLIGHT = 100;
 // Output and content indices past this are not kept, and the capture is marked cut.
@@ -738,7 +740,9 @@ function mapRawResponse(response: Response): SpanFields {
 function finalizeParsedValue<T>(value: T, ctx: TracePromiseContext): T | Stream<JsonValue> {
   if (ctx.streaming) {
     try {
-      return wrapStream(value, ctx.operation, ctx.span, ctx.startedAt, ctx.injectedUsage);
+      const wrapped = wrapStream(value, ctx.operation, ctx.span, ctx.startedAt, ctx.injectedUsage);
+
+      if (wrapped !== value) return wrapped;
     } catch (cause) {
       reportSpanError(ctx.span, cause);
       ctx.end({ attributes: { "telemetry.dev.capture.truncated": true } });
@@ -1765,6 +1769,8 @@ function createObservedChatStream(
     };
 
     let usage: SpanFields["usage"];
+    let responseId: string | undefined;
+    let responseModel: string | undefined;
     let sawFirst = false;
     let completedNormally = false;
     let terminalError: Error | undefined;
@@ -1803,12 +1809,12 @@ function createObservedChatStream(
 
         if (!sawFirst) {
           sawFirst = true;
-          span.update({
-            timeToFirstChunkMs: performance.now() - startedAt,
-            responseId: update.responseId,
-            responseModel: update.responseModel,
-          });
+          span.update({ timeToFirstChunkMs: performance.now() - startedAt });
         }
+
+        // Azure sends content filter chunks whose id and model are empty strings.
+        responseId ||= update.responseId;
+        responseModel ||= update.responseModel;
 
         if (update.usage) usage = update.usage;
 
@@ -1855,6 +1861,9 @@ function createObservedChatStream(
           finishReasonBudget.truncated ||
           rejectedFinishReasons.size > 0,
       );
+
+      fields.responseId = responseId;
+      fields.responseModel = responseModel;
 
       if (terminalError) fields.error = terminalError;
 
@@ -3460,9 +3469,12 @@ export function wrapOpenAIRealtime<T extends OpenAIRealtimeEmitter>(
 
     const trace = {} as RealtimeTrace;
 
-    const timer = setTimeout(() => {
-      finishTrace(trace, { error: new Error("OpenAI Realtime trace expired") });
-    }, options?.traceTimeoutMs ?? REALTIME_TRACE_TIMEOUT_MS);
+    const timer = setTimeout(
+      () => {
+        finishTrace(trace, { error: new Error("OpenAI Realtime trace expired") });
+      },
+      Math.min(options?.traceTimeoutMs ?? REALTIME_TRACE_TIMEOUT_MS, MAX_TIMER_DELAY_MS),
+    );
 
     timer.unref?.();
     Object.assign(trace, {

@@ -2634,6 +2634,57 @@ async def test_post_finish_content_filter_chunk_keeps_chat_stream_complete(
     assert json.loads(str(a["gen_ai.output.messages"])) == [{"role": "assistant", "content": "Hi"}]
 
 
+@pytest.mark.parametrize("async_mode", [False, True])
+async def test_azure_chat_stream_reports_response_id_and_model_after_prompt_filter_chunk(
+    make: Any, async_mode: bool
+) -> None:
+    memory = make()
+    blank = {"id": "", "object": "", "created": 0, "model": ""}
+    base = {
+        "id": "chatcmpl_azure_stream",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "gpt-4o-2024-11-20",
+    }
+    events: list[dict[str, Any]] = [
+        {**blank, "choices": [], "prompt_filter_results": [{"prompt_index": 0}]},
+        {
+            **base,
+            "choices": [
+                {"index": 0, "delta": {"role": "assistant", "content": "Hi"}, "finish_reason": None}
+            ],
+        },
+        {**base, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+        {
+            **blank,
+            "choices": [{"index": 0, "finish_reason": None, "content_filter_results": {}}],
+        },
+    ]
+
+    if async_mode:
+
+        async def handler(_request: httpx.Request) -> httpx.Response:
+            return sse_response(events)
+
+        client = wrap_openai(async_client(handler))
+        stream = await cast(Any, client.chat.completions.create)(
+            model="my-deployment", messages=CHAT_MESSAGES, stream=True
+        )
+        delivered = [item async for item in stream]
+        await client.close()
+    else:
+        client = wrap_openai(sync_client(lambda _request: sse_response(events)))
+        stream = cast(Any, client.chat.completions.create)(
+            model="my-deployment", messages=CHAT_MESSAGES, stream=True
+        )
+        delivered = list(stream)
+
+    assert len(delivered) == len(events)
+    a = attrs(only_span(memory))
+    assert a["gen_ai.response.id"] == "chatcmpl_azure_stream"
+    assert a["gen_ai.response.model"] == "gpt-4o-2024-11-20"
+
+
 def test_chat_streaming_omits_bounded_prefix_when_mask_cannot_inspect_complete_output(
     make: Any,
 ) -> None:

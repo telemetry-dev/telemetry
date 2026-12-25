@@ -1759,6 +1759,8 @@ class _InstrumentedStream:
         self._rejected_finish_reasons: set[int] = set()
         self._unterminated_choices: set[int] = set()
         self._usage: dict[str, int | float] | None = None
+        self._response_id: str | None = None
+        self._response_model: str | None = None
         self._saw_first = False
         self._completed_normally = False
         self._consume: Iterator[Any] | None = None
@@ -1827,7 +1829,7 @@ class _InstrumentedStream:
                 )
             )
         )
-        return _chat_partial(
+        fields = _chat_partial(
             self._states,
             self._finish_reason_states,
             self._usage,
@@ -1840,6 +1842,9 @@ class _InstrumentedStream:
             or self._finish_reason_budget.truncated
             or bool(self._rejected_finish_reasons),
         )
+        fields["response_id"] = self._response_id
+        fields["response_model"] = self._response_model
+        return fields
 
     def _finish(self) -> None:
         self._end(**self._partial())
@@ -1892,10 +1897,11 @@ class _InstrumentedStream:
         if not self._saw_first:
             self._saw_first = True
             self._handle.update(
-                time_to_first_chunk_ms=(time.perf_counter() - self._started_at) * 1000,
-                response_id=update.get("response_id"),
-                response_model=update.get("response_model"),
+                time_to_first_chunk_ms=(time.perf_counter() - self._started_at) * 1000
             )
+        # Azure sends content filter chunks whose id and model are empty strings.
+        self._response_id = self._response_id or update.get("response_id")
+        self._response_model = self._response_model or update.get("response_model")
         if update.get("usage") is not None:
             self._usage = update["usage"]
 
@@ -1923,6 +1929,8 @@ class _InstrumentedAsyncStream:
         self._rejected_finish_reasons: set[int] = set()
         self._unterminated_choices: set[int] = set()
         self._usage: dict[str, int | float] | None = None
+        self._response_id: str | None = None
+        self._response_model: str | None = None
         self._saw_first = False
         self._completed_normally = False
         self._consume: AsyncIterator[Any] | None = None
@@ -1994,7 +2002,7 @@ class _InstrumentedAsyncStream:
                 )
             )
         )
-        return _chat_partial(
+        fields = _chat_partial(
             self._states,
             self._finish_reason_states,
             self._usage,
@@ -2007,6 +2015,9 @@ class _InstrumentedAsyncStream:
             or self._finish_reason_budget.truncated
             or bool(self._rejected_finish_reasons),
         )
+        fields["response_id"] = self._response_id
+        fields["response_model"] = self._response_model
+        return fields
 
     def _finish(self) -> None:
         self._end(**self._partial())
@@ -2061,10 +2072,11 @@ class _InstrumentedAsyncStream:
         if not self._saw_first:
             self._saw_first = True
             self._handle.update(
-                time_to_first_chunk_ms=(time.perf_counter() - self._started_at) * 1000,
-                response_id=update.get("response_id"),
-                response_model=update.get("response_model"),
+                time_to_first_chunk_ms=(time.perf_counter() - self._started_at) * 1000
             )
+        # Azure sends content filter chunks whose id and model are empty strings.
+        self._response_id = self._response_id or update.get("response_id")
+        self._response_model = self._response_model or update.get("response_model")
         if update.get("usage") is not None:
             self._usage = update["usage"]
 

@@ -1064,6 +1064,62 @@ test("chat streams send the request unchanged by default", async () => {
   ]);
 });
 
+test("a stream request that resolves to a finished completion records it", async () => {
+  const spans = setupSpans();
+
+  const completion = {
+    id: "chatcmpl_finished",
+    model: "gpt-4o-2024-11-20",
+    choices: [
+      { index: 0, message: { role: "assistant", content: "Hello" }, finish_reason: "stop" },
+    ],
+  };
+
+  const client = wrapOpenAI({
+    chat: { completions: { create: async (_params: unknown) => completion } },
+    responses: { create() {} },
+    embeddings: { create() {} },
+  });
+
+  const result = await client.chat.completions.create({
+    model: "gpt-4o",
+    messages: [],
+    stream: true,
+  });
+
+  expect(result).toBe(completion);
+  const span = await exportedSpan(spans);
+  expect(span.attributes["gen_ai.response.id"]).toBe("chatcmpl_finished");
+  expect(jsonAttr(span, "gen_ai.output.messages")).toEqual([
+    { role: "assistant", content: "Hello" },
+  ]);
+});
+
+test("a stream request that resolves to a plain async iterable returns it and ends the span", async () => {
+  const spans = setupSpans();
+
+  const source = (async function* () {
+    yield "chunk";
+  })();
+
+  const client = wrapOpenAI({
+    chat: { completions: { create: async (_params: unknown) => source } },
+    responses: { create() {} },
+    embeddings: { create() {} },
+  });
+
+  const stream = await client.chat.completions.create({
+    model: "gpt-4o",
+    messages: [],
+    stream: true,
+  });
+
+  expect(stream).toBe(source);
+  expect(await collectStream(stream)).toEqual(["chunk"]);
+  const span = await exportedSpan(spans);
+  expect(span.attributes["gen_ai.request.model"]).toBe("gpt-4o");
+});
+
 test("chat streams bound retained content without changing events or usage", async () => {
   const spans = setupSpans();
   const states = observeChatChoiceStates();
@@ -4483,6 +4539,51 @@ test("AzureOpenAI clients report Azure provider for wrapped and global instrumen
   expect(global?.attributes["gen_ai.provider.name"]).toBe("azure.ai.openai");
 });
 
+test("Azure chat streams report the response id and model that follow the prompt filter chunk", async () => {
+  const spans = setupSpans();
+  const blank = { id: "", object: "", created: 0, model: "" };
+
+  const base = {
+    id: "chatcmpl_azure_stream",
+    object: "chat.completion.chunk",
+    created: 1,
+    model: "gpt-4o-2024-11-20",
+  };
+
+  const fake = createFakeFetch(
+    sseResponse([
+      { ...blank, choices: [], prompt_filter_results: [{ prompt_index: 0 }] },
+      {
+        ...base,
+        choices: [{ index: 0, delta: { role: "assistant", content: "Hi" }, finish_reason: null }],
+      },
+      { ...base, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+      { ...blank, choices: [{ index: 0, finish_reason: null, content_filter_results: {} }] },
+    ]),
+  );
+
+  const client = wrapOpenAI(
+    new AzureOpenAI({
+      apiKey: "test",
+      apiVersion: "2024-10-21",
+      endpoint: "https://example.azure.com",
+      fetch: fake.fetch,
+      maxRetries: 0,
+    }),
+  );
+
+  const stream = await client.chat.completions.create({
+    model: "my-deployment",
+    messages: [{ role: "user", content: "Say hi" }],
+    stream: true,
+  });
+
+  expect(await collectStream(stream)).toHaveLength(4);
+  const span = await exportedSpan(spans);
+  expect(span.attributes["gen_ai.response.id"]).toBe("chatcmpl_azure_stream");
+  expect(span.attributes["gen_ai.response.model"]).toBe("gpt-4o-2024-11-20");
+});
+
 test("wrapOpenAI supports require-created streams and Azure clients", async () => {
   const spans = setupSpans();
   const require = createRequire(import.meta.url);
@@ -6576,6 +6677,37 @@ test("realtime expires pending and active traces, enforces cap, and ignores late
   emit({ type: "response.done", response: { id: "late", status: "completed", output: [] } });
   expect(spans.getFinishedSpans()).toHaveLength(3);
   wrapped.close();
+});
+
+test("realtime keeps traces open when traceTimeoutMs is longer than a timer can wait", async () => {
+  const spans = setupSpans();
+  vi.useFakeTimers();
+  const listeners = new Map<string, Array<(...args: unknown[]) => void>>();
+  const sent: Array<{ response?: object }> = [];
+
+  const connection = {
+    send(event: unknown) {
+      sent.push(event as { response?: object });
+    },
+    close() {},
+    on(event: string, listener: (...args: unknown[]) => void) {
+      listeners.set(event, [...(listeners.get(event) ?? []), listener]);
+    },
+    off() {},
+  };
+
+  const wrapped = wrapOpenAIRealtime(connection, { traceTimeoutMs: 30 * 24 * 60 * 60_000 });
+  const emit = (value: unknown) => listeners.get("event")?.forEach((listener) => listener(value));
+
+  wrapped.send({ type: "response.create" });
+  vi.advanceTimersByTime(60_000);
+  vi.useRealTimers();
+  emit({ type: "response.created", response: { id: "long", ...sent[0]?.response } });
+  emit({ type: "response.done", response: { id: "long", status: "completed", output: [] } });
+
+  const span = await exportedSpan(spans);
+  expect(span.status.code).toBe(SPAN_STATUS_UNSET);
+  expect(span.attributes["gen_ai.response.id"]).toBe("long");
 });
 
 test.each([0, -1, 1.5, Number.NaN])("realtime rejects invalid maxInFlight %s", (maxInFlight) => {
