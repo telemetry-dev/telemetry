@@ -16,6 +16,7 @@ import { createConnection, type Socket } from "node:net";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { parseArgs } from "node:util";
 
 import { configPath, readConfigFile } from "./config.ts";
 import { socketPath, tryLock, unlock } from "./daemon.ts";
@@ -41,7 +42,8 @@ const LOCK_RETRY_MS = 50;
  * telemetry-dev entries are replaced, other hooks are preserved.
  */
 export async function runInstall(cliPath: string, args: string[]): Promise<void> {
-  const apiKey = flag(args, "--api-key") ?? process.env.TELEMETRY_DEV_API_KEY;
+  const flags = parseFlags(args);
+  const apiKey = flags["api-key"] ?? process.env.TELEMETRY_DEV_API_KEY;
 
   if (!apiKey) {
     process.stderr.write(
@@ -51,14 +53,14 @@ export async function runInstall(cliPath: string, args: string[]): Promise<void>
   }
 
   const config = Object.fromEntries([["apiKey", apiKey]]);
-  const baseUrl = flag(args, "--base-url") ?? process.env.TELEMETRY_DEV_BASE_URL;
+  const baseUrl = flags["base-url"] ?? process.env.TELEMETRY_DEV_BASE_URL;
 
   if (baseUrl) config.baseUrl = baseUrl;
-  const environment = flag(args, "--environment") ?? process.env.TELEMETRY_DEV_ENVIRONMENT;
+  const environment = flags.environment ?? process.env.TELEMETRY_DEV_ENVIRONMENT;
 
   if (environment) config.environment = environment;
-  const captureInputFlag = booleanFlag(args, "--capture-input");
-  const captureOutputFlag = booleanFlag(args, "--capture-output");
+  const captureInputFlag = readBoolean("--capture-input", flags["capture-input"]);
+  const captureOutputFlag = readBoolean("--capture-output", flags["capture-output"]);
   const file = configPath();
   const hooksPath = join(homedir(), ".cursor", "hooks.json");
   const command = hookCommand(cliPath);
@@ -198,23 +200,35 @@ function stopDaemon(): Promise<void> {
   return promise;
 }
 
-function flag(args: string[], name: string): string | undefined {
-  const index = args.indexOf(name);
+/** Stops on an unknown flag: ignoring a mistyped capture flag would leave capture on. */
+function parseFlags(args: string[]) {
+  const option = { type: "string" } as const;
 
-  if (index < 0) return undefined;
-  const value = args[index + 1];
+  try {
+    return parseArgs({
+      args,
+      options: {
+        "api-key": option,
+        "base-url": option,
+        environment: option,
+        "capture-input": option,
+        "capture-output": option,
+      },
+    }).values;
+  } catch (error) {
+    const { code, message } = error as NodeJS.ErrnoException;
 
-  if (value === undefined || value.startsWith("--")) {
-    process.stderr.write(`Missing value for ${name}.\n`);
+    const problem =
+      code === "ERR_PARSE_ARGS_INVALID_OPTION_VALUE"
+        ? `Missing value for ${/--[\w-]+/.exec(message)?.[0]}`
+        : message;
+
+    process.stderr.write(`${problem}.\n`);
     process.exit(1);
   }
-
-  return value;
 }
 
-function booleanFlag(args: string[], name: string): boolean | undefined {
-  const value = flag(args, name);
-
+function readBoolean(name: string, value: string | undefined): boolean | undefined {
   if (value === undefined) return undefined;
 
   if (value === "true" || value === "false") return value === "true";

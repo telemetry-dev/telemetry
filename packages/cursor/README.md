@@ -52,7 +52,9 @@ parts:
   its first start.
 - `telemetry-dev-cursor daemon` — the first hook starts it on demand. It
   holds open spans across hook processes and exports batched OTLP. It stops
-  after 15 minutes without events.
+  after 15 minutes without events. If a turn is still open, for example because
+  the agent was killed, it waits for 24 hours without events, then exports the
+  turn as `incomplete` and stops.
 
 ## Configuration
 
@@ -87,7 +89,8 @@ takes effect only after the daemon restarts. To apply an edit to these keys,
 run `install` again: it keeps them and stops the daemon, and the next hook
 event starts it with the new settings. `install` rewrites the other keys, so
 pass `--api-key` and any `--base-url` or `--environment` again (or set their
-env vars). It does not keep `serviceName`.
+env vars). It does not keep `serviceName`. If you pass a flag that `install`
+does not know, it stops with an error and changes nothing.
 
 Overlapping `install` and `uninstall` runs wait for each other, so a
 reinstall never writes back capture settings that another `install` has just

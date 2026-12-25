@@ -24,7 +24,7 @@ import { afterEach, describe, expect, expectTypeOf, onTestFinished, test, vi } f
 import { sessionSpanContext } from "../../otel/src/index.ts";
 
 import { fileConfig, resetForTesting, type TelemetryDevCursorOptions } from "../src/config.ts";
-import { listen, readPipeKey, tryLock, unlock } from "../src/daemon.ts";
+import { exitWhenIdle, listen, readPipeKey, tryLock, unlock } from "../src/daemon.ts";
 import { send } from "../src/hook.ts";
 import { runInstall, runUninstall } from "../src/install.ts";
 import { createCursorTelemetry, type CursorTelemetry } from "../src/telemetry.ts";
@@ -900,6 +900,18 @@ describe("titles", () => {
       }
     },
   );
+
+  test("a masked client keeps prompt text out of the span name", async () => {
+    const { spans, telemetry } = makeHarness({ mask: () => "[masked]" });
+    telemetry.handle(event("beforeSubmitPrompt", { prompt: "password is hunter2" }));
+    telemetry.handle(event("stop", { status: "completed" }));
+    await flush();
+
+    const agent = agentSpans(spans, "cursor")[0]!;
+    expect(agent.name).toBe("invoke_agent cursor");
+    expect(agent.attributes["gen_ai.input.messages"]).toContain("[masked]");
+  });
+
   test("title lookup rejects path escapes and dot segments", () => {
     const cases = [
       { conversationId: ".", metaDir: ["hash1"] },
@@ -1240,6 +1252,90 @@ describe("stale state across turns", () => {
     await telemetry.settle();
   });
 
+  test("sessionEnd without a conversation_id leaves the sole open turn of another session open", async () => {
+    const { spans, telemetry } = makeHarness();
+    telemetry.handle(event("beforeSubmitPrompt", { prompt: "a", session_id: "sess-1" }));
+    telemetry.handle({ hook_event_name: "sessionEnd", session_id: "sess-2", reason: "completed" });
+    expect(telemetry.open()).toBe(true);
+
+    telemetry.handle({ hook_event_name: "sessionEnd", session_id: "sess-1", reason: "aborted" });
+    await flush();
+
+    expect(telemetry.open()).toBe(false);
+    const agents = agentSpans(spans, "cursor");
+    expect(agents).toHaveLength(1);
+    expect(agents[0]!.attributes["gen_ai.response.finish_reasons"]).toEqual(["aborted"]);
+  });
+
+  test("a subagent resumed after its session ended claims the new Task call", async () => {
+    const { spans, telemetry } = makeHarness();
+
+    const runTask = (prompt: string): void => {
+      telemetry.handle(
+        event("preToolUse", {
+          tool_name: "Task",
+          tool_use_id: "task-call-1",
+          tool_input: { prompt, subagent_type: "explore" },
+        }),
+      );
+      telemetry.handle(
+        event("afterAgentThought", {
+          conversation_id: "sub-1",
+          generation_id: "sub-1",
+          text: "thinking",
+        }),
+      );
+    };
+
+    runTask("first task");
+    telemetry.handle(event("sessionEnd", { reason: "aborted" }));
+    runTask("second task");
+    telemetry.handle(
+      event("postToolUse", {
+        tool_name: "Task",
+        tool_use_id: "task-call-1",
+        tool_output: "second result",
+      }),
+    );
+    telemetry.handle(event("sessionEnd", { reason: "completed" }));
+    await flush();
+
+    expect(telemetry.open()).toBe(false);
+    const [first, second] = agentSpans(spans, "explore");
+    expect(first!.attributes["gen_ai.input.messages"]).toContain("first task");
+    expect(first!.attributes["gen_ai.response.finish_reasons"]).toEqual(["incomplete"]);
+    expect(second!.attributes["gen_ai.input.messages"]).toContain("second task");
+    expect(second!.attributes["gen_ai.output.messages"]).toContain("second result");
+    expect(second!.attributes["gen_ai.response.finish_reasons"]).toEqual(["completed"]);
+  });
+
+  test("a subagentStop after the end of its session opens no turn and adds no span", async () => {
+    const { spans, telemetry } = makeHarness();
+    telemetry.handle(event("beforeSubmitPrompt", { prompt: "root" }));
+    telemetry.handle(
+      event("subagentStart", {
+        subagent_id: "sub-1",
+        parent_conversation_id: "conv-1",
+        subagent_type: "explore",
+      }),
+    );
+    telemetry.handle(event("afterAgentResponse", { conversation_id: "sub-1", text: "found it" }));
+    telemetry.handle(event("stop", { status: "aborted" }));
+    telemetry.handle(event("sessionEnd", { reason: "aborted" }));
+    telemetry.handle(
+      event("subagentStop", {
+        subagent_type: "explore",
+        status: "aborted",
+        agent_transcript_path: "/tmp/cursor/sub-1/transcript.txt",
+      }),
+    );
+    await flush();
+
+    expect(telemetry.open()).toBe(false);
+    expect(agentSpans(spans, "cursor")).toHaveLength(1);
+    expect(agentSpans(spans, "explore")).toHaveLength(1);
+  });
+
   test("a nested subagent's stop in its parent's context ends the child, not the parent", async () => {
     const { spans, telemetry } = makeHarness();
     telemetry.handle(event("beforeSubmitPrompt", { prompt: "root" }));
@@ -1476,6 +1572,35 @@ describe.skipIf(process.platform === "win32")("daemon socket protocol", () => {
   });
 });
 
+describe("idle daemon", () => {
+  const minute = 60 * 1000;
+  const hour = 60 * minute;
+
+  test("shuts down after 15 idle minutes, or 24 idle hours while a turn is open", () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    onTestFinished(() => void vi.useRealTimers());
+    const { telemetry } = makeHarness();
+    const server = createServer();
+    const shutdown = vi.fn();
+    exitWhenIdle(server, telemetry, shutdown);
+
+    telemetry.handle(event("beforeSubmitPrompt", { prompt: "x" }));
+    server.emit("connection");
+    vi.advanceTimersByTime(23 * hour);
+    // Each event starts the wait again.
+    server.emit("connection");
+    vi.advanceTimersByTime(23 * hour);
+    expect(shutdown).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(hour);
+    expect(shutdown).toHaveBeenCalledTimes(1);
+
+    telemetry.handle(event("stop", { status: "completed" }));
+    server.emit("connection");
+    vi.advanceTimersByTime(15 * minute);
+    expect(shutdown).toHaveBeenCalledTimes(2);
+  });
+});
+
 describe("install and uninstall", () => {
   test("install preserves foreign hooks and reinstall replaces its own entries across path changes", async () => {
     const home = mkdtempSync(join(tmpdir(), "cursor-home-"));
@@ -1534,6 +1659,19 @@ describe("install and uninstall", () => {
 
     try {
       await runInstall("/opt/telemetry/cli.js", [
+        "--api-key=td_live_test",
+        "--base-url=https://example.test/?a=b",
+        "--capture-input=true",
+        "--capture-output=false",
+      ]);
+      expect(readConfig()).toMatchObject({
+        apiKey: "td_live_test",
+        baseUrl: "https://example.test/?a=b",
+        captureInput: true,
+        captureOutput: false,
+      });
+
+      await runInstall("/opt/telemetry/cli.js", [
         "--api-key",
         "td_live_test",
         "--capture-input",
@@ -1556,6 +1694,15 @@ describe("install and uninstall", () => {
       ).rejects.toThrow("exit(1)");
       expect(stderr).toHaveBeenCalledWith("--capture-output must be true or false.\n");
       expect(snapshot()).toEqual(installed);
+
+      for (const args of [["--capture-inputs=false"], ["--capture-input", "false", "true"]]) {
+        await expect(
+          runInstall("/opt/telemetry/cli.js", ["--api-key", "td_live_x", ...args]),
+        ).rejects.toThrow("exit(1)");
+        expect(snapshot(), args.join(" ")).toEqual(installed);
+      }
+
+      expect(stderr).toHaveBeenCalledWith("Unknown option '--capture-inputs'.\n");
 
       for (const content of ['{"captureInput":false', '[{"captureInput":false}]']) {
         writeFileSync(configFile, content);

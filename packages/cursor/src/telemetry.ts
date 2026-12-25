@@ -1,5 +1,6 @@
 import {
   captureEnabled,
+  captureMasked,
   flush,
   log,
   startSpan,
@@ -75,6 +76,8 @@ interface SubagentLink {
   task?: string;
   /** True once the subagent's turn span has ended, so subagentStop must not re-emit it. */
   closed: boolean;
+  /** True after a subagentStart: only a host that sends it also sends a subagentStop. */
+  awaitsStop: boolean;
 }
 
 /**
@@ -231,9 +234,11 @@ export function createCursorTelemetry(
     }
 
     // Cursor derives chat titles from the prompt, so they count as input too.
-    const name = captureEnabled("input")
-      ? (titleFor(conversationId) ?? turn.fallbackName)
-      : undefined;
+    // The mask does not run on span names, so a masked client leaves both out.
+    const name =
+      captureEnabled("input") && !captureMasked()
+        ? (titleFor(conversationId) ?? turn.fallbackName)
+        : undefined;
     turn.span.end({ name, ...fields });
   }
 
@@ -274,7 +279,13 @@ export function createCursorTelemetry(
 
       if (wait) {
         wait.claimedBy = conversationId;
-        link = { parent: wait.parent, type: wait.type, task: wait.task, closed: false };
+        link = {
+          parent: wait.parent,
+          type: wait.type,
+          task: wait.task,
+          closed: false,
+          awaitsStop: false,
+        };
         subagents.set(conversationId, link);
       }
     }
@@ -328,13 +339,16 @@ export function createCursorTelemetry(
 
   function handleEvent(event: JsonRecord): void {
     const name = str(event, "hook_event_name");
+    const sessionId = str(event, "session_id");
     // A terminal event without a conversation_id still closes the sole open
-    // turn, so a harness that omits the field cannot leak an open span.
-    const soleTurn = turns.size === 1 ? [...turns.keys()][0] : undefined;
+    // turn, so a harness that omits the field cannot leak an open span. A turn
+    // known to belong to another session stays open.
+    const [soleId, soleTurn] = turns.size === 1 ? [...turns][0]! : [];
+    const sameSession = !sessionId || !soleTurn?.sessionId || soleTurn.sessionId === sessionId;
 
     const conversationId =
       str(event, "conversation_id") ??
-      (name === "stop" || name === "sessionEnd" ? soleTurn : undefined);
+      ((name === "stop" || name === "sessionEnd") && sameSession ? soleId : undefined);
 
     const now = Date.now();
     const generationId = str(event, "generation_id");
@@ -357,7 +371,6 @@ export function createCursorTelemetry(
           active.lastEvent = now;
 
           if (generationId) active.generations.add(generationId);
-          const sessionId = str(event, "session_id");
 
           if (sessionId) active.sessionId = sessionId;
         }
@@ -366,8 +379,6 @@ export function createCursorTelemetry(
 
     switch (name) {
       case "sessionStart": {
-        const sessionId = str(event, "session_id");
-
         if (sessionId) sessions.add(sessionId);
         emit(event, "info", "Session started", {
           "cursor.composer_mode": str(event, "composer_mode"),
@@ -383,7 +394,6 @@ export function createCursorTelemetry(
           "cursor.session_end_reason": reason,
           "cursor.error.message": str(event, "error_message"),
         });
-        const sessionId = str(event, "session_id");
 
         if (sessionId) sessions.delete(sessionId);
 
@@ -406,6 +416,14 @@ export function createCursorTelemetry(
                 : undefined,
             finishReason: reason === "error" ? undefined : (reason ?? "incomplete"),
           });
+        }
+
+        // The CLI sends no subagentStop, so the links of its subagents go here.
+        // On other hosts a late subagentStop still needs the link.
+        for (const [id, link] of subagents) {
+          if (link.awaitsStop || !targets.has(link.parent)) continue;
+          subagents.delete(id);
+          targets.add(id);
         }
 
         void flush().catch((error) => onError?.(asError(error)));
@@ -538,6 +556,7 @@ export function createCursorTelemetry(
             model: str(event, "subagent_model"),
             task: str(event, "task"),
             closed: false,
+            awaitsStop: true,
           };
 
           if (subagentId) subagents.set(subagentId, link);
