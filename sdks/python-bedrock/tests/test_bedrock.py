@@ -1293,6 +1293,43 @@ def test_claude_final_usage_precedes_metrics(
     assert span.attributes["gen_ai.usage.output_tokens"] == (7 if count == 0 else 16)
 
 
+def test_claude_invoke_records_the_token_metric(
+    memory: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    usage = {"input_tokens": 20, "cache_read_input_tokens": 2, "output_tokens": 9}
+    raw = _body({"usage": usage})
+    client = _client("bedrock-runtime")
+    _stub_api_call(
+        client,
+        [{"body": StreamingBody(io.BytesIO(raw), len(raw)), "contentType": "application/json"}],
+        monkeypatch,
+    )
+    wrap_bedrock(client)
+    response = client.invoke_model(  # type: ignore[attr-defined]
+        modelId="anthropic.claude", body=_body({"messages": []})
+    )
+    response["body"].read()
+    list(
+        _claude_invoke_stream(
+            monkeypatch,
+            [
+                {"type": "message_start", "message": {"usage": {**usage, "output_tokens": 1}}},
+                {"type": "message_delta", "delta": {}, "usage": {"output_tokens": 9}},
+            ],
+        )
+    )
+
+    tokens = {
+        point.attributes["gen_ai.token.type"]: (point.count, point.sum)
+        for resource in memory.metric_reader.get_metrics_data().resource_metrics
+        for scope in resource.scope_metrics
+        for metric in scope.metrics
+        if metric.name == "gen_ai.client.token.usage"
+        for point in metric.data.data_points
+    }
+    assert tokens == {"input": (2, 2 * 22), "output": (2, 2 * 9)}
+
+
 def test_invoke_model_provider_native_and_streaming_body(
     memory: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:

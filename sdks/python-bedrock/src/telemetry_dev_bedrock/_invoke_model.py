@@ -15,14 +15,13 @@ _CLAUDE_USAGE_KEYS = (
 )
 
 
-def usage_number(value: Any) -> float | None:
+def usage_number(value: Any) -> int | float | None:
     if not isinstance(value, int | float) or isinstance(value, bool):
         return None
     try:
-        number = float(value)
+        return value if math.isfinite(value) else None
     except OverflowError:
         return None
-    return number if math.isfinite(number) else None
 
 
 def claude_usage_fields(usage: dict[str, Any]) -> dict[str, Any]:
