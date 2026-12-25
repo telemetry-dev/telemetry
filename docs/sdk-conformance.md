@@ -344,8 +344,8 @@ their arguments, so a handler finds its tool call by the tool name and arguments
 with `label=<label>` (default `production`) or `version=<n>`, the `Authorization: Bearer <key>`
 header, and the SDK header. `{baseUrl}` is the `baseUrl` / `base_url` option, then the base URL of
 an enabled `init()`, then `TELEMETRY_DEV_BASE_URL`, then `https://api.telemetry.dev`, so prompts
-come from the host that telemetry goes to. For the prompt request, an empty value counts as unset.
-The two SDKs keep one copy per base URL, API key fingerprint, name, and label or version.
+come from the host that telemetry goes to. An empty base URL counts as unset, also for telemetry
+export. The two SDKs keep one copy per base URL, API key fingerprint, name, and label or version.
 Concurrent calls share one fetch.
 
 - Cache: when the copy is older than `cacheTtlSeconds` / `cache_ttl_seconds` (default 60), a call

@@ -25,6 +25,7 @@ import { captureProbeAnswer, setup } from "./helpers.ts";
 afterEach(async () => {
   await shutdown();
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
 });
 
 test("primitives are safe no-ops before init", async () => {
@@ -604,6 +605,26 @@ test("OTLP requests identify the calling SDK package", async () => {
   await flush();
 
   expect(requests[0]?.headers.get("x-telemetry-dev-sdk")).toBe("@telemetry-dev/cursor");
+});
+
+test("an empty base URL counts as unset", async () => {
+  vi.stubEnv("TELEMETRY_DEV_BASE_URL", "");
+  const urls: string[] = [];
+  init({
+    apiKey: "td_live_test",
+    baseUrl: "",
+    exportMode: "immediate",
+    fetch: async (input) => {
+      urls.push(new Request(input).url);
+
+      return new Response(null, { status: 200 });
+    },
+  });
+
+  startSpan("s").end();
+  await flush();
+
+  expect(urls.at(-1)).toBe("https://api.telemetry.dev/v1/traces");
 });
 
 test("an ingest outage reaches onError once until an export gets through again", async () => {
