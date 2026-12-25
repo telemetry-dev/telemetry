@@ -1093,10 +1093,9 @@ def _wait_for_result(api: Api, experiment_id: str) -> tuple[ExperimentResult, ob
 def _check_result(result: ExperimentResult, runs_per_item: int) -> None:
     """In CI mode, a failed check or an experiment that did not complete fails the run."""
     if result.status != "completed":
-        reason = f": {result.error}" if result.error else ""
         raise ExperimentError(
             "experiment_failed",
-            f"The experiment {result.name} {result.status}{reason}. {result.url}",
+            f"The experiment {result.name} {_failed_text(result)}. {result.url}",
             result=result,
         )
     if result.check_status != "failed":
@@ -1110,6 +1109,11 @@ def _check_result(result: ExperimentResult, runs_per_item: int) -> None:
         f"The check of {result.name} failed{detail}. {result.url}",
         result=result,
     )
+
+
+def _failed_text(result: ExperimentResult) -> str:
+    """The status and the error, without the final period of the error, which the caller adds."""
+    return result.status + (f": {result.error.removesuffix('.')}" if result.error else "")
 
 
 def _items_failed_text(result: ExperimentResult, runs_per_item: int) -> str:
@@ -1177,7 +1181,7 @@ def _js_string(number: float) -> str:
 
 def _describe(result: ExperimentResult, runs_per_item: int) -> str:
     if result.status != "completed":
-        outcome = result.status + (f": {result.error}" if result.error else "")
+        outcome = _failed_text(result)
     elif result.check_status is None:
         outcome = "completed"
     else:

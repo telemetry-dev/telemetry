@@ -1320,7 +1320,7 @@ def test_a_result_without_check_status_is_an_invalid_response() -> None:
 
 
 def test_in_ci_mode_an_experiment_that_fails_raises_with_its_error(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setenv("CI", "1")
     with fake_api(
@@ -1331,8 +1331,12 @@ def test_in_ci_mode_an_experiment_that_fails_raises_with_its_error(
 
     assert caught.value.code == "experiment_failed"
     assert str(caught.value) == (
-        "The experiment support-golden-v3 failed: 0 of 2 items ran. Each one failed.. "
+        "The experiment support-golden-v3 failed: 0 of 2 items ran. Each one failed. "
         f"{EXPERIMENT_URL}"
+    )
+    assert capsys.readouterr().out.endswith(
+        "Experiment support-golden-v3 failed: 0 of 2 items ran. Each one failed. "
+        f"{EXPERIMENT_URL}\n"
     )
 
 
