@@ -13,7 +13,7 @@ import time
 import tracemalloc
 import types
 from collections.abc import AsyncIterator, Callable, Coroutine, Iterator, Mapping, Sequence
-from io import StringIO
+from io import BytesIO, StringIO
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
@@ -719,6 +719,26 @@ def test_create_normalizes_nested_iterable_content_before_capture(
     assert requests[0]["messages"] == expected
     a = attrs(only_span(memory))
     assert json.loads(str(a["gen_ai.input.messages"])) == expected
+
+
+def test_create_leaves_a_base64_file_for_the_sdk_to_read(memory: SimpleNamespace) -> None:
+    requests: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request_json(request))
+        return json_response(message_payload())
+
+    client = wrapped_sync_client(handler)
+    source = {"type": "base64", "media_type": "image/png", "data": BytesIO(b"\x89PNG\r\n\x1a\n")}
+    client.messages.create(
+        model="claude-sonnet-4-6",
+        max_tokens=64,
+        messages=[{"role": "user", "content": [{"type": "image", "source": source}]}],
+    )
+
+    assert requests[0]["messages"][0]["content"][0]["source"]["data"] == "iVBORw0KGgo="
+    (message,) = json.loads(str(attrs(only_span(memory))["gen_ai.input.messages"]))
+    assert message["content"][0]["source"]["data"].startswith("<_io.BytesIO")
 
 
 def test_tool_use_response_output_is_preserved(memory: SimpleNamespace) -> None:

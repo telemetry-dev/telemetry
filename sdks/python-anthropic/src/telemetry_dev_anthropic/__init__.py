@@ -9,7 +9,7 @@ import time
 import types
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping, Sequence
 from functools import wraps
-from io import StringIO
+from io import IOBase, StringIO
 from typing import Any, Final, TypeVar, cast
 
 import anthropic
@@ -142,7 +142,8 @@ def _sequence_items(value: Any) -> list[Any]:
 
 
 def _request_iterable(value: Any) -> Any:
-    if isinstance(value, str | bytes | bytearray):
+    # A file iterates over its lines, but the SDK reads it whole and encodes it as base64.
+    if isinstance(value, str | bytes | bytearray | IOBase):
         return value
     if callable(getattr(value, "model_dump", None)):
         return value
