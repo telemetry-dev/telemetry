@@ -26,6 +26,7 @@ function capture() {
         spans.push(...batch);
       },
       recordDuration: (_seconds: number, attributes: Attributes) => durations.push(attributes),
+      recordTokens: () => {},
     },
   };
 }
