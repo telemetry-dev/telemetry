@@ -31,6 +31,7 @@ from conftest import MakeProcessor
 from openai import AsyncOpenAI
 from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.trace import StatusCode
+from pydantic import BaseModel, Field, field_serializer
 
 import telemetry_dev_openai_agents
 
@@ -546,6 +547,55 @@ async def test_without_sensitive_data_no_content_is_sent_as_null(make: MakeProce
     spans = exporter.get_finished_spans()
     assert [k for s in spans for k, v in attrs(s).items() if v == "null"] == []
     assert attrs(one(spans, "execute_tool lookup"))["gen_ai.tool.name"] == "lookup"
+
+
+class Export(BaseModel):
+    name: str
+    data: bytes
+    token: str = Field(exclude=True)
+
+
+@function_tool
+async def export() -> Export:
+    """Export the report."""
+    return Export(name="q3", data=b"\xff", token="secret")
+
+
+async def test_a_tool_result_that_json_rejects_keeps_its_span_and_fields(
+    make: MakeProcessor,
+) -> None:
+    _, exporter = make()
+    model = responses_model([function_call("export", {}, "call_1")], [MESSAGE])
+
+    await Runner.run(Agent(name="assistant", model=model, tools=[export]), "go")
+
+    tool = attrs(one(exporter.get_finished_spans(), "execute_tool export"))
+    assert tool["gen_ai.tool.call.id"] == "call_1"
+    assert json.loads(tool["gen_ai.tool.call.result"]) == {"name": "q3", "data": r"b'\xff'"}
+
+
+class Broken(BaseModel):
+    name: str
+
+    @field_serializer("name")
+    def fail(self, name: str) -> str:
+        raise ValueError(name)
+
+
+def test_a_tool_result_that_raises_when_dumped_ends_its_span_as_truncated(
+    make: MakeProcessor,
+) -> None:
+    reported: list[BaseException] = []
+    _, exporter = make(on_error=reported.append)
+
+    with trace("t"), function_span("export", input="{}") as span:
+        span.span_data.output = Broken(name="q3")
+
+    tool = attrs(one(exporter.get_finished_spans(), "execute_tool export"))
+    assert tool["gen_ai.tool.call.arguments"] == "{}"
+    assert "gen_ai.tool.call.result" not in tool
+    assert tool["telemetry.dev.capture.truncated"] is True
+    assert len(reported) == 1
 
 
 def test_only_the_output_header_gives_the_exit_code(make: MakeProcessor) -> None:
