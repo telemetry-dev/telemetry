@@ -1,3 +1,6 @@
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
+
 import {
   Agent,
   type Model,
@@ -337,6 +340,36 @@ test("runs of one agent in one trace each keep their own sandbox id", async () =
       .map((exec) => [exec.attributes["process.command_line"], exec.attributes["sandbox.id"]]),
   );
   expect(idByCommand).toEqual({ "sleep 0.3; echo a": "sbx_a", "echo b": "sbx_b" });
+});
+
+/** A client that remembers its last session without keeping it in memory. */
+class TrackedClient extends UnixLocalSandboxClient {
+  session?: WeakRef<object>;
+
+  override async create(...args: Parameters<UnixLocalSandboxClient["create"]>) {
+    const session = await super.create(...args);
+    this.session = new WeakRef(session);
+
+    return session;
+  }
+}
+
+test("the sandbox session of a finished run can be collected", async () => {
+  setFlagsFromString("--expose-gc");
+  // With --expose-gc set, a new context defines gc().
+  const gc = runInNewContext("gc") as () => void;
+  makeProcessor();
+  const client = instrumentSandboxClient(new TrackedClient());
+  await runCommand("true", { client });
+
+  // A WeakRef keeps its target until the current job ends, so collect in a new one.
+  for (let attempt = 0; attempt < 20 && client.session?.deref(); attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    gc();
+  }
+
+  expect(client.session).toBeDefined();
+  expect(client.session?.deref()).toBeUndefined();
 });
 
 test("a command that exits 0 records exit code 0", async () => {

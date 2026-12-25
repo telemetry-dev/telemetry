@@ -58,8 +58,11 @@ interface TraceState {
 
 interface AgentSandbox {
   provider?: string;
-  /** The session, from whose current state the id is read when each span ends. */
-  session?: object;
+  /**
+   * The session, from whose current state the id is read when each span ends. Weak, because the
+   * processor holds the trace long after the run is done with the session.
+   */
+  session?: WeakRef<object>;
   /** The latest id read: Modal clears its id at shutdown and on an exec timeout. */
   lastId?: string;
 }
@@ -473,7 +476,11 @@ export function telemetryDevProcessor(
 
     if (data.type === "custom" && SANDBOX_SESSION_SPANS.has(data.name)) {
       const agent = asString(data.data.agent_name) ?? open.agent;
-      sandbox = { provider: asString(data.data.backend_id), session: sandboxSessions.get(span) };
+      const session = sandboxSessions.get(span);
+      sandbox = {
+        provider: asString(data.data.backend_id),
+        session: session && new WeakRef(session),
+      };
 
       if (agent) state?.sandboxes.set(sandboxKey(open.run, agent), sandbox);
     }
@@ -489,7 +496,7 @@ export function telemetryDevProcessor(
     // A model call that ran a hosted tool records that container instead.
     const hosted = data.type === "response" && hostedContainerId(data._response) !== undefined;
 
-    if (sandbox) sandbox.lastId = sandboxIdOf(sandbox.session) ?? sandbox.lastId;
+    if (sandbox) sandbox.lastId = sandboxIdOf(sandbox.session?.deref()) ?? sandbox.lastId;
 
     const own =
       sandbox && !hosted

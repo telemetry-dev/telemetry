@@ -1030,6 +1030,29 @@ test("messages.create streaming ends once with partial output when the caller st
   ).toBe(true);
 });
 
+test("a stream whose promise is used twice keeps its partial output when the caller stops early", async () => {
+  const spans = setupSpans();
+  const counted = countedSseResponse(streamEvents());
+
+  const promise = clientWith(createFakeFetch(counted.response).fetch).messages.create({
+    model: "claude-sonnet-4-6",
+    max_tokens: 64,
+    messages: [{ role: "user", content: "Say hello" }],
+    stream: true,
+  });
+  promise.catch(() => undefined);
+
+  for await (const event of await promise) {
+    if (readString(asRecord(event)?.type) === "content_block_delta") break;
+  }
+
+  const span = await exportedSpan(spans);
+  expect(span.status.code).toBe(SPAN_STATUS_UNSET);
+  expect(jsonAttr(span, "gen_ai.output.messages")).toEqual([
+    { role: "assistant", content: [{ type: "text", text: "Hello " }] },
+  ]);
+});
+
 test("messages.create streaming omits early partial output when a mask is configured", async () => {
   const spans = setupSpans(undefined, true, (value) => value);
   const counted = countedSseResponse(streamEvents());

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 import threading
+import weakref
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -57,8 +58,9 @@ _Attributes = dict[str, Any]
 class _AgentSandbox:
     provider: str | None
     # The session, from whose current state the id is read when each span ends. The Agents SDK can
-    # replace the state object after create, so the session is kept, not its first state.
-    session: Any = None
+    # replace the state object after create, so the session is kept, not its first state. Weak,
+    # because the processor holds the trace long after the run is done with the session.
+    session: weakref.ref[Any] | None = None
     # The latest id read: Modal clears its id at shutdown and on an exec timeout.
     last_id: str | None = None
 
@@ -493,7 +495,10 @@ class TelemetryDevProcessor(TracingProcessor):
         )
         sandbox = state.sandboxes.get((run, owner)) if owner and state is not None else None
         if is_sandbox_span and data.name in _SANDBOX_SESSION_SPANS:
-            sandbox = _AgentSandbox(_str(_get(data.data, "backend_id")), session)
+            sandbox = _AgentSandbox(
+                _str(_get(data.data, "backend_id")),
+                weakref.ref(session) if session is not None else None,
+            )
             agent = _str(_get(data.data, "agent_name")) or open_span.agent
             if agent and state is not None:
                 state.sandboxes[(run, agent)] = sandbox
@@ -508,7 +513,8 @@ class TelemetryDevProcessor(TracingProcessor):
             return None
         # Built here rather than with telemetry_dev.sandbox_attributes, which telemetry-dev 0.3.8,
         # the oldest core this package supports, does not have.
-        sandbox.last_id = _sandbox_id_of(sandbox.session) or sandbox.last_id
+        live = sandbox.session() if sandbox.session is not None else None
+        sandbox.last_id = _sandbox_id_of(live) or sandbox.last_id
         attributes = {"sandbox.provider": sandbox.provider, "sandbox.id": sandbox.last_id}
         return {key: value for key, value in attributes.items() if value}
 

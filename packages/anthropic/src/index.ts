@@ -681,7 +681,9 @@ function makeTracedPromise<T>(inner: InnerAPIPromise, ctx: TracePromiseContext):
   };
 
   const onParsed = (value: Value) => finalizeParsedValue(value, ctx) as T;
-  const parsed = () => originalThen(onParsed, handleError);
+  // The SDK parses one stream for every use of the promise, so all uses share its one observer.
+  let result: Promise<T> | undefined;
+  const parsed = () => (result ??= originalThen(onParsed, handleError));
   let traced: TracedResult<T>;
 
   if (constructorName(source) === "APIPromise") {

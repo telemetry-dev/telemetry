@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
 import threading
+import weakref
 from collections.abc import Sequence
 from typing import Any, cast
 
@@ -359,6 +361,32 @@ async def test_runs_of_one_agent_in_one_trace_each_keep_their_own_sandbox_id(
         "call_a": "sbx_a",
         "call_b": "sbx_b",
     }
+
+
+class _TrackedClient(UnixLocalSandboxClient):
+    """A client that remembers its last session without keeping it in memory."""
+
+    session: weakref.ref[Any] | None = None
+
+    async def create(self, *args: Any, **kwargs: Any) -> Any:
+        session = await super().create(*args, **kwargs)
+        self.session = weakref.ref(session)
+        return session
+
+
+async def test_the_sandbox_session_of_a_finished_run_can_be_collected(make: MakeProcessor) -> None:
+    make()
+    model = responses_model([function_call("exec_command", {"cmd": "true"}, "call_1")], [MESSAGE])
+    agent = SandboxAgent(name="coder", model=model, instructions="run", capabilities=[Shell()])
+    sandbox_client = telemetry_dev_openai_agents.instrument_sandbox_client(_TrackedClient())
+
+    await Runner.run(
+        agent, "go", run_config=RunConfig(sandbox=SandboxRunConfig(client=sandbox_client))
+    )
+    gc.collect()
+
+    assert sandbox_client.session is not None
+    assert sandbox_client.session() is None
 
 
 def test_a_model_call_that_ran_a_hosted_tool_records_its_container(make: MakeProcessor) -> None:

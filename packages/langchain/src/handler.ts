@@ -1,4 +1,7 @@
-import { BaseCallbackHandler } from "@langchain/core/callbacks/base";
+import {
+  BaseCallbackHandler,
+  type HandleLLMNewTokenCallbackFields,
+} from "@langchain/core/callbacks/base";
 import type { DocumentInterface } from "@langchain/core/documents";
 import type { Serialized } from "@langchain/core/load/serializable";
 import { type BaseMessage, isBaseMessage } from "@langchain/core/messages";
@@ -11,7 +14,13 @@ import {
   type StartSpanOptions,
 } from "@telemetry-dev/sdk";
 
-import { completionFields, generationRequest, toolInput, toolOutput } from "./generation.ts";
+import {
+  chunkHasOutput,
+  completionFields,
+  generationRequest,
+  toolInput,
+  toolOutput,
+} from "./generation.ts";
 import { identityAttributes, userMetadata } from "./metadata.ts";
 import { plain, plainDocument, plainMessage } from "./plain.ts";
 
@@ -116,13 +125,23 @@ export class TelemetryDevCallbackHandler extends BaseCallbackHandler {
     });
   }
 
-  override handleLLMNewToken(token: string, _idx: unknown, runId: string): void {
+  // The token is empty for a chunk without text, such as one of a tool call or of reasoning. It is
+  // also empty for a cached or non-streamed reply without text, but then LangChain gives no chunk.
+  override handleLLMNewToken(
+    token: string,
+    _idx: unknown,
+    runId: string,
+    _parentRunId?: string,
+    _tags?: string[],
+    fields?: HandleLLMNewTokenCallbackFields,
+  ): void {
     const span = this.spans.get(runId);
     const chunks = this.firstChunks.get(runId);
+    const chunk = fields?.chunk;
 
-    if (!span || !chunks || token === "") return;
+    if (!span || !chunks || (token === "" && !chunk)) return;
 
-    span.recordOutputChunk();
+    if (token !== "" || chunkHasOutput(chunk)) span.recordOutputChunk();
 
     if (chunks.seen) return;
     chunks.seen = true;

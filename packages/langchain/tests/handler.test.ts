@@ -1,5 +1,6 @@
 import { SpanStatusCode } from "@opentelemetry/api";
 import { InMemorySpanExporter, type ReadableSpan } from "@opentelemetry/sdk-trace-base";
+import { InMemoryCache } from "@langchain/core/caches";
 import type { CallbackManagerForLLMRun } from "@langchain/core/callbacks/manager";
 import { BaseChatModel } from "@langchain/core/language_models/chat_models";
 import {
@@ -69,6 +70,36 @@ class TestChatModel extends BaseChatModel {
   }
 }
 
+/** Streams reasoning and a tool call and no text, in the chunks of @langchain/anthropic. */
+class ToolCallChatModel extends TestChatModel {
+  override async *_streamResponseChunks(
+    _messages: BaseMessage[],
+    _options: this["ParsedCallOptions"],
+    runManager?: CallbackManagerForLLMRun,
+  ): AsyncGenerator<ChatGenerationChunk> {
+    const response_metadata = { model_provider: "anthropic" };
+
+    for (const fields of [
+      { content: [] },
+      { content: [{ type: "thinking", thinking: "Look it up.", index: 0 }] },
+      {
+        content: [],
+        tool_call_chunks: [{ id: "toolu_1", name: "weather", args: "", index: 1 }],
+      },
+      { content: [], tool_call_chunks: [{ args: '{"city":', index: 1 }] },
+      { content: [], tool_call_chunks: [{ args: '"Paris"}', index: 1 }] },
+      { content: [], usage_metadata: { input_tokens: 9, output_tokens: 4, total_tokens: 13 } },
+    ]) {
+      const message = new AIMessageChunk({ ...fields, response_metadata });
+      const chunk = new ChatGenerationChunk({ message, text: "" });
+      yield chunk;
+      await runManager?.handleLLMNewToken("", undefined, undefined, undefined, undefined, {
+        chunk,
+      });
+    }
+  }
+}
+
 const reply = new AIMessage({
   content: "Hello",
   id: "msg_123",
@@ -82,7 +113,9 @@ const reply = new AIMessage({
   },
 });
 
-function setup(): InMemorySpanExporter {
+type MetricExporter = NonNullable<NonNullable<Parameters<typeof init>[1]>["metricExporter"]>;
+
+function setup(metricExporter?: MetricExporter): InMemorySpanExporter {
   const spans = new InMemorySpanExporter();
   init(
     {
@@ -93,7 +126,7 @@ function setup(): InMemorySpanExporter {
       logLevel: "silent",
       fetch: async () => new Response(null, { status: 200 }),
     },
-    { spanExporter: spans },
+    { spanExporter: spans, metricExporter },
   );
 
   return spans;
@@ -395,4 +428,49 @@ test("records the time to the first chunk and the response of a streamed call", 
   expect(chat.attributes["gen_ai.output.messages"]).toBe(
     '[{"role":"assistant","content":"Hello"}]',
   );
+});
+
+test("records the chunk times of a streamed call without text", async () => {
+  const batches: Parameters<MetricExporter["export"]>[0][] = [];
+  const spans = setup({
+    export(metrics, done) {
+      batches.push(metrics);
+      done({ code: 0 });
+    },
+    forceFlush: () => Promise.resolve(),
+    shutdown: () => Promise.resolve(),
+  });
+  const stream = await new ToolCallChatModel(reply).stream("Weather?", {
+    callbacks: [new TelemetryDevCallbackHandler()],
+  });
+
+  for await (const _chunk of stream) {
+    // Read the stream to its end.
+  }
+
+  const chat = byName(await finished(spans), "chat gemini-test");
+  const intervals = batches
+    .flatMap((batch) => batch.scopeMetrics.flatMap((scope) => scope.metrics))
+    .find((metric) => metric.descriptor.name === "gen_ai.client.operation.time_per_output_chunk");
+
+  expect(chat.attributes["gen_ai.response.time_to_first_chunk"]).toBeGreaterThanOrEqual(0);
+  // The two intervals between the reasoning and the two chunks of the tool call's arguments.
+  expect(intervals?.dataPoints).toEqual([
+    expect.objectContaining({ value: expect.objectContaining({ count: 2 }) }),
+  ]);
+});
+
+test("records no time to the first chunk for a cached reply without text", async () => {
+  const spans = setup();
+  const model = new TestChatModel(
+    new AIMessage({ content: "", tool_calls: [{ id: "call_1", name: "weather", args: {} }] }),
+  );
+  model.cache = new InMemoryCache();
+
+  await model.invoke("Weather?");
+  await model.invoke("Weather?", { callbacks: [new TelemetryDevCallbackHandler()] });
+
+  const chat = byName(await finished(spans), "chat gemini-test");
+
+  expect(chat.attributes["gen_ai.response.time_to_first_chunk"]).toBeUndefined();
 });
