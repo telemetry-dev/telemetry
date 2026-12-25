@@ -14,7 +14,7 @@ import {
   withContext,
 } from "@telemetry-dev/otel";
 
-import { isRecord, resolveApi, retryAfterMs } from "./api.ts";
+import { isRecord, readJson, resolveApi, retryAfterMs } from "./api.ts";
 import type { FieldCaptureConfig } from "./attrs.ts";
 import { fitObjectValues, prepareCaptureValue } from "./capture.ts";
 import { currentClient } from "./client.ts";
@@ -591,7 +591,7 @@ async function fetchPrompt(
       redirect: "manual",
     });
 
-    const body: unknown = await res.json().catch(() => undefined);
+    const body = await readJson(res);
 
     if (!res.ok) {
       const error = isRecord(body) && isRecord(body.error) ? body.error : {};
@@ -616,7 +616,7 @@ async function fetchPrompt(
 
     return response;
   } catch (error) {
-    // The timeout can also cut the body, which then reads as an invalid response.
+    // The timeout can also cut the body of an error response, which then fails with its status.
     if (controller.signal.aborted) {
       throw new PromptError("timeout", `Fetching the prompt took more than ${FETCH_TIMEOUT_MS} ms`);
     }

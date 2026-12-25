@@ -848,6 +848,10 @@ test.each([
   ["an item post", `POST /v1/experiments/${EXPERIMENT_ID}/items`, "network", 2, undefined],
   ["the create", "POST /v1/experiments", "timeout", 1, "timeout"],
   ["the create", "POST /v1/experiments", "network", 1, "network_error"],
+  ["a dataset page", "GET /v1/datasets/support-golden", "stalled body", 2, undefined],
+  ["the result", `GET /v1/experiments/${EXPERIMENT_ID}`, "dropped body", 2, undefined],
+  ["the create", "POST /v1/experiments", "stalled body", 1, "timeout"],
+  ["the create", "POST /v1/experiments", "dropped body", 1, "network_error"],
 ])("a %s %s, after a %s, sends %i times in all", async (_, route, failure, sends, code) => {
   vi.useFakeTimers();
 
@@ -860,6 +864,23 @@ test.each([
         }
 
         if (failure === "network") return Promise.reject(new TypeError("fetch failed"));
+
+        if (failure.endsWith("body")) {
+          return new Response(
+            new ReadableStream({
+              start(body) {
+                body.enqueue(new TextEncoder().encode('{"id":'));
+
+                if (failure === "dropped body") body.error(new TypeError("terminated"));
+                else {
+                  request.signal!.addEventListener("abort", () =>
+                    body.error(request.signal!.reason),
+                  );
+                }
+              },
+            }),
+          );
+        }
 
         // A server that never answers: the request ends when its timeout aborts it.
         return new Promise<Response>((_, reject) =>
