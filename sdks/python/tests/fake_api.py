@@ -93,6 +93,14 @@ class Late:
     reply: Reply
 
 
+@dataclass(frozen=True)
+class Cut:
+    """Sends half of the body, waits, and closes the connection."""
+
+    reply: Reply
+    seconds: float
+
+
 @dataclass
 class FakeApi:
     # The URL has a random path. Other local processes can send requests to the port; the server
@@ -101,7 +109,7 @@ class FakeApi:
     items: list[dict[str, Any]] = field(default_factory=lambda: [dataset_item(1), dataset_item(2)])
     page_size: int = 100
     results: list[dict[str, Any]] = field(default_factory=lambda: [result()])
-    override: Callable[[ApiRequest], Reply | Drop | Late | None] | None = None
+    override: Callable[[ApiRequest], Reply | Drop | Late | Cut | None] | None = None
     requests: list[ApiRequest] = field(default_factory=lambda: [])
     stored: set[str] = field(default_factory=lambda: set[str]())
     lock: threading.Lock = field(default_factory=threading.Lock)
@@ -114,7 +122,7 @@ class FakeApi:
             request.body["items"] for request in self.requests if request.path.endswith("/items")
         ]
 
-    def answer(self, request: ApiRequest) -> Reply | Drop | Late:
+    def answer(self, request: ApiRequest) -> Reply | Drop | Late | Cut:
         with self.lock:
             self.requests.append(request)
             # As the API, which refuses the whole body for one such character, in a key too.
@@ -216,7 +224,8 @@ def fake_api(**options: Any) -> Generator[FakeApi]:
             if isinstance(reply, Late):
                 time.sleep(reply.seconds)
                 reply = reply.reply
-            status, body, headers = reply
+            cut = reply if isinstance(reply, Cut) else None
+            status, body, headers = reply.reply if isinstance(reply, Cut) else reply
             data = body if isinstance(body, bytes) else json.dumps(body).encode()
             self.send_response(status)
             self.send_header("content-type", "application/json")
@@ -224,6 +233,11 @@ def fake_api(**options: Any) -> Generator[FakeApi]:
             for key, value in headers.items():
                 self.send_header(key, value)
             self.end_headers()
+            if cut is not None:
+                self.wfile.write(data[: len(data) // 2])
+                time.sleep(cut.seconds)
+                self.close_connection = True
+                return
             self.wfile.write(data)
 
         def log_message(self, format: str, *args: object) -> None:
