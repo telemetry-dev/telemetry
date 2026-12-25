@@ -880,6 +880,82 @@ test("a real chat() run opens one iteration span per model call", async () => {
   expect(metrics.filter((m) => m.metric === "duration")).toHaveLength(1);
 });
 
+test("chat metrics hold each model call's own time and response model", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+
+  try {
+    const { metrics, overrides } = makeCapture();
+    const toolCallId = "call_1";
+    let modelCalls = 0;
+
+    const adapter = {
+      kind: "text",
+      name: "openrouter",
+      model: "openrouter/auto",
+      "~types": {},
+      async *chatStream() {
+        modelCalls += 1;
+        yield { type: "RUN_STARTED", runId: "run_real", threadId: "thread_real" };
+
+        if (modelCalls === 1) {
+          yield { type: "TOOL_CALL_START", toolCallId, toolCallName: "search", index: 0 };
+          yield { type: "TOOL_CALL_ARGS", toolCallId, delta: "{}" };
+          yield { type: "TOOL_CALL_END", toolCallId };
+        }
+
+        vi.advanceTimersByTime(modelCalls * 1000);
+        yield {
+          type: "RUN_FINISHED",
+          runId: "run_real",
+          threadId: "thread_real",
+          finishReason: modelCalls === 1 ? "tool_calls" : "stop",
+          model: `model-${modelCalls}`,
+          usage: { promptTokens: 8, completionTokens: 2, totalTokens: 10 },
+        };
+      },
+      structuredOutput: async () => ({ data: {}, rawText: "{}" }),
+    };
+
+    const search = {
+      name: "search",
+      description: "Search",
+      execute: async () => {
+        vi.advanceTimersByTime(30_000);
+
+        return "found";
+      },
+    };
+
+    const stream = chat({
+      adapter: adapter as never,
+      messages: [{ role: "user", content: "hi" }],
+      tools: [search],
+      middleware: [middleware(overrides)],
+    });
+
+    for await (const _chunk of stream);
+
+    const chatMetrics = metrics.filter((m) => m.attributes["gen_ai.operation.name"] === "chat");
+
+    expect(
+      chatMetrics.map((m) => [
+        m.tokenType ?? m.metric,
+        m.value,
+        m.attributes["gen_ai.response.model"],
+      ]),
+    ).toEqual([
+      ["duration", 1, "model-1"],
+      ["input", 8, "model-1"],
+      ["output", 2, "model-1"],
+      ["duration", 2, "model-2"],
+      ["input", 8, "model-2"],
+      ["output", 2, "model-2"],
+    ]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 test("input messages keep tool calls and the call id of tool results", async () => {
   const { spanBatches, overrides } = makeCapture();
   const mw = middleware(overrides);
