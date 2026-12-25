@@ -21,6 +21,7 @@ import { afterAll, beforeAll, beforeEach, expect, test, vi } from "vitest";
 
 import { VERSION } from "../src/api.ts";
 import { type Session, sessionFile, updateSession } from "../src/session.ts";
+import { formatDuration } from "../src/terminal.ts";
 import {
   beforeRefresh,
   beforeTool,
@@ -28,6 +29,7 @@ import {
   EMAIL,
   findings,
   logs,
+  LONG_TRACE_ID,
   PARALLEL_TRACE_ID,
   PAYLOADS,
   PROJECTS,
@@ -99,6 +101,7 @@ beforeEach(async () => {
     runFailureOccurrences: 3,
     onlyPossibleIssues: false,
     refuseKind: false,
+    usageUnread: { current: false, breakdown: false },
   });
 
   return () => rm(home, { recursive: true, force: true });
@@ -353,6 +356,55 @@ test("a trace with no failures and no repeated calls goes straight to the span t
   expect(result.stderr).toBe("");
 });
 
+test("trace reads 2,000 spans or logs however few fit a page, and says what it left out", async () => {
+  await signIn(PROJECTS[0]);
+
+  serverState.longTrace = { spans: 1_990, logs: 10 };
+  const whole = JSON.parse((await run("trace", LONG_TRACE_ID, "--json")).stdout);
+  expect(whole.complete).toBe(true);
+  expect(whole.spans).toHaveLength(1_990);
+  expect(whole.logs).toHaveLength(10);
+
+  serverState.longTrace = { spans: 2_500, logs: 1 };
+  const cut = JSON.parse((await run("trace", LONG_TRACE_ID, "--json")).stdout);
+  expect(cut.complete).toBe(false);
+  expect(cut.spans).toHaveLength(2_040);
+  expect((await run("trace", LONG_TRACE_ID)).stderr).toContain(
+    "Showing the first 2,040 of 2,500 spans and 0 of 1 logs.",
+  );
+
+  serverState.longTrace = { spans: 5, logs: 2_500 };
+  expect((await run("trace", LONG_TRACE_ID)).stderr).toContain(
+    "Showing the first 5 of 5 spans and 2,035 of 2,500 logs.",
+  );
+});
+
+test("a duration just under a full minute rounds up to it", () => {
+  expect([119_499, 119_500, 3_599_700].map(formatDuration)).toEqual([
+    "1m 59s",
+    "2m 00s",
+    "60m 00s",
+  ]);
+});
+
+test("usage shows no numbers for what telemetry.dev couldn't read", async () => {
+  await signIn(PROJECTS[0]);
+
+  serverState.usageUnread = { current: true, breakdown: false };
+  const totals = await run("usage");
+  expect(totals.stdout).toMatch(/^Requests +–$/m);
+  expect(totals.stdout).toMatch(/^Cost +–$/m);
+  expect(totals.stdout).not.toContain("↓");
+  expect(totals.stdout).toContain("gpt-5-mini");
+  expect(totals.stderr).toContain("telemetry.dev couldn't read the totals. Run the command again.");
+
+  serverState.usageUnread = { current: false, breakdown: true };
+  const breakdown = await run("usage");
+  expect(breakdown.stdout).toMatch(/^Requests +12\.5K /m);
+  expect(breakdown.stderr).toContain("couldn't read the breakdown.");
+  expect(breakdown.stderr).not.toContain("may be low");
+});
+
 test("trace links its dashboard page only when the server sends a web address", async () => {
   await signIn(PROJECTS[0]);
 
@@ -476,6 +528,49 @@ test("-v prints the version, like --version", async () => {
   for (const flag of ["-v", "--version"]) {
     expect(await run(flag)).toMatchObject({ code: 0, stdout: `${VERSION}\n` });
   }
+
+  // After a command, it prints the version instead of running the command.
+  await signIn(PROJECTS[0]);
+
+  for (const argv of [
+    ["logout", "--version"],
+    ["traces", "-v"],
+  ]) {
+    expect(await run(...argv)).toMatchObject({ code: 0, stdout: `${VERSION}\n` });
+  }
+
+  expect(calls).toEqual([]);
+  expect((await savedSession()).tokens).toBeDefined();
+});
+
+test("help takes --no-color before its topic, or without one", async () => {
+  expect(await run("help", "--no-color")).toMatchObject({
+    code: 0,
+    stdout: expect.stringContaining("telemetry <command> [options]"),
+  });
+  expect(await run("help", "--no-color", "traces")).toMatchObject({
+    code: 0,
+    stdout: expect.stringContaining("telemetry traces [options]"),
+  });
+});
+
+test("an empty option value, as from an unset shell variable, is refused, but an empty --cursor is the first page", async () => {
+  await signIn(PROJECTS[0]);
+
+  for (const [command, option] of [
+    ["traces", "--project"],
+    ["traces", "--session"],
+    ["sessions", "--user"],
+    ["findings", "--kind"],
+    ["logs", "--since"],
+  ] as const) {
+    const result = await run(command, option, "");
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain(`${option} needs a value.`);
+  }
+
+  expect(calls).toEqual([]);
+  expect((await run("traces", "--cursor", "")).code).toBe(0);
 });
 
 test("input that isn't valid exits 2 before calling telemetry.dev, even from a script", async () => {
@@ -1486,6 +1581,9 @@ test("right after sign-in, the next step fits what the workspace has: a project 
   const widen = async (...range: string[]) => (await run("sessions", ...range)).stderr.trim();
   expect(await widen()).toBe("No sessions match. Widen the window with --range 7d or --range 30d.");
   expect(await widen("--range", "7d")).toBe(
+    "No sessions match. Widen the window with --range 30d.",
+  );
+  expect(await widen("--range", "7D")).toBe(
     "No sessions match. Widen the window with --range 30d.",
   );
   expect(await widen("--range", "30d")).toBe("No sessions match.");

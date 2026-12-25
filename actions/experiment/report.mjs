@@ -236,7 +236,7 @@ function render(experiments, code, annotated) {
 
       for (const score of scores) {
         lines.push(
-          `| ${text(score.name)} | ${value(score.kind, score.value)} | ${change(score.kind, score.delta)} | ${value(score.kind, score.minScore)} | ${score.passed === true ? "Passed" : score.passed === false ? "Failed" : "—"} |`,
+          `| ${text(score.name)} | ${value(RATE_KINDS.has(score.kind), score.value)} | ${change(score.kind, score.delta)} | ${value(hasRateMark(score), score.minScore)} | ${score.passed === true ? "Passed" : score.passed === false ? "Failed" : "—"} |`,
         );
       }
     }
@@ -264,19 +264,26 @@ function outcome(experiment) {
 }
 
 /** A rate as a whole percent, and a mean with one decimal, as the experiment page shows them. */
-function value(kind, number) {
+function value(rate, number) {
   if (typeof number !== "number") return "—";
 
-  return RATE_KINDS.has(kind) ? `${Math.round(number * 100)}%` : number.toFixed(1);
+  return rate ? `${Math.round(number * 100)}%` : number.toFixed(1);
+}
+
+/**
+ * Whether the pass mark of a score is a pass rate. A score with no kind had no rows: a mark of 1 or
+ * less on it is a pass rate, as the experiment page reads it.
+ */
+function hasRateMark(score) {
+  return RATE_KINDS.has(score.kind) || (score.kind == null && score.minScore <= 1);
 }
 
 /**
  * The reason of a score under its pass mark. The value gets more decimals until it rounds below the
- * mark, so that a value just under the mark does not read as the mark. A score with no kind had no
- * rows: a mark of 1 or less on it is a pass rate, as the experiment page reads it.
+ * mark, so that a value just under the mark does not read as the mark.
  */
 function underMark(score) {
-  const rate = RATE_KINDS.has(score.kind) || (score.kind == null && score.minScore <= 1);
+  const rate = hasRateMark(score);
   const rounded = (number, digits) => +(rate ? number * 100 : number).toFixed(digits);
   const text = (number) => `${number}${rate ? "%" : ""}`;
   const mark = rounded(score.minScore, 10);

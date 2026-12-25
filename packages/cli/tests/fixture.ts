@@ -27,6 +27,7 @@ const minutesAgo = (minutes: number) => new Date(Date.now() - minutes * 60_000).
 export const TRACE_ID = "4bf92f3577b34da6a3ce929d0e0e4736";
 export const QUIET_TRACE_ID = "9a0b7c6d5e4f30211a2b3c4d5e6f7081";
 export const PARALLEL_TRACE_ID = "3e8a1c5b7d9f40e2a6b4c8d0e2f4a6b8";
+export const LONG_TRACE_ID = "5c2d7e9f1a3b4c6d8e0f2a4b6c8d0e1f";
 export const QUIET_TRACE_URL = `https://telemetry.dev/o/org_1/p/proj_1/traces/${QUIET_TRACE_ID}`;
 
 export const traces = () => ({
@@ -278,10 +279,38 @@ const parallelTraceDetail = () => ({
   next_cursor: null,
 });
 
-const TRACE_DETAILS: Record<string, () => unknown> = {
+/**
+ * A page of `serverState.longTrace`: 60 rows, the spans and then the logs. telemetry.dev reads
+ * 100 rows a page, but sends only the ones that fit in the result.
+ */
+const longTraceDetail = (cursor: unknown) => {
+  const { spans, logs } = serverState.longTrace;
+  const start = Number(cursor ?? 0);
+  const end = Math.min(start + 60, spans + logs);
+  const rows = Array.from({ length: end - start }, (_, index) => start + index);
+
+  return {
+    trace: { ...quietTraceDetail().trace, id: LONG_TRACE_ID },
+    span_count: spans,
+    log_count: logs,
+    spans: rows.filter((row) => row < spans).map((row) => span(`l${row}`, null, "step", row, 1)),
+    logs: rows
+      .filter((row) => row >= spans)
+      .map((row) => ({
+        timestamp: minutesAgo(1),
+        level: "info",
+        span_id: null,
+        message: `log ${row}`,
+      })),
+    next_cursor: end < spans + logs ? String(end) : null,
+  };
+};
+
+const TRACE_DETAILS: Record<string, (cursor: unknown) => unknown> = {
   [TRACE_ID]: traceDetail,
   [QUIET_TRACE_ID]: quietTraceDetail,
   [PARALLEL_TRACE_ID]: parallelTraceDetail,
+  [LONG_TRACE_ID]: longTraceDetail,
 };
 
 export const sessions = () => ({
@@ -726,7 +755,7 @@ const server = () => {
   });
   tool("get_trace", (args) =>
     Object.hasOwn(TRACE_DETAILS, String(args.trace_id))
-      ? TRACE_DETAILS[String(args.trace_id)]!()
+      ? TRACE_DETAILS[String(args.trace_id)]!(args.cursor)
       : new ToolFailure("Trace not found or outside retention", "trace_not_found"),
   );
   tool("list_logs", (args) => {
@@ -807,7 +836,18 @@ const server = () => {
     });
   }
 
-  tool("get_usage_summary", () => usage());
+  tool("get_usage_summary", () => {
+    const { current, breakdown } = serverState.usageUnread;
+
+    return {
+      ...usage(),
+      data_incomplete: current || breakdown,
+      current_unavailable: current,
+      breakdown_unavailable: breakdown,
+      ...(current && { current: { ...totals(0), errorRate: 0 } }),
+      ...(breakdown && { breakdown: [] }),
+    };
+  });
   tool("get_span_payload", (args) => {
     // Offsets and counts are in code points, as the server counts them.
     const characters = Array.from(PAYLOADS[String(args.field)] ?? "");
@@ -862,6 +902,10 @@ export const serverState = {
   onlyPossibleIssues: false,
   /** list_findings refuses every call with the kind validation error, to test refusals of kinds that aren't possible ones. */
   refuseKind: false,
+  /** How many spans and logs the long trace has. */
+  longTrace: { spans: 0, logs: 0 },
+  /** The parts of get_usage_summary that telemetry.dev couldn't read, so it sends zeros or no rows. */
+  usageUnread: { current: false, breakdown: false },
 };
 
 /**

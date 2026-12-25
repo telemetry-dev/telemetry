@@ -228,10 +228,9 @@ export const formatDuration = (ms: number | null | undefined) => {
 
   if (ms < MINUTE) return `${(ms / SECOND).toFixed(1)}s`;
 
-  const minutes = Math.floor(ms / MINUTE);
-  const seconds = Math.round((ms % MINUTE) / SECOND);
+  const seconds = Math.round(ms / SECOND);
 
-  return `${minutes}m ${String(seconds).padStart(2, "0")}s`;
+  return `${Math.floor(seconds / 60)}m ${String(seconds % 60).padStart(2, "0")}s`;
 };
 
 const compact = new Intl.NumberFormat("en-US", {

@@ -456,7 +456,7 @@ const main = async (argv: readonly string[]) => {
   }
 
   if (name === "help") {
-    const topic = argv[first + 1];
+    const topic = argv.slice(first + 1).find((arg) => arg !== "--no-color");
 
     if (topic === undefined) return void process.stdout.write(`${topHelp()}\n`);
 
@@ -504,6 +504,20 @@ const main = async (argv: readonly string[]) => {
     const message = error instanceof Error ? error.message.split("\n")[0] : String(error);
 
     throw usageError(`${message} Run ${BIN} ${name} --help.`, {
+      hint: `${BIN} ${name} --help`,
+    });
+  }
+
+  if (parsed.values.version) return void process.stdout.write(`${VERSION}\n`);
+
+  // An empty value, as from an unset shell variable, would otherwise read the default project
+  // or drop a filter. A paging loop can start with an empty --cursor, which is the first page.
+  const empty = Object.keys(parsed.values).find(
+    (flag) => flag !== "cursor" && parsed.values[flag] === "",
+  );
+
+  if (empty !== undefined) {
+    throw usageError(`--${empty} needs a value. Run ${BIN} ${name} --help.`, {
       hint: `${BIN} ${name} --help`,
     });
   }

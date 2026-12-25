@@ -147,6 +147,9 @@ export type UsageSummary = {
   range_days: number;
   since: string;
   data_incomplete: boolean;
+  /** `current` or `breakdown` wasn't read, so its zeros or empty list aren't data. Absent from older servers. */
+  current_unavailable?: boolean;
+  breakdown_unavailable?: boolean;
   current: UsageTotals;
   previous: UsageTotals | null;
   group_by: "model" | "provider" | "user" | "operation";

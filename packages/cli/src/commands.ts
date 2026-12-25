@@ -222,9 +222,6 @@ type Time = { readonly sent: string; readonly instant?: number };
  * of that local day. Undefined when the option is absent, or for `--until now`.
  */
 const timeOption = (context: Context, name: "since" | "until"): Time | undefined => {
-  // An empty value, as from an unset shell variable, would otherwise search the default window.
-  if (context.values[name] === "") throw usageError(`--${name} needs a value.`);
-
   const value = string(context, name);
 
   if (value === undefined || (name === "until" && value === "now")) return undefined;
@@ -920,9 +917,8 @@ export async function tracesCommand(context: Context) {
 
 const RANGE_HOURS = { "24h": 24, "72h": 72, "7d": 168, "30d": 720 } as const;
 
-/** A hint naming only the --range values wider than this search's, default 24h. */
-const widerRanges = (range: string | undefined) => {
-  const hours = RANGE_HOURS[(range ?? "24h") as keyof typeof RANGE_HOURS];
+/** A hint naming only the --range values wider than this search's. */
+const widerRanges = (hours: number = RANGE_HOURS["24h"]) => {
   const wider = (["7d", "30d"] as const)
     .filter((name) => RANGE_HOURS[name] > hours)
     .map((name) => `--range ${name}`);
@@ -935,12 +931,13 @@ export async function sessionsCommand(context: Context) {
 
   await withApi(async (api) => {
     const project = await resolveProject(api, context);
+    const hours = choice(context, "range", RANGE_HOURS);
 
     const page = await api.call<SessionPage>(
       "search_sessions",
       {
         project_id: project.id,
-        range_hours: choice(context, "range", RANGE_HOURS),
+        range_hours: hours,
         ...window.args,
         contains: string(context, "contains"),
         agent: string(context, "agent"),
@@ -961,7 +958,7 @@ export async function sessionsCommand(context: Context) {
       nothing(
         window.flags.length > 0 && page.window
           ? `No sessions match ${windowText(page.window)}.`
-          : `No sessions match.${widerRanges(string(context, "range"))}`,
+          : `No sessions match.${widerRanges(hours)}`,
       );
 
       return noteCapped(context, page.window);
@@ -1007,8 +1004,9 @@ export async function sessionsCommand(context: Context) {
   });
 }
 
-// get_trace returns at most 100 spans and logs a page; this many pages covers 2,000.
-const MAX_TRACE_PAGES = 20;
+// The CLI stops at the end of the page that reaches this many spans or logs. It counts rows, not
+// pages, because get_trace sends only the rows that fit in its result.
+const MAX_TRACE_ROWS = 2_000;
 
 // Bars are three-quarter blocks, like the bands of the mark, so stacked rows keep a gap.
 const BAR = "▆";
@@ -1109,9 +1107,8 @@ export async function traceCommand(context: Context) {
     );
     const spans = [...page.spans];
     const logs = [...page.logs];
-    let pages = 1;
 
-    while (page.next_cursor && pages < MAX_TRACE_PAGES) {
+    while (page.next_cursor && spans.length < MAX_TRACE_ROWS && logs.length < MAX_TRACE_ROWS) {
       page = await api
         .call<TraceDetailPage>(
           "get_trace",
@@ -1132,7 +1129,6 @@ export async function traceCommand(context: Context) {
         });
       spans.push(...page.spans);
       logs.push(...page.logs);
-      pages += 1;
     }
 
     const complete = page.next_cursor === null;
@@ -1153,7 +1149,7 @@ export async function traceCommand(context: Context) {
     if (!complete) {
       note(
         style.dim(
-          `\nShowing the first ${spans.length} of ${page.span_count} spans. The CLI reads up to ${MAX_TRACE_PAGES * 100}, and --json stops at the same point with complete: false.`,
+          `\nShowing the first ${formatInteger(spans.length)} of ${formatInteger(page.span_count)} spans and ${formatInteger(logs.length)} of ${formatInteger(page.log_count)} logs. The CLI stops after ${formatInteger(MAX_TRACE_ROWS)} of either, and --json stops at the same point with complete: false.`,
           process.stderr,
         ),
       );
@@ -1850,7 +1846,7 @@ export async function usageCommand(context: Context) {
     );
     out();
 
-    const metrics: [string, string, string][] = [
+    const totals: [string, string, string][] = [
       [
         "Requests",
         formatCount(now.totalRequests),
@@ -1875,6 +1871,11 @@ export async function usageCommand(context: Context) {
       ["Active users", formatCount(now.activeUsers), change(now.activeUsers, before?.activeUsers)],
     ];
 
+    // Totals that telemetry.dev couldn't read arrive as zeros.
+    const metrics = summary.current_unavailable
+      ? totals.map(([label]) => [label, DASH, ""] as const)
+      : totals;
+
     const labelWidth = Math.max(...metrics.map(([label]) => label.length));
     const valueWidth = Math.max(...metrics.map(([, value]) => value.length));
 
@@ -1884,9 +1885,19 @@ export async function usageCommand(context: Context) {
       );
     }
 
+    const unread = [
+      ...(summary.current_unavailable ? ["totals"] : []),
+      ...(summary.breakdown_unavailable ? ["breakdown"] : []),
+    ].join(" and ");
+
     if (summary.data_incomplete)
       note(
-        style.dim("\nSome telemetry was unavailable, so these totals may be low.", process.stderr),
+        style.dim(
+          unread
+            ? `\ntelemetry.dev couldn't read the ${unread}. Run the command again.`
+            : "\nSome telemetry was unavailable, so these totals may be low.",
+          process.stderr,
+        ),
       );
 
     if (summary.breakdown.length === 0) return;
