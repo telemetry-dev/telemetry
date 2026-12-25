@@ -2251,15 +2251,19 @@ def test_streaming_early_break(memory: SimpleNamespace, async_mode: bool) -> Non
     if async_mode:
         import asyncio
 
-        async def run() -> None:
+        async def run() -> list[Any]:
             stream = await wrapped.aio.models.generate_content_stream(
                 model="gemini-2.5-flash", contents=USER_CONTENT
             )
             async for chunk in stream:
                 assert chunk.text == "Hello"
                 break
+            # The event loop closes the iterator that the broken loop dropped.
+            await asyncio.sleep(0.01)
+            assert len(memory.span_exporter.get_finished_spans()) == 1
+            return [chunk async for chunk in stream]
 
-        asyncio.run(run())
+        rest = asyncio.run(run())
     else:
         stream = wrapped.models.generate_content_stream(
             model="gemini-2.5-flash", contents=USER_CONTENT
@@ -2267,7 +2271,10 @@ def test_streaming_early_break(memory: SimpleNamespace, async_mode: bool) -> Non
         for chunk in stream:
             assert chunk.text == "Hello"
             break
+        assert len(memory.span_exporter.get_finished_spans()) == 1
+        rest = list(stream)
 
+    assert [chunk.text for chunk in rest] == [" world", None]
     a = attrs(only_span(memory))
     assert json.loads(str(a["gen_ai.output.messages"])) == [
         {"role": "model", "parts": [{"text": "Hello"}]}
@@ -2278,19 +2285,16 @@ def test_streaming_early_break(memory: SimpleNamespace, async_mode: bool) -> Non
 def test_sync_stream_early_break_closes_inner_iterator(memory: SimpleNamespace) -> None:
     closed = False
 
-    class ClosingIterator:
-        def __iter__(self) -> ClosingIterator:
-            return self
-
-        def __next__(self) -> Any:
-            return types.GenerateContentResponse.model_validate(stream_chunks()[0])
-
-        def close(self) -> None:
-            nonlocal closed
+    def stream(**_kwargs: Any) -> Iterator[Any]:
+        nonlocal closed
+        try:
+            for payload in stream_chunks():
+                yield types.GenerateContentResponse.model_validate(payload)
+        finally:
             closed = True
 
     client = genai.Client(api_key="test")
-    client.models.generate_content_stream = lambda **_kwargs: ClosingIterator()  # type: ignore[method-assign]
+    client.models.generate_content_stream = stream  # type: ignore[method-assign]
     wrapped = wrap_google_genai(client)
     for chunk in wrapped.models.generate_content_stream(
         model="gemini-2.5-flash", contents=USER_CONTENT
@@ -2308,19 +2312,16 @@ def test_async_stream_early_break_closes_inner_iterator(memory: SimpleNamespace)
 
     closed = False
 
-    class ClosingAsyncIterator:
-        def __aiter__(self) -> ClosingAsyncIterator:
-            return self
-
-        async def __anext__(self) -> Any:
-            return types.GenerateContentResponse.model_validate(stream_chunks()[0])
-
-        async def aclose(self) -> None:
-            nonlocal closed
+    async def chunks() -> AsyncIterator[Any]:
+        nonlocal closed
+        try:
+            for payload in stream_chunks():
+                yield types.GenerateContentResponse.model_validate(payload)
+        finally:
             closed = True
 
-    async def stream(**_kwargs: Any) -> ClosingAsyncIterator:
-        return ClosingAsyncIterator()
+    async def stream(**_kwargs: Any) -> AsyncIterator[Any]:
+        return chunks()
 
     client = genai.Client(api_key="test")
     client.aio.models.generate_content_stream = stream  # type: ignore[method-assign]

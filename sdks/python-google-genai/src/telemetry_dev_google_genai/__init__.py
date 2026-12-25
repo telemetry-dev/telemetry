@@ -1430,7 +1430,8 @@ class _ObservedStream:
                 self._end(**_clean_fields(self._fields()), error=exc)
             raise
         finally:
-            self.close()
+            # A loop that breaks drops this generator, and the caller can still read the stream.
+            self._end(**_clean_fields(self._fields()))
 
     def __next__(self) -> Any:
         return self._advance(self._inner.__next__)
@@ -1526,7 +1527,8 @@ class _ObservedAsyncStream:
                 self._end(**_clean_fields(self._fields()), error=exc)
             raise
         finally:
-            await self.aclose()
+            # A loop that breaks drops this generator, and the caller can still read the stream.
+            self._end(**_clean_fields(self._fields()))
 
     def __anext__(self) -> Any:
         return self._advance(self._inner.__anext__)
