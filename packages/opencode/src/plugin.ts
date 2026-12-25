@@ -327,6 +327,15 @@ export function telemetryDevPlugin(
       "chat.message": async (input, output) => {
         try {
           if (agentSpans.has(input.sessionID)) return;
+          const prompt = textParts(output.parts);
+          const errorMessage = pendingErrors.get(input.sessionID)?.message;
+
+          // opencode can refuse a prompt with a session.error and no idle event after it. An
+          // earlier error belongs to this prompt only when an attachment read failed: opencode
+          // then puts the error text in the prompt.
+          if (!errorMessage || !prompt?.includes(errorMessage))
+            pendingErrors.delete(input.sessionID);
+
           const parentID = parentSession.get(input.sessionID);
 
           const parent = parentID
@@ -342,7 +351,7 @@ export function telemetryDevPlugin(
               type: "agent",
               parent,
               agentName,
-              input: textParts(output.parts),
+              input: prompt,
               attributes,
             }),
           );
