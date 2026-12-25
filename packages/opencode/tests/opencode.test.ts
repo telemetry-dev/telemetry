@@ -598,6 +598,70 @@ test("nonterminal session.error keeps the trace alive until the session settles"
   expect(chat.parentSpanContext?.spanId).toBe(agent.spanContext().spanId);
 });
 
+test.each([
+  {
+    // An unknown command or agent: opencode refuses the prompt and never goes idle.
+    name: "a refused prompt does not fail the next prompt",
+    message: 'Command not found: "deploy".',
+    parts: [{ type: "text", text: 'What does this mean? Command not found: "deploy".' }],
+    status: SpanStatusCode.UNSET,
+  },
+  {
+    name: "a failed attachment read fails its own prompt",
+    message: "File not found: a.ts",
+    parts: [
+      { type: "text", text: "fix the bug" },
+      {
+        type: "text",
+        text: "Read tool failed to read a.ts with the following error: File not found: a.ts",
+      },
+    ],
+    status: SpanStatusCode.ERROR,
+  },
+])("session.error before chat.message: $name", async ({ message, parts, status }) => {
+  const harness = await makeHarness();
+  await event(harness.hooks, "session.error", {
+    sessionID: "session-1",
+    error: { name: "UnknownError", data: { message } },
+  });
+  await chatMessage(harness.hooks, "session-1", parts);
+  await event(harness.hooks, "message.updated", { info: assistantMessage() });
+  await event(harness.hooks, "session.idle", { sessionID: "session-1" });
+  await flush();
+
+  expect(spanByName(harness.exporters, "invoke_agent").status.code).toBe(status);
+});
+
+test("a forked session exports its own model calls, not the copied ones", async () => {
+  const harness = await makeHarness();
+  await event(harness.hooks, "session.created", {
+    info: { id: "session-2", time: { created: 1_700_000_010_000 } },
+  });
+  await event(harness.hooks, "message.updated", {
+    info: assistantMessage({ id: "copy-1", sessionID: "session-2" }),
+  });
+  await event(harness.hooks, "message.updated", {
+    info: assistantMessage({
+      id: "copy-2",
+      sessionID: "session-2",
+      time: { created: 1_700_000_005_000 },
+    }),
+  });
+  await chatMessage(harness.hooks, "session-2");
+  await event(harness.hooks, "message.updated", {
+    info: assistantMessage({
+      id: "message-2",
+      sessionID: "session-2",
+      time: { created: 1_700_000_020_000, completed: 1_700_000_022_000 },
+    }),
+  });
+  await event(harness.hooks, "session.idle", { sessionID: "session-2" });
+  await flush();
+
+  const chat = spanByName(harness.exporters, "chat claude-sonnet-4-5");
+  expect(chat.startTime[0]).toBe(1_700_000_020);
+});
+
 test("failed Task produces an execute_tool error span despite undefined after-hook output", async () => {
   const harness = await makeHarness();
   await chatMessage(harness.hooks);

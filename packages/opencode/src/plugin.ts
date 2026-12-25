@@ -233,6 +233,8 @@ export function telemetryDevPlugin(
       systemBySession.get(open.sessionID)?.get(open.model);
     /** Child (task/subagent) session -> parent session, from session.created. */
     const parentSession = new Map<string, string>();
+    /** Creation time of each session, from session.created. */
+    const sessionCreated = new Map<string, number>();
     const pendingTools = new Map<`${string}:${string}`, PendingTool>();
     /** Synthetic Task part id -> the tool part's real LLM call id, keyed by session. */
     const toolCallByPart = new Map<string, Map<string, string>>();
@@ -327,6 +329,15 @@ export function telemetryDevPlugin(
       "chat.message": async (input, output) => {
         try {
           if (agentSpans.has(input.sessionID)) return;
+          const prompt = textParts(output.parts);
+          const errorMessage = pendingErrors.get(input.sessionID)?.message;
+
+          // opencode can refuse a prompt with a session.error and no idle event after it. An
+          // earlier error belongs to this prompt only when an attachment read failed: opencode
+          // then adds "... with the following error: <message>" to the prompt.
+          if (!prompt?.includes(`with the following error: ${errorMessage}`))
+            pendingErrors.delete(input.sessionID);
+
           const parentID = parentSession.get(input.sessionID);
 
           const parent = parentID
@@ -342,7 +353,7 @@ export function telemetryDevPlugin(
               type: "agent",
               parent,
               agentName,
-              input: textParts(output.parts),
+              input: prompt,
               attributes,
             }),
           );
@@ -361,6 +372,7 @@ export function telemetryDevPlugin(
             case "message.updated": {
               const info = asJsonObject(properties?.info);
               const time = asJsonObject(info?.time);
+              const created = numberField(time, "created");
               const completed = numberField(time, "completed");
               const messageID = stringField(info, "id");
               const sessionID = stringField(info, "sessionID");
@@ -376,6 +388,10 @@ export function telemetryDevPlugin(
                 return;
               }
 
+              // A fork copies the messages of its source session under new ids. Only a copy is
+              // older than its session.
+              if (created !== undefined && created < (sessionCreated.get(sessionID) ?? 0)) return;
+
               // Open the chat span on first sight so tool spans can nest under it.
               let open = openChats.get(messageID);
 
@@ -384,7 +400,7 @@ export function telemetryDevPlugin(
                   span: startSpan(`chat ${model}`, {
                     type: "generation",
                     parent: agentSpans.get(sessionID),
-                    startTime: numberField(time, "created"),
+                    startTime: created,
                     model,
                     provider: stringField(info, "providerID"),
                     attributes: conversationAttributes(sessionID),
@@ -522,7 +538,10 @@ export function telemetryDevPlugin(
               const info = asJsonObject(properties?.info);
               const sessionID = stringField(info, "id");
               const parentID = stringField(info, "parentID");
+              const created = numberField(asJsonObject(info?.time), "created");
               const attributes: Attrs = {};
+
+              if (sessionID && created !== undefined) sessionCreated.set(sessionID, created);
 
               if (parentID) {
                 attributes["opencode.session.parent_id"] = parentID;
@@ -640,6 +659,7 @@ export function telemetryDevPlugin(
           agentSpans.clear();
           systemBySession.clear();
           parentSession.clear();
+          sessionCreated.clear();
           pendingTools.clear();
           toolCallByPart.clear();
           pendingErrors.clear();
