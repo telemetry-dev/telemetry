@@ -534,6 +534,9 @@ test("report.mjs names the cause of a failed check when the SDK makes the script
       "grounded is not scored, and the check needs 95%25 or more. " +
       "tone is not scored, and the check needs 4 or more.\n",
   );
+  // The table gives the pass mark of a score with no rows by the same rule.
+  expect(close.summary).toContain("| grounded | — | — | 95% | Failed |");
+  expect(close.summary).toContain("| tone | — | — | 4.0 | Failed |");
 
   // A script killed after the experiment, such as for memory, keeps the line of its exit code.
   const killed = await report({ INPUT_COMMENT: "false", EXPERIMENT_EXIT_CODE: "137" }, [failed]);
