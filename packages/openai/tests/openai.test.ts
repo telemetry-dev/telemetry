@@ -6679,6 +6679,37 @@ test("realtime expires pending and active traces, enforces cap, and ignores late
   wrapped.close();
 });
 
+test("realtime keeps traces open when traceTimeoutMs is longer than a timer can wait", async () => {
+  const spans = setupSpans();
+  vi.useFakeTimers();
+  const listeners = new Map<string, Array<(...args: unknown[]) => void>>();
+  const sent: Array<{ response?: object }> = [];
+
+  const connection = {
+    send(event: unknown) {
+      sent.push(event as { response?: object });
+    },
+    close() {},
+    on(event: string, listener: (...args: unknown[]) => void) {
+      listeners.set(event, [...(listeners.get(event) ?? []), listener]);
+    },
+    off() {},
+  };
+
+  const wrapped = wrapOpenAIRealtime(connection, { traceTimeoutMs: 30 * 24 * 60 * 60_000 });
+  const emit = (value: unknown) => listeners.get("event")?.forEach((listener) => listener(value));
+
+  wrapped.send({ type: "response.create" });
+  vi.advanceTimersByTime(60_000);
+  vi.useRealTimers();
+  emit({ type: "response.created", response: { id: "long", ...sent[0]?.response } });
+  emit({ type: "response.done", response: { id: "long", status: "completed", output: [] } });
+
+  const span = await exportedSpan(spans);
+  expect(span.status.code).toBe(SPAN_STATUS_UNSET);
+  expect(span.attributes["gen_ai.response.id"]).toBe("long");
+});
+
 test.each([0, -1, 1.5, Number.NaN])("realtime rejects invalid maxInFlight %s", (maxInFlight) => {
   const connection = {
     send() {},
