@@ -6,14 +6,9 @@ import {
   type Span,
 } from "@opentelemetry/api";
 import type { TokenUsage } from "@tanstack/ai";
-import {
-  createGenerationEmitter,
-  type GenerationEmitterOverrides,
-  omitUndefined,
-  withSessionParent,
-} from "@telemetry-dev/otel";
+import { type GenerationEmitter, omitUndefined, withSessionParent } from "@telemetry-dev/otel";
 
-import { resolveConfig, type TelemetryDevOptions } from "./config.ts";
+import type { ResolvedConfig } from "./config.ts";
 import { errorDetails } from "./errors.ts";
 import { inputTokens } from "./usage.ts";
 
@@ -116,24 +111,9 @@ function videoJobId(ctx: GenerationMiddlewareContextCompat): string | undefined 
 }
 
 export function generationTelemetryDev(
-  options?: TelemetryDevOptions,
-  overrides?: GenerationEmitterOverrides,
+  config: ResolvedConfig,
+  emitter: GenerationEmitter,
 ): GenerationMiddlewareCompat {
-  const config = resolveConfig(options);
-
-  if (!config.apiKey) return { name: "telemetry-dev" };
-
-  const emitter = createGenerationEmitter(
-    {
-      ...config,
-      sdkName: "@telemetry-dev/tanstack-ai",
-      onError: config.onError
-        ? (error) => config.onError?.(error instanceof Error ? error : new Error(error))
-        : undefined,
-    },
-    overrides,
-  );
-
   const states = new WeakMap<object, GenerationState>();
   // Contexts already finalized. TanStack AI can report onError for a context whose onFinish has
   // run (a later middleware's onFinish throws inside the streamed video try block).

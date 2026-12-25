@@ -22,14 +22,13 @@ import type {
   UsageInfo,
 } from "@tanstack/ai";
 import {
-  createGenerationEmitter,
-  type GenerationEmitterOverrides,
+  type GenerationEmitter,
   jsonAttr,
   omitUndefined,
   withSessionParent,
 } from "@telemetry-dev/otel";
 
-import { resolveConfig, type TelemetryDevOptions } from "./config.ts";
+import type { ResolvedConfig } from "./config.ts";
 import { errorDetails } from "./errors.ts";
 import { inputTokens } from "./usage.ts";
 
@@ -153,29 +152,10 @@ interface RunState {
  * concurrent and overlapping `chat()` calls (e.g. registered once at module scope).
  */
 export function chatTelemetryDev(
-  options?: TelemetryDevOptions,
-  overrides?: GenerationEmitterOverrides,
+  config: ResolvedConfig,
+  emitter: GenerationEmitter,
 ): ChatMiddleware {
-  const config = resolveConfig(options);
-
-  // Gate on our own config: with no key, the middleware is inert and never throws.
-  if (!config.apiKey) {
-    return { name: "telemetry-dev" };
-  }
-
   const onError = config.onError;
-
-  const emitter = createGenerationEmitter(
-    {
-      ...config,
-      sdkName: "@telemetry-dev/tanstack-ai",
-      onError: onError
-        ? (error) => onError(error instanceof Error ? error : new Error(error))
-        : undefined,
-    },
-    overrides,
-  );
-
   const states = new WeakMap<ChatMiddlewareContext, RunState>();
 
   const closeIteration = (state: RunState): void => {

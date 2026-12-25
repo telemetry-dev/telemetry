@@ -6,9 +6,9 @@ import type {
   FinishInfo,
   TokenUsage,
 } from "@tanstack/ai";
-import type { GenerationEmitterOverrides } from "@telemetry-dev/otel";
+import { createGenerationEmitter, type GenerationEmitterOverrides } from "@telemetry-dev/otel";
 
-import type { TelemetryDevOptions } from "./config.ts";
+import { resolveConfig, type TelemetryDevOptions } from "./config.ts";
 import {
   generationTelemetryDev,
   type GenerationMiddlewareCompat,
@@ -22,8 +22,27 @@ export function telemetryDev(
   options?: TelemetryDevOptions,
   overrides?: GenerationEmitterOverrides,
 ): ChatMiddleware & GenerationMiddlewareCompat {
-  const chat = chatTelemetryDev(options, overrides);
-  const generation = generationTelemetryDev(options, overrides);
+  const config = resolveConfig(options);
+
+  // Gate on our own config: with no key, the middleware is inert and never throws.
+  if (!config.apiKey) return { name: "telemetry-dev" };
+
+  const onError = config.onError;
+
+  // Chats and the other activities share one emitter, so that an export outage is one report.
+  const emitter = createGenerationEmitter(
+    {
+      ...config,
+      sdkName: "@telemetry-dev/tanstack-ai",
+      onError: onError
+        ? (error) => onError(error instanceof Error ? error : new Error(error))
+        : undefined,
+    },
+    overrides,
+  );
+
+  const chat = chatTelemetryDev(config, emitter);
+  const generation = generationTelemetryDev(config, emitter);
 
   const isChat = (
     ctx: ChatMiddlewareContext | GenerationMiddlewareContextCompat,

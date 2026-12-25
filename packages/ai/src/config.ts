@@ -36,7 +36,7 @@ export interface TelemetryDevOptions {
    * runtimeContext metadata.
    */
   mask?: (value: unknown, context: { key: string }) => unknown;
-  /** Receives any error raised while emitting telemetry; a series of failed exports is reported once, and the next failure after an export reaches the ingest is reported again. The integration never throws into the SDK. */
+  /** Receives any error raised while emitting telemetry. A series of failed exports is reported once, and the next failure after an export reaches the ingest is reported again. The integration never throws into the SDK. */
   onError?: (error: TelemetryError) => void;
 }
 

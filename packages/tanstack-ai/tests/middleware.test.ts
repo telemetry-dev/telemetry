@@ -591,7 +591,6 @@ test("no apiKey makes chat and generation hooks a complete no-op that warns once
 
     expect(result).toMatchObject({ id: "e1" });
     expect(calls).toBe(0);
-    // The chat and generation parts each read the key: one warning.
     expect(warned.mock.calls).toEqual([
       [
         "[telemetry.dev]",
@@ -700,6 +699,28 @@ test("export failure reaches onError even on the waitUntil path", async () => {
   // The trace-export rejection still surfaced through onError.
   expect(errors).toHaveLength(1);
   expect((errors[0] as Error).message).toBe("trace export boom");
+});
+
+test("an export outage is one report for the chats and the other activities of one middleware", async () => {
+  const errors: unknown[] = [];
+
+  const mw = telemetryDev({
+    apiKey: "td_live_outage",
+    environment: "test",
+    serviceName: "outage",
+    fetch: async () => new Response(null, { status: 401 }),
+    onError: (e) => {
+      errors.push(e);
+    },
+  });
+
+  for (const activity of ["chat", "embedding"]) {
+    const ctx = makeCtx({ activity });
+    await mw.onStart?.(ctx);
+    await mw.onFinish?.(ctx, { finishReason: "stop", duration: 5, content: "ok" } as never);
+  }
+
+  expect(errors.map(String)).toEqual(["IngestError: telemetry.dev trace ingest failed: 401"]);
 });
 
 test.each(["finish", "error", "abort"])(
