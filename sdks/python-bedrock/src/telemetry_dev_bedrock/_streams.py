@@ -470,6 +470,7 @@ class InvokeModelStreamState(StreamState):
                     else None
                 )
                 or parsed.get("completionReason")
+                or _dict(parsed.get("messageStop")).get("stopReason")
                 or self.finish_reason
             )
             self.usage.update(
