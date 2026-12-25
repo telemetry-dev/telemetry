@@ -209,20 +209,10 @@ class _TeedRawStream:
     def __init__(self, raw_stream: Any, body: _InstrumentedStreamingBody) -> None:
         self._raw_stream = raw_stream
         self._body = body
-        self._pending = b""
 
     def read(self, amt: int | None = None) -> bytes:
         try:
-            if not self._pending or amt == 0:
-                chunk = self._raw_stream.read(amt)
-            elif amt is None or amt < 0:
-                chunk = self._pending + self._raw_stream.read(amt)
-                self._pending = b""
-            else:
-                chunk = self._pending[:amt]
-                self._pending = self._pending[amt:]
-                if len(chunk) < amt:
-                    chunk += self._raw_stream.read(amt - len(chunk))
+            chunk = self._raw_stream.read(amt)
         except BaseException as exc:
             self._body._finish(complete=False, error=exc)
             raise
@@ -238,13 +228,7 @@ class _TeedRawStream:
 
     def readline(self, size: int = -1) -> bytes:
         try:
-            if not self._pending or size == 0:
-                chunk = self._raw_stream.readline(size)
-            else:
-                chunk = self._pending
-                self._pending = b""
-                if chunk != b"\n" and size != 1:
-                    chunk += self._raw_stream.readline(-1 if size < 0 else size - 1)
+            chunk = self._raw_stream.readline(size)
         except BaseException as exc:
             self._body._finish(complete=False, error=exc)
             raise
@@ -255,28 +239,16 @@ class _TeedRawStream:
 
     def readlines(self, hint: int = -1) -> list[bytes]:
         try:
-            if self._pending:
-                first = self._pending
-                self._pending = b""
-                if first != b"\n":
-                    first += self._raw_stream.readline()
-                remaining_hint = hint - len(first) if hint > 0 else hint
-                lines = [first]
-                if hint <= 0 or remaining_hint > 0:
-                    lines.extend(self._raw_stream.readlines(remaining_hint))
-            else:
-                lines = self._raw_stream.readlines(hint)
-            for line in lines:
-                self._capture(line)
-            complete = not lines or hint <= 0 or self._body._content_length_reached()
-            if not complete:
-                self._pending = self._raw_stream.read(1)
-                complete = not self._pending
+            lines = self._raw_stream.readlines(hint)
         except BaseException as exc:
             self._body._finish(complete=False, error=exc)
             raise
-        if complete:
+        for line in lines:
+            self._capture(line)
+        if not lines or hint <= 0 or self._body._content_length_reached():
             self._body._finish(complete=True)
+        else:
+            self._body._hint_end = self._body._amount_read
         return lines
 
     def readinto(self, b: Any) -> int:
@@ -284,11 +256,6 @@ class _TeedRawStream:
             view = memoryview(b)
             if view.readonly:
                 raise TypeError("readinto() argument must be a writable buffer")
-            if self._pending:
-                byte_view = view.cast("B")
-                chunk = self.read(len(byte_view))
-                byte_view[: len(chunk)] = chunk
-                return len(chunk)
             amount_read = self._raw_stream.readinto(b)
         except BaseException as exc:
             self._body._finish(complete=False, error=exc)
@@ -305,17 +272,7 @@ class _TeedRawStream:
 
     def __next__(self) -> bytes:
         try:
-            if self._pending:
-                chunk = self._pending
-                self._pending = b""
-                try:
-                    chunk += next(self._raw_stream)
-                except StopIteration:
-                    self._capture(chunk)
-                    self._body._finish(complete=True)
-                    return chunk
-            else:
-                chunk = next(self._raw_stream)
+            chunk = next(self._raw_stream)
         except StopIteration:
             self._body._finish(complete=True)
             raise
@@ -329,6 +286,7 @@ class _TeedRawStream:
 
     def close(self) -> Any:
         try:
+            self._body._finish_at_end()
             return self._raw_stream.close()
         finally:
             self._body._finish(complete=False)
@@ -353,6 +311,7 @@ class _InstrumentedStreamingBody(StreamingBody):
         # The core applies max_attribute_length after the mask.
         self._budget = stream_capture_budget()
         self._captured = bytearray()
+        self._hint_end: int | None = None
         self._ended = False
 
     def read(self, amt: int | None = None) -> bytes:
@@ -402,12 +361,14 @@ class _InstrumentedStreamingBody(StreamingBody):
 
     def __exit__(self, type_: object, value: object, traceback: object) -> None:
         try:
+            self._finish_at_end()
             self._body.__exit__(type_, value, traceback)
         finally:
             self._finish(complete=False)
 
     def close(self) -> None:
         try:
+            self._finish_at_end()
             self._body.close()
         finally:
             self._finish(complete=False)
@@ -430,6 +391,18 @@ class _InstrumentedStreamingBody(StreamingBody):
             return self._amount_read == int(self._content_length)
         except (TypeError, ValueError):
             return False
+
+    def _finish_at_end(self) -> None:
+        # readlines(hint) can stop at the end of a body of unknown length, and only one more read
+        # shows that. The read waits for the close, so the app loses no byte and gets no error.
+        if self._ended or self._content_length is not None or self._amount_read != self._hint_end:
+            return
+        try:
+            complete = not self._body.read(1)
+        except Exception:
+            return
+        if complete:
+            self._finish(complete=True)
 
     def _finish(self, *, complete: bool, error: BaseException | None = None) -> None:
         if self._ended:

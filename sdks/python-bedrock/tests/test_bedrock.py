@@ -11,7 +11,7 @@ import threading
 import time
 import traceback
 import tracemalloc
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -1629,8 +1629,17 @@ def test_invoke_model_context_stream_iteration_and_readline_are_captured(
     assert _json_attr(readline_span, "gen_ai.output.messages")["completion"] == "answer"
 
 
+@pytest.mark.parametrize(
+    "close",
+    [
+        lambda body, stream: None,
+        lambda body, stream: stream.close(),
+        lambda body, stream: body.close(),
+    ],
+    ids=["exit", "stream", "body"],
+)
 def test_invoke_model_context_readlines_hint_at_eof_finishes_capture(
-    memory: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+    memory: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, close: Callable[[Any, Any], None]
 ) -> None:
     raw = _body({"completion": "answer", "stop_reason": "end_turn"})
     _stub_api_call(
@@ -1653,6 +1662,7 @@ def test_invoke_model_context_readlines_hint_at_eof_finishes_capture(
     )
     with response["body"] as stream:
         assert stream.readlines(len(raw)) == [raw]
+        close(response["body"], stream)
 
     [span] = memory.span_exporter.get_finished_spans()
     assert span.attributes["gen_ai.response.id"] == "readlines-hint"
@@ -1663,7 +1673,104 @@ def test_invoke_model_context_readlines_hint_at_eof_finishes_capture(
     assert list(span.attributes["gen_ai.response.finish_reasons"]) == ["end_turn"]
 
 
-def test_invoke_model_context_readinto_rejects_readonly_before_consuming_pending_byte(
+@pytest.mark.parametrize(
+    "read_rest", [list, lambda stream: stream.read1()], ids=["iterate", "read1"]
+)
+def test_invoke_model_context_readlines_hint_leaves_the_rest_unread(
+    memory: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, read_rest: Callable[[Any], Any]
+) -> None:
+    raw = b'{"a":1,\n\n"b":2}\n'
+    plain = io.BytesIO(raw)
+    client = _client("bedrock-runtime")
+    _stub_api_call(
+        client,
+        [{"body": StreamingBody(io.BytesIO(raw), None), "contentType": "application/json"}],
+        monkeypatch,
+    )
+    wrap_bedrock(client)
+
+    response = client.invoke_model(  # type: ignore[attr-defined]
+        modelId="anthropic.claude-3-haiku", body=_body({"messages": []})
+    )
+    with response["body"] as stream:
+        assert stream.readlines(1) == plain.readlines(1)
+        assert read_rest(stream) == read_rest(plain)
+
+
+class _FailAtEnd(io.BytesIO):
+    reads = 0
+
+    def read(self, size: int | None = -1) -> bytes:
+        self.reads += 1
+        chunk = super().read(size)
+        if not chunk:
+            raise OSError("read failed")
+        return chunk
+
+
+@pytest.mark.parametrize("read_again", [False, True])
+def test_invoke_model_context_readlines_hint_returns_lines_before_a_failed_read(
+    memory: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, read_again: bool
+) -> None:
+    raw = b'{"completion":"answer",\n'
+    source = _FailAtEnd(raw)
+    client = _client("bedrock-runtime")
+    _stub_api_call(
+        client,
+        [{"body": StreamingBody(source, None), "contentType": "application/json"}],
+        monkeypatch,
+    )
+    wrap_bedrock(client)
+
+    response = client.invoke_model(  # type: ignore[attr-defined]
+        modelId="anthropic.claude-3-haiku", body=_body({"messages": []})
+    )
+    with response["body"] as stream:
+        assert stream.readlines(len(raw)) == [raw]
+        if read_again:
+            with pytest.raises(OSError, match="read failed"):
+                stream.read(1)
+
+    assert source.reads == 1
+    [span] = memory.span_exporter.get_finished_spans()
+    assert span.attributes["telemetry.dev.capture.truncated"] is True
+    assert "gen_ai.output.messages" not in span.attributes
+    assert span.attributes.get("error.type") == ("OSError" if read_again else None)
+
+
+@pytest.mark.parametrize(
+    ("length", "read_more"),
+    [(None, lambda stream: stream.readline()), (6, lambda stream: stream.readlines(1))],
+    ids=["unknown_length", "known_length"],
+)
+def test_invoke_model_context_early_close_after_readlines_hint_reads_nothing(
+    memory: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    length: int | None,
+    read_more: Callable[[Any], Any],
+) -> None:
+    source = _FailAtEnd(b"1\n2\n3\n")
+    client = _client("bedrock-runtime")
+    _stub_api_call(
+        client,
+        [{"body": StreamingBody(source, length), "contentType": "application/json"}],
+        monkeypatch,
+    )
+    wrap_bedrock(client)
+
+    response = client.invoke_model(  # type: ignore[attr-defined]
+        modelId="anthropic.claude-3-haiku", body=_body({"messages": []})
+    )
+    with response["body"] as stream:
+        stream.readlines(1)
+        read_more(stream)
+
+    assert source.reads == 0
+    [span] = memory.span_exporter.get_finished_spans()
+    assert span.attributes["telemetry.dev.capture.truncated"] is True
+
+
+def test_invoke_model_context_readinto_rejects_readonly_before_consuming_a_byte(
     memory: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     first_line = b'{"completion":"answer",\n'
@@ -1700,7 +1807,7 @@ def test_invoke_model_context_readinto_rejects_readonly_before_consuming_pending
     assert span.attributes["error.type"] == "TypeError"
 
 
-def test_invoke_model_context_readinto_writes_pending_and_delegated_bytes(
+def test_invoke_model_context_readinto_captures_after_readlines_hint(
     memory: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     first_line = b'{"completion":"answer",\n'
@@ -1726,12 +1833,9 @@ def test_invoke_model_context_readinto_writes_pending_and_delegated_bytes(
     )
     with response["body"] as stream:
         assert stream.readlines(len(first_line)) == [first_line]
-        pending = bytearray(1)
-        assert stream.readinto(pending) == len(pending)
-        assert pending == rest[:1]
-        delegated = bytearray(len(rest) - 1)
-        assert stream.readinto(delegated) == len(delegated)
-        assert delegated == rest[1:]
+        buffer = bytearray(len(rest))
+        assert stream.readinto(buffer) == len(buffer)
+        assert buffer == rest
         assert stream.read() == b""
 
     [span] = memory.span_exporter.get_finished_spans()
