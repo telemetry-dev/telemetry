@@ -859,8 +859,9 @@ def _run_item(
         except Exception as exc:
             error = exc
             span.update(error=exc)
+        latency_ms = _ms_since(started)
         trace_id = _trace_id(span)
-    result = _item_result(item, trace_id, started, output, error)
+    result = _item_result(item, trace_id, latency_ms, output, error)
     if error is None:
         _add_scores(
             result, [_score(name, scorer, output, item, on_error) for name, scorer in run.scorers]
@@ -890,8 +891,9 @@ async def _run_item_async(
         except Exception as exc:
             error = exc
             span.update(error=exc)
+        latency_ms = _ms_since(started)
         trace_id = _trace_id(span)
-    result = _item_result(item, trace_id, started, output, error)
+    result = _item_result(item, trace_id, latency_ms, output, error)
     if error is None:
         scores: list[dict[str, Any] | None] = []
         for name, scorer in run.scorers:
@@ -928,10 +930,16 @@ def _trace_id(span: SpanHandle) -> str | None:
     return f"{context.trace_id:032x}" if span.span.is_recording() and context.is_valid else None
 
 
+def _ms_since(started: float) -> int:
+    """For the latency of an item, read this before its span ends: with export_mode="immediate",
+    the end waits for the export of the span."""
+    return round((perf_counter() - started) * 1000)
+
+
 def _item_result(
     item: ExperimentItem,
     trace_id: str | None,
-    started: float,
+    latency_ms: int,
     output: Any,
     error: Exception | None,
 ) -> dict[str, Any]:
@@ -939,7 +947,7 @@ def _item_result(
         "itemId": item.id,
         "runIndex": item.run_index,
         "output": None if error is not None else _output_text(output),
-        "latencyMs": round((perf_counter() - started) * 1000),
+        "latencyMs": latency_ms,
     }
     if trace_id is not None:
         result["traceId"] = trace_id

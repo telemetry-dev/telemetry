@@ -489,7 +489,8 @@ An experiment run sends these requests in this sequence:
 3. `POST /v1/experiments/{id}/items` with at most 100 item runs and at most 4 MiB of JSON. An item
    run has `itemId`, `runIndex`, `output` (a string as it is, other values as `JSON.stringify` JSON,
    `null` for no value and for a value that JSON cannot hold, such as an object that holds itself,
-   cut to 100,000 UTF-16 units), `traceId` (when the span records), `latencyMs`, and, for a task
+   cut to 100,000 UTF-16 units), `traceId` (when the span records), `latencyMs` (without the
+   export of the span), and, for a task
    that failed, `error` (`<name>: <message>`, cut to 4,000 UTF-16 units) or, for a task that
    succeeded, `scores`. Both SDKs send U+0000 and each lone surrogate of an output, an error, a
    score label, or a score reason as U+FFFD, and a cut never keeps half of a surrogate pair,

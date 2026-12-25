@@ -429,6 +429,39 @@ def test_a_trace_export_refused_with_401_for_the_key_of_the_run_stops_new_items(
         )
 
 
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_the_latency_of_an_item_leaves_out_the_export_of_its_span(
+    monkeypatch: pytest.MonkeyPatch, asynchronous: bool
+) -> None:
+    clock = FakeClock()
+    monkeypatch.setattr(experiments_module, "perf_counter", clock.monotonic)
+
+    def slow_ingest(request: ApiRequest) -> Reply | None:
+        if request.path.endswith("/v1/traces"):
+            clock.sleep(2)
+        return None
+
+    def task(item: ExperimentItem) -> str:
+        clock.sleep(0.5)
+        return "ok"
+
+    with fake_api(override=slow_ingest) as api:
+        telemetry_dev.init(
+            api_key="td_live_test",
+            base_url=api.url,
+            environment="experiment",
+            export_mode="immediate",
+            log_level="silent",
+            disable_atexit=True,
+        )
+        try:
+            run_both(api, asynchronous, concurrency=1, task=task)
+        finally:
+            telemetry_dev.shutdown()
+
+    assert [run["latencyMs"] for items in api.posts() for run in items] == [500, 500]
+
+
 def test_a_complete_that_fails_after_a_failed_run_goes_to_on_error(make: MakeClient) -> None:
     errors: list[BaseException] = []
     make(environment="experiment", on_error=errors.append)
