@@ -14,13 +14,14 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
+from contextlib import suppress
 from functools import wraps
 from io import StringIO
 from typing import Any, TypeVar, cast
 from weakref import WeakKeyDictionary
 
 import telemetry_dev
-from google.genai import _extra_utils
+from google.genai import _extra_utils, errors
 from google.genai.client import AsyncClient, Client
 from google.genai.models import AsyncModels, Models
 from google.genai.operations import AsyncOperations, Operations
@@ -34,7 +35,7 @@ ResponseMapper = Callable[[Any], dict[str, Any]]
 
 _WRAPPED_ATTR = "_telemetry_dev_google_genai_wrapped"
 _ORIGINAL_ATTR = "_telemetry_dev_google_genai_original"
-_ORIGINALS: list[tuple[type[Any], str, Any]] = []
+_ORIGINALS: list[tuple[type[Any], str, Any, Any]] = []
 _installed = False
 _install_lock = threading.Lock()
 
@@ -54,10 +55,15 @@ if hasattr(os, "register_at_fork") and "_install_fork_hook" not in globals():
     os.register_at_fork(after_in_child=_reset_install_lock_in_child)
 
 _T = TypeVar("_T")
+# Each call sets it, to None without AFC, so a call made inside an AFC tool does not add its usage
+# to the outer call. A destroyed task closes its coroutine in another context, where reset() raises
+# ValueError, so the async calls ignore that error.
 _AFC_USAGE_STATE: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
     "telemetry_dev_google_genai_afc_usage_state", default=None
 )
 _MAX_PENDING_VIDEO_OPERATIONS = 1024
+# The client errors in the retry list of the SDK. A later poll of the operation can succeed.
+_RETRYABLE_CLIENT_ERRORS = (408, 429)
 _MAX_CAPTURE_DEPTH = 32
 # The core applies max_attribute_length after the mask. More candidates than this are not kept.
 _STREAM_CAPTURE_MAX_ITEMS = 1000
@@ -202,7 +208,13 @@ def _afc_usage_state(config: Any) -> dict[str, Any] | None:
         return None
 
 
-def _record_afc_usage(response: Any) -> Any:
+def _earlier_afc_usage() -> dict[str, Any]:
+    return dict(_AFC_USAGE_STATE.get() or {})
+
+
+def _record_afc_usage(response: Any, earlier: Mapping[str, Any]) -> Any:
+    """Sets the call's usage to that of the ``earlier`` turns plus this response's. The chunks of
+    a streamed turn carry cumulative usage, so each one replaces the last."""
     state = _AFC_USAGE_STATE.get()
     if state is None:
         return response
@@ -211,15 +223,15 @@ def _record_afc_usage(response: Any) -> Any:
         usage = fields.get("usage")
         if isinstance(usage, dict):
             state["usage"] = _sum_usage(
-                cast(dict[str, int | float] | None, state.get("usage")), usage
+                cast(dict[str, int | float] | None, earlier.get("usage")), usage
             )
         attrs = fields.get("attributes")
         if isinstance(attrs, Mapping):
             tool_use = _number(attrs.get("google_genai.usage.tool_use_prompt_tokens"))
             if tool_use is not None:
-                state["tool_use_prompt_tokens"] = int(state.get("tool_use_prompt_tokens", 0)) + int(
-                    tool_use
-                )
+                state["tool_use_prompt_tokens"] = int(
+                    earlier.get("tool_use_prompt_tokens", 0)
+                ) + int(tool_use)
     except Exception as exc:
         # The turn's usage is lost, so the call's usage is undercounted; its output is not cut.
         report_error = state.get("report_error")
@@ -1422,7 +1434,8 @@ class _ObservedStream:
                 self._end(**_clean_fields(self._fields()), error=exc)
             raise
         finally:
-            self.close()
+            # A loop that breaks drops this generator, and the caller can still read the stream.
+            self._end(**_clean_fields(self._fields()))
 
     def __next__(self) -> Any:
         return self._advance(self._inner.__next__)
@@ -1440,11 +1453,7 @@ class _ObservedStream:
         return self._advance(pull)
 
     def _advance(self, pull: Callable[[], Any]) -> Any:
-        token = (
-            _AFC_USAGE_STATE.set(self._afc_usage_state)
-            if self._afc_usage_state is not None
-            else None
-        )
+        token = _AFC_USAGE_STATE.set(self._afc_usage_state)
         try:
             chunk = pull()
             received_at = time.perf_counter()
@@ -1457,8 +1466,7 @@ class _ObservedStream:
                 self._end(**_clean_fields(self._fields()), error=exc)
             raise
         finally:
-            if token is not None:
-                _AFC_USAGE_STATE.reset(token)
+            _AFC_USAGE_STATE.reset(token)
         try:
             if _chunk_has_output(chunk):
                 self._handle.record_output_chunk(received_at * 1000)
@@ -1523,7 +1531,8 @@ class _ObservedAsyncStream:
                 self._end(**_clean_fields(self._fields()), error=exc)
             raise
         finally:
-            await self.aclose()
+            # A loop that breaks drops this generator, and the caller can still read the stream.
+            self._end(**_clean_fields(self._fields()))
 
     def __anext__(self) -> Any:
         return self._advance(self._inner.__anext__)
@@ -1541,11 +1550,7 @@ class _ObservedAsyncStream:
         return self._advance(pull)
 
     async def _advance(self, pull: Callable[[], Awaitable[Any]]) -> Any:
-        token = (
-            _AFC_USAGE_STATE.set(self._afc_usage_state)
-            if self._afc_usage_state is not None
-            else None
-        )
+        token = _AFC_USAGE_STATE.set(self._afc_usage_state)
         try:
             chunk = await pull()
             received_at = time.perf_counter()
@@ -1558,7 +1563,7 @@ class _ObservedAsyncStream:
                 self._end(**_clean_fields(self._fields()), error=exc)
             raise
         finally:
-            if token is not None:
+            with suppress(ValueError):
                 _AFC_USAGE_STATE.reset(token)
         try:
             if _chunk_has_output(chunk):
@@ -1584,7 +1589,7 @@ def _wrap_sync_collect_generate(
 ) -> Callable[..., Any]:
     @wraps(original)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
-        return _record_afc_usage(original(*args, **kwargs))
+        return _record_afc_usage(original(*args, **kwargs), _earlier_afc_usage())
 
     setattr(wrapper, _WRAPPED_ATTR, True)
     setattr(wrapper, _ORIGINAL_ATTR, original)
@@ -1596,8 +1601,9 @@ def _wrap_sync_collect_stream(
 ) -> Callable[..., Any]:
     @wraps(original)
     def wrapper(*args: Any, **kwargs: Any) -> Iterator[Any]:
+        earlier = _earlier_afc_usage()
         for chunk in original(*args, **kwargs):
-            yield _record_afc_usage(chunk)
+            yield _record_afc_usage(chunk, earlier)
 
     setattr(wrapper, _WRAPPED_ATTR, True)
     setattr(wrapper, _ORIGINAL_ATTR, original)
@@ -1609,7 +1615,7 @@ def _wrap_async_collect_generate(
 ) -> Callable[..., Any]:
     @wraps(original)
     async def wrapper(*args: Any, **kwargs: Any) -> Any:
-        return _record_afc_usage(await original(*args, **kwargs))
+        return _record_afc_usage(await original(*args, **kwargs), _earlier_afc_usage())
 
     setattr(wrapper, _WRAPPED_ATTR, True)
     setattr(wrapper, _ORIGINAL_ATTR, original)
@@ -1624,8 +1630,9 @@ def _wrap_async_collect_stream(
         inner = await original(*args, **kwargs)
 
         async def observed() -> AsyncIterator[Any]:
+            earlier = _earlier_afc_usage()
             async for chunk in inner:
-                yield _record_afc_usage(chunk)
+                yield _record_afc_usage(chunk, earlier)
 
         return observed()
 
@@ -1651,15 +1658,14 @@ def _wrap_sync_generate(
         report_error = _stream_span_reporter(handle)
         if afc_state is not None:
             afc_state["report_error"] = report_error
-        token = _AFC_USAGE_STATE.set(afc_state) if afc_state is not None else None
+        token = _AFC_USAGE_STATE.set(afc_state)
         try:
             result = original(*args, **kwargs)
         except BaseException as exc:
             end(error=exc)
             raise
         finally:
-            if token is not None:
-                _AFC_USAGE_STATE.reset(token)
+            _AFC_USAGE_STATE.reset(token)
         metadata_content = _capture_metadata_content(handle)
         fields = _safe_fields(
             lambda response: _generate_response_fields(response, metadata_content),
@@ -1742,14 +1748,14 @@ def _wrap_async_generate(
         report_error = _stream_span_reporter(handle)
         if afc_state is not None:
             afc_state["report_error"] = report_error
-        token = _AFC_USAGE_STATE.set(afc_state) if afc_state is not None else None
+        token = _AFC_USAGE_STATE.set(afc_state)
         try:
             result = await original(*args, **kwargs)
         except BaseException as exc:
             end(error=exc)
             raise
         finally:
-            if token is not None:
+            with suppress(ValueError):
                 _AFC_USAGE_STATE.reset(token)
         metadata_content = _capture_metadata_content(handle)
         fields = _safe_fields(
@@ -2052,10 +2058,11 @@ def _wrap_sync_operation_get(
             name, _done = _video_operation_state(_operation_arg(args, kwargs))
             try:
                 result = original(*args, **kwargs)
-            except BaseException as exc:
-                end = tracker.take(resource, name) if name else None
-                if end is not None:
-                    end(error=exc)
+            except errors.ClientError as exc:
+                if name is not None and exc.code not in _RETRYABLE_CLIENT_ERRORS:
+                    end = tracker.take(resource, name)
+                    if end is not None:
+                        end(error=exc)
                 raise
             _result_name, result_done = _video_operation_state(result)
             if name is not None and result_done is True:
@@ -2087,10 +2094,11 @@ def _wrap_async_operation_get(
             name, _done = _video_operation_state(_operation_arg(args, kwargs))
             try:
                 result = await original(*args, **kwargs)
-            except BaseException as exc:
-                end = tracker.take(resource, name) if name else None
-                if end is not None:
-                    end(error=exc)
+            except errors.ClientError as exc:
+                if name is not None and exc.code not in _RETRYABLE_CLIENT_ERRORS:
+                    end = tracker.take(resource, name)
+                    if end is not None:
+                        end(error=exc)
                 raise
             _result_name, result_done = _video_operation_state(result)
             if name is not None and result_done is True:
@@ -2178,8 +2186,9 @@ def _patch_class(
     original = getattr(cls, method)
     if getattr(original, _WRAPPED_ATTR, False):
         return
-    _ORIGINALS.append((cls, method, original))
-    setattr(cls, method, wrapper_factory(original, _provider_for_resource))
+    wrapped = wrapper_factory(original, _provider_for_resource)
+    _ORIGINALS.append((cls, method, original, wrapped))
+    setattr(cls, method, wrapped)
 
 
 def _patch_models(
@@ -2308,12 +2317,8 @@ def uninstrument_google_genai() -> None:
         video_tracker = _global_video_tracker
         _global_video_tracker = None
         while _ORIGINALS:
-            cls, method, original = _ORIGINALS.pop()
-            current = getattr(cls, method, None)
-            if (
-                getattr(current, _WRAPPED_ATTR, False)
-                and getattr(current, _ORIGINAL_ATTR, None) is original
-            ):
+            cls, method, original, wrapped = _ORIGINALS.pop()
+            if getattr(cls, method, None) is wrapped:
                 setattr(cls, method, original)
         _installed = False
     if video_tracker is not None:

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import contextvars
 import copy
 import gc
 import json
@@ -16,6 +17,7 @@ import traceback
 import tracemalloc
 import weakref
 from collections.abc import AsyncIterator, Callable, Iterator, Sequence
+from functools import wraps
 from io import StringIO
 from types import SimpleNamespace
 from typing import Any, cast
@@ -597,12 +599,16 @@ def test_global_video_tracker_releases_closed_client_identity() -> None:
 
 
 @pytest.mark.parametrize("async_mode", [False, True], ids=["sync", "async"])
-def test_generate_videos_poll_exception_ends_span_and_preserves_error(
+def test_generate_videos_poll_exception_keeps_span_open_and_preserves_error(
     memory: SimpleNamespace, async_mode: bool
 ) -> None:
     failure = RuntimeError("poll transport failed")
     client, _transport = client_with_transport(
-        [{"name": "operations/video-error", "done": False}, failure]
+        [
+            {"name": "operations/video-error", "done": False},
+            failure,
+            {"name": "operations/video-error", "done": True},
+        ]
     )
     wrapped = wrap_google_genai(client)
 
@@ -613,6 +619,8 @@ def test_generate_videos_poll_exception_ends_span_and_preserves_error(
             with pytest.raises(RuntimeError, match="poll transport failed") as caught:
                 await wrapped.aio.operations.get(submitted)
             assert caught.value is failure
+            assert memory.span_exporter.get_finished_spans() == ()
+            await wrapped.aio.operations.get(submitted)
 
         import asyncio
 
@@ -622,9 +630,41 @@ def test_generate_videos_poll_exception_ends_span_and_preserves_error(
         with pytest.raises(RuntimeError, match="poll transport failed") as caught:
             wrapped.operations.get(submitted)
         assert caught.value is failure
+        assert memory.span_exporter.get_finished_spans() == ()
+        wrapped.operations.get(submitted)
 
     span = only_span(memory)
-    assert span.status.status_code is StatusCode.ERROR
+    assert span.status.status_code is StatusCode.UNSET
+    assert attrs(span)["google_genai.response.operation_done"] is True
+
+
+@pytest.mark.parametrize(("code", "ended"), [(403, True), (429, False)])
+@pytest.mark.parametrize("async_mode", [False, True], ids=["sync", "async"])
+def test_generate_videos_rejected_poll_ends_span(
+    memory: SimpleNamespace, async_mode: bool, code: int, ended: bool
+) -> None:
+    client, _transport = client_with_transport(
+        [{"name": "operations/video-rejected", "done": False}, errors.ClientError(code, {})]
+    )
+    wrapped = wrap_google_genai(client)
+
+    if async_mode:
+
+        async def run() -> None:
+            submitted = await wrapped.aio.models.generate_videos(model="veo-3.0", prompt="storm")
+            with pytest.raises(errors.ClientError):
+                await wrapped.aio.operations.get(submitted)
+
+        import asyncio
+
+        asyncio.run(run())
+    else:
+        submitted = wrapped.models.generate_videos(model="veo-3.0", prompt="storm")
+        with pytest.raises(errors.ClientError):
+            wrapped.operations.get(submitted)
+
+    spans = memory.span_exporter.get_finished_spans()
+    assert [attrs(span)["error.type"] for span in spans] == (["403"] if ended else [])
 
 
 @pytest.mark.parametrize("async_mode", [False, True], ids=["sync", "async"])
@@ -2251,15 +2291,19 @@ def test_streaming_early_break(memory: SimpleNamespace, async_mode: bool) -> Non
     if async_mode:
         import asyncio
 
-        async def run() -> None:
+        async def run() -> list[Any]:
             stream = await wrapped.aio.models.generate_content_stream(
                 model="gemini-2.5-flash", contents=USER_CONTENT
             )
             async for chunk in stream:
                 assert chunk.text == "Hello"
                 break
+            # The event loop closes the iterator that the broken loop dropped.
+            await asyncio.sleep(0.01)
+            assert len(memory.span_exporter.get_finished_spans()) == 1
+            return [chunk async for chunk in stream]
 
-        asyncio.run(run())
+        rest = asyncio.run(run())
     else:
         stream = wrapped.models.generate_content_stream(
             model="gemini-2.5-flash", contents=USER_CONTENT
@@ -2267,7 +2311,10 @@ def test_streaming_early_break(memory: SimpleNamespace, async_mode: bool) -> Non
         for chunk in stream:
             assert chunk.text == "Hello"
             break
+        assert len(memory.span_exporter.get_finished_spans()) == 1
+        rest = list(stream)
 
+    assert [chunk.text for chunk in rest] == [" world", None]
     a = attrs(only_span(memory))
     assert json.loads(str(a["gen_ai.output.messages"])) == [
         {"role": "model", "parts": [{"text": "Hello"}]}
@@ -2278,19 +2325,16 @@ def test_streaming_early_break(memory: SimpleNamespace, async_mode: bool) -> Non
 def test_sync_stream_early_break_closes_inner_iterator(memory: SimpleNamespace) -> None:
     closed = False
 
-    class ClosingIterator:
-        def __iter__(self) -> ClosingIterator:
-            return self
-
-        def __next__(self) -> Any:
-            return types.GenerateContentResponse.model_validate(stream_chunks()[0])
-
-        def close(self) -> None:
-            nonlocal closed
+    def stream(**_kwargs: Any) -> Iterator[Any]:
+        nonlocal closed
+        try:
+            for payload in stream_chunks():
+                yield types.GenerateContentResponse.model_validate(payload)
+        finally:
             closed = True
 
     client = genai.Client(api_key="test")
-    client.models.generate_content_stream = lambda **_kwargs: ClosingIterator()  # type: ignore[method-assign]
+    client.models.generate_content_stream = stream  # type: ignore[method-assign]
     wrapped = wrap_google_genai(client)
     for chunk in wrapped.models.generate_content_stream(
         model="gemini-2.5-flash", contents=USER_CONTENT
@@ -2308,19 +2352,16 @@ def test_async_stream_early_break_closes_inner_iterator(memory: SimpleNamespace)
 
     closed = False
 
-    class ClosingAsyncIterator:
-        def __aiter__(self) -> ClosingAsyncIterator:
-            return self
-
-        async def __anext__(self) -> Any:
-            return types.GenerateContentResponse.model_validate(stream_chunks()[0])
-
-        async def aclose(self) -> None:
-            nonlocal closed
+    async def chunks() -> AsyncIterator[Any]:
+        nonlocal closed
+        try:
+            for payload in stream_chunks():
+                yield types.GenerateContentResponse.model_validate(payload)
+        finally:
             closed = True
 
-    async def stream(**_kwargs: Any) -> ClosingAsyncIterator:
-        return ClosingAsyncIterator()
+    async def stream(**_kwargs: Any) -> AsyncIterator[Any]:
+        return chunks()
 
     client = genai.Client(api_key="test")
     client.aio.models.generate_content_stream = stream  # type: ignore[method-assign]
@@ -2752,17 +2793,19 @@ def test_uninstrument_ends_global_video_submission_that_finishes_late(
     assert "instrumentation removed" in str((event.attributes or {})["exception.message"])
 
 
-def test_uninstrument_preserves_later_class_patch(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("wrapped", [False, True], ids=["plain", "functools-wraps"])
+def test_uninstrument_preserves_later_class_patch(wrapped: bool) -> None:
     from google.genai.models import Models
 
     original = Models.generate_content
     instrument_google_genai()
 
-    def later_patch(self: object, *args: Any, **kwargs: Any) -> str:
+    def replacement(self: object, *args: Any, **kwargs: Any) -> str:
         return "patched"
 
+    later_patch: Any = wraps(Models.generate_content)(replacement) if wrapped else replacement
     try:
-        monkeypatch.setattr(Models, "generate_content", later_patch)
+        Models.generate_content = later_patch
         uninstrument_google_genai()
         assert Models.generate_content is later_patch
     finally:
@@ -2786,14 +2829,36 @@ def test_wrap_shadows_global_instrumentation_and_survives_uninstrument(
     assert len(memory.span_exporter.get_finished_spans()) == 2
 
 
-def test_sync_stream_close_ends_partial_span(memory: SimpleNamespace) -> None:
+@pytest.mark.parametrize("async_mode", [False, True], ids=["sync", "async"])
+def test_stream_close_ends_partial_span_and_closes_sdk_stream(
+    memory: SimpleNamespace, async_mode: bool
+) -> None:
     client, _transport = client_with_transport([stream_chunks()])
     wrapped = wrap_google_genai(client)
-    stream = wrapped.models.generate_content_stream(model="gemini-2.5-flash", contents=USER_CONTENT)
-    iterator = iter(stream)
-    first = next(iterator)
-    assert first.text == "Hello"
-    stream.close()
+
+    if async_mode:
+        import asyncio
+
+        async def run() -> list[Any]:
+            stream = await wrapped.aio.models.generate_content_stream(
+                model="gemini-2.5-flash", contents=USER_CONTENT
+            )
+            iterator = aiter(stream)
+            assert (await anext(iterator)).text == "Hello"
+            await stream.aclose()
+            return [chunk async for chunk in stream]
+
+        rest = asyncio.run(run())
+    else:
+        stream = wrapped.models.generate_content_stream(
+            model="gemini-2.5-flash", contents=USER_CONTENT
+        )
+        iterator = iter(stream)
+        assert next(iterator).text == "Hello"
+        stream.close()
+        rest = list(stream)
+
+    assert rest == []
     assert json.loads(str(attrs(only_span(memory))["gen_ai.output.messages"])) == [
         {"role": "model", "parts": [{"text": "Hello"}]}
     ]
@@ -3003,15 +3068,25 @@ def test_streaming_afc_accumulates_usage_and_records_history(
             },
         }
     ]
+    # Usage is cumulative over the chunks of a turn.
     turn_two = [
+        {
+            "candidates": [
+                {"index": 0, "content": {"role": "model", "parts": [{"text": "It is sunny "}]}}
+            ],
+            "responseId": "afc_s2",
+            "usageMetadata": {
+                "promptTokenCount": 20,
+                "candidatesTokenCount": 4,
+                "totalTokenCount": 24,
+                "toolUsePromptTokenCount": 3,
+            },
+        },
         {
             "candidates": [
                 {
                     "index": 0,
-                    "content": {
-                        "role": "model",
-                        "parts": [{"text": "It is sunny in Paris."}],
-                    },
+                    "content": {"role": "model", "parts": [{"text": "in Paris."}]},
                     "finishReason": "STOP",
                 }
             ],
@@ -3022,7 +3097,7 @@ def test_streaming_afc_accumulates_usage_and_records_history(
                 "totalTokenCount": 30,
                 "toolUsePromptTokenCount": 3,
             },
-        }
+        },
     ]
     client, transport = client_with_transport([turn_one, turn_two])
     wrapped = wrap_google_genai(client)
@@ -3074,6 +3149,91 @@ def test_streaming_afc_accumulates_usage_and_records_history(
     assert json.loads(str(a["gen_ai.output.messages"])) == [
         {"role": "model", "parts": [{"text": "It is sunny in Paris."}]}
     ]
+
+
+@pytest.mark.parametrize("streamed", [False, True], ids=["unary", "streamed"])
+@pytest.mark.parametrize("async_mode", [False, True], ids=["sync", "async"])
+def test_a_call_inside_an_afc_tool_counts_only_on_its_own_span(
+    memory: SimpleNamespace, async_mode: bool, streamed: bool
+) -> None:
+    import asyncio
+
+    def payload(part: dict[str, Any], input_tokens: int) -> dict[str, Any]:
+        return {
+            "candidates": [{"content": {"role": "model", "parts": [part]}}],
+            "usageMetadata": {"promptTokenCount": input_tokens},
+        }
+
+    def ask(config: Any = None) -> None:
+        if streamed:
+            list(wrapped.models.generate_content_stream(**request, config=config))
+        else:
+            wrapped.models.generate_content(**request, config=config)
+
+    async def ask_async(config: Any = None) -> None:
+        if streamed:
+            async for _chunk in await wrapped.aio.models.generate_content_stream(
+                **request, config=config
+            ):
+                pass
+        else:
+            await wrapped.aio.models.generate_content(**request, config=config)
+
+    def ask_model(question: str) -> str:
+        """Ask the model."""
+        ask()
+        return "yes"
+
+    async def ask_model_async(question: str) -> str:
+        """Ask the model."""
+        await ask_async()
+        return "yes"
+
+    tool: Callable[..., Any] = ask_model_async if async_mode else ask_model
+    tool.__annotations__["question"] = str
+    call = {"functionCall": {"name": tool.__name__, "args": {"question": "Is it sunny?"}}}
+    turns = [
+        payload(call, 10),
+        payload({"text": "yes"}, 1000),
+        payload({"text": "It is sunny."}, 20),
+    ]
+    client, _transport = client_with_transport([[turn] for turn in turns] if streamed else turns)
+    wrapped = wrap_google_genai(client)
+    request: dict[str, Any] = {"model": "gemini-2.5-flash", "contents": USER_CONTENT}
+    config = types.GenerateContentConfig(tools=[tool])
+    if async_mode:
+        asyncio.run(ask_async(config))
+    else:
+        ask(config)
+
+    inner, outer = memory.span_exporter.get_finished_spans()
+    assert attrs(inner)["gen_ai.usage.input_tokens"] == 1000
+    assert attrs(outer)["gen_ai.usage.input_tokens"] == 30
+
+
+@pytest.mark.parametrize("streamed", [False, True], ids=["unary", "streamed"])
+def test_async_call_can_close_in_another_context(memory: SimpleNamespace, streamed: bool) -> None:
+    import asyncio
+
+    async def wait(*_args: Any, **_kwargs: Any) -> None:
+        await asyncio.Event().wait()
+
+    client, _transport = client_with_transport([])
+    client._api_client.async_request = wait
+    client._api_client.async_request_streamed = wait
+    models = wrap_google_genai(client).aio.models
+    request: dict[str, Any] = {"model": "gemini-2.5-flash", "contents": USER_CONTENT}
+
+    async def run() -> None:
+        if streamed:
+            call = anext(await models.generate_content_stream(**request))
+        else:
+            call = models.generate_content(**request)
+        # The garbage collector closes the coroutine of a destroyed task like this.
+        contextvars.copy_context().run(call.send, None)
+        call.close()
+
+    asyncio.run(run())
 
 
 def test_stream_state_folds_usage_and_output_across_response_ids() -> None:

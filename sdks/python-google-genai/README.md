@@ -72,10 +72,12 @@ Sync and async variants are covered:
 `client.chats.create(...).send_message(...)` and `send_message_stream(...)` are covered automatically because they call the wrapped `models` methods.
 
 When `generate_videos(...)` returns a nonterminal operation, its span completes only after
-`operations.get(...)` on the same wrapped client observes that operation in a terminal state. An
-operation polled by another client or process cannot complete the submission span. If the wrapped
-client closes, instrumentation is removed, or the bounded operation tracker evicts an uncompleted
-operation, the submission span ends with an error instead of remaining open.
+`operations.get(...)` on the same wrapped client observes that operation in a terminal state. A poll
+that fails with a 4xx status other than 408 or 429 ends the span with that error. After any other
+failed poll, the span stays open, so a later poll can complete it. An operation polled by another
+client or process cannot complete the submission span. If the wrapped client closes,
+instrumentation is removed, or the bounded operation tracker evicts an uncompleted operation, the
+submission span ends with an error instead of remaining open.
 
 ## What gets captured
 
@@ -101,7 +103,7 @@ Tool definitions (`gen_ai.tool.definitions`) always hold each tool's type and na
 
 ## Streaming
 
-Gemini streams already include cumulative `usage_metadata` on chunks, so no request injection is needed. Stream spans record time-to-first-chunk, aggregate text parts (merging consecutive text with the same `thought` flag), last-seen usage/finish reasons, and end once when the stream completes, errors, or is closed.
+Gemini streams already include cumulative `usage_metadata` on chunks, so no request injection is needed. Stream spans record time-to-first-chunk, aggregate text parts (merging consecutive text with the same `thought` flag), last-seen usage/finish reasons, and end once when the stream completes, errors, or is closed. A loop that stops early (`break`) also ends the span, with the partial output; the caller can still read the rest of the stream, which is not recorded.
 
 Stream reconstruction, shared with streamed safety, grounding, and URL-context metadata, is kept up to 16 MiB, and all streams in flight share the `max_stream_bytes` bound of the core (64 MiB by default). These bounds need a `telemetry-dev` core with `max_stream_bytes`; with an older core, each stream keeps up to 64 KiB and 1,024 items. Media request inputs are retained up to 16 MiB. The configured `max_attribute_length` does not shrink these retention bounds; the core applies it to the exported attribute after the mask runs. A stream that is cut at its bound, closed early, or fails sets `telemetry.dev.capture.truncated`. A chunk that fails to map is reported to `on_error`; only the first such failure of a stream is reported. Any other failure while a chunk is recorded, such as in its response ID, model version, candidate index or role, parts, or finish reasons, also sets the attribute, and no later part is kept; parts of that chunk recorded before the failure are kept. A failure in a chunk's time to first chunk, response ID and model version for the span, or output-chunk timing loses only that value and does not set the attribute. A failure in usage loses only that value and does not set the attribute. A failure in a candidate's safety ratings, grounding or URL-context metadata can lose all of that candidate's metadata from that chunk, and a failure in prompt feedback can lose all of that chunk's prompt feedback (block reason, its message, and prompt safety ratings); the output stays whole. Such a failure sets the attribute when that metadata is recorded whole (output captured and no mask configured), as a value dropped by the bound does, and not when only its structure is kept. The AFC history is the only record of the tool calls and their results, so a failure while it is recorded sets the attribute, also with a mask configured. The history is not output, so the output is kept whole and is not withheld by a mask; the history kept from an earlier chunk, if any, is exported, and a later history that maps replaces it. A stream whose fields fail to map when it ends exports no output and sets the attribute. With a mask configured, incomplete reconstructed output is omitted because the mask cannot inspect the complete value.
 
