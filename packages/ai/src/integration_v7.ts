@@ -1126,9 +1126,10 @@ function createV7Hooks(
   };
 
   const finishCall = async (state: CallState, callId: string) => {
+    // Before the flush, which rejects when the export fails and onError throws.
+    calls.delete(callId);
     recordQueuedMetrics(state);
     await emitter.flush([state.rootSpan, ...state.childSpans]);
-    calls.delete(callId);
   };
 
   const integration: TelemetryDevIntegration = {

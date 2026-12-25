@@ -4287,6 +4287,35 @@ test("a caller that suppresses tracing sends no spans", async () => {
   }
 });
 
+test("a call ends once when its export fails and onError throws", async () => {
+  const sendSpans = vi.fn(async () => {
+    throw new Error("export failed");
+  });
+
+  const integ = telemetryDev(
+    {
+      ...baseOptions,
+      onError: () => {
+        throw new Error("onError failed");
+      },
+    },
+    { ...makeCapture().overrides, sendSpans },
+  );
+
+  const callId = "call-failed-export";
+
+  integ.onStart?.({
+    callId,
+    operationId: "ai.generateText",
+    provider: "openai",
+    modelId: "gpt-4o",
+  });
+  await integ.onEnd?.({ callId, text: "hello", finishReason: "stop", usage: {} });
+  await integ.onEnd?.({ callId, text: "hello", finishReason: "stop", usage: {} });
+
+  expect(sendSpans).toHaveBeenCalledTimes(1);
+});
+
 test("a step that ends without onStepStart gets a span that starts with the trace", async () => {
   const { spanBatches, overrides } = makeCapture();
   const integ = telemetryDev(baseOptions, overrides);
