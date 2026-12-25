@@ -131,6 +131,8 @@ An older telemetry.dev deployment may ignore `--since`, `--until`, the `traces` 
 
 `telemetry trace` and `telemetry payload` read every page of a trace or a captured text, up to a limit: 2,000 spans for a trace, and 1,000,000 characters for each payload field. Their JSON output has `complete: false` when the limit cut it short, and human output says so on stderr.
 
+An option with an empty value, such as `--project "$PROJECT"` when the variable isn't set, fails with exit code 2. Only `--cursor` can be empty, and it then reads the first page.
+
 Captured text comes from your users, models, and tools. telemetry.dev removes ANSI color and cursor sequences, bidirectional overrides, and Unicode tag characters from results before they reach the CLI; it does not clean the text of error messages. Human-readable output, including `payload --field`, removes the remaining escape sequences and control characters. JSON output escapes them instead of removing them, so use `--json` when you need everything the server sent.
 
 | Exit code | Meaning                                                                                                 |

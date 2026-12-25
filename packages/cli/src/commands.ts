@@ -222,9 +222,6 @@ type Time = { readonly sent: string; readonly instant?: number };
  * of that local day. Undefined when the option is absent, or for `--until now`.
  */
 const timeOption = (context: Context, name: "since" | "until"): Time | undefined => {
-  // An empty value, as from an unset shell variable, would otherwise search the default window.
-  if (context.values[name] === "") throw usageError(`--${name} needs a value.`);
-
   const value = string(context, name);
 
   if (value === undefined || (name === "until" && value === "now")) return undefined;

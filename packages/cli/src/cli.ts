@@ -510,6 +510,18 @@ const main = async (argv: readonly string[]) => {
 
   if (parsed.values.version) return void process.stdout.write(`${VERSION}\n`);
 
+  // An empty value, as from an unset shell variable, would otherwise read the default project
+  // or drop a filter. A paging loop can start with an empty --cursor, which is the first page.
+  const empty = Object.keys(parsed.values).find(
+    (flag) => flag !== "cursor" && parsed.values[flag] === "",
+  );
+
+  if (empty !== undefined) {
+    throw usageError(`--${empty} needs a value. Run ${BIN} ${name} --help.`, {
+      hint: `${BIN} ${name} --help`,
+    });
+  }
+
   const extra = parsed.positionals[command.arguments ?? 0];
 
   if (extra !== undefined) {

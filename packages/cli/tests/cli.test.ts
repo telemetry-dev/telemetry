@@ -502,6 +502,25 @@ test("help takes --no-color before its topic, or without one", async () => {
   });
 });
 
+test("an empty option value, as from an unset shell variable, is refused, but an empty --cursor is the first page", async () => {
+  await signIn(PROJECTS[0]);
+
+  for (const [command, option] of [
+    ["traces", "--project"],
+    ["traces", "--session"],
+    ["sessions", "--user"],
+    ["findings", "--kind"],
+    ["logs", "--since"],
+  ] as const) {
+    const result = await run(command, option, "");
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain(`${option} needs a value.`);
+  }
+
+  expect(calls).toEqual([]);
+  expect((await run("traces", "--cursor", "")).code).toBe(0);
+});
+
 test("input that isn't valid exits 2 before calling telemetry.dev, even from a script", async () => {
   await signIn(PROJECTS[0]);
 
