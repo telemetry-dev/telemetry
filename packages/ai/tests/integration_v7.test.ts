@@ -2,11 +2,13 @@ import {
   type Attributes,
   type Context,
   context,
+  propagation,
   ROOT_CONTEXT,
   SpanKind,
   SpanStatusCode,
   trace,
 } from "@opentelemetry/api";
+import { suppressTracing } from "@opentelemetry/core";
 import {
   AlwaysOffSampler,
   AlwaysOnSampler,
@@ -4222,6 +4224,65 @@ test("executeTool runs the tool inside its span and the tool end finishes that s
     expect(tools[0]!.endTime).toEqual([2, 0]);
   } finally {
     vi.useRealTimers();
+    context.disable();
+  }
+});
+
+test("model calls and tools run in the context of the caller", async () => {
+  context.setGlobalContextManager(new AlsContextManager(new AsyncLocalStorage<Context>()));
+
+  try {
+    const integ = telemetryDev(baseOptions, makeCapture().overrides);
+    const callId = "call-caller-context";
+    const toolCall = { toolCallId: "t-context", toolName: "lookup", input: {} };
+    const tenant = async () => propagation.getActiveBaggage()?.getEntry("tenant")?.value;
+
+    const caller = propagation.setBaggage(
+      ROOT_CONTEXT,
+      propagation.createBaggage({ tenant: { value: "acme" } }),
+    );
+
+    context.with(caller, () =>
+      integ.onStart?.({
+        callId,
+        operationId: "ai.generateText",
+        provider: "openai",
+        modelId: "gpt-4o",
+      }),
+    );
+    integ.onStepStart?.({ callId, stepNumber: 0 });
+    integ.onToolExecutionStart?.({ callId, toolCall });
+
+    expect(await integ.executeLanguageModelCall?.({ callId, execute: tenant })).toBe("acme");
+    expect(await integ.executeTool?.({ callId, toolCallId: "t-context", execute: tenant })).toBe(
+      "acme",
+    );
+  } finally {
+    context.disable();
+  }
+});
+
+test("a caller that suppresses tracing sends no spans", async () => {
+  context.setGlobalContextManager(new AlsContextManager(new AsyncLocalStorage<Context>()));
+
+  try {
+    const { spanBatches, overrides } = makeCapture();
+    const integ = telemetryDev(baseOptions, overrides);
+    const call = { callId: "call-suppressed", provider: "openai", modelId: "gpt-4o" };
+
+    await context.with(suppressTracing(ROOT_CONTEXT), async () => {
+      integ.onStart?.({ ...call, operationId: "ai.streamText" });
+      integ.onStepStart?.({ ...call, stepNumber: 0 });
+      await integ.onAbort?.(call);
+
+      integ.experimental_onEvaluateStart?.({ ...call, operationId: "ai.evaluate" });
+      integ.experimental_onEvaluationModelCallStart?.(call);
+      integ.experimental_onEvaluationModelCallEnd?.(call);
+      await integ.experimental_onEvaluateEnd?.(call);
+    });
+
+    expect(spanBatches).toEqual([]);
+  } finally {
     context.disable();
   }
 });

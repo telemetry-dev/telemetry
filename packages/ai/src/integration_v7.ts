@@ -2,7 +2,6 @@ import {
   type Attributes,
   type Context,
   context as otelContext,
-  ROOT_CONTEXT,
   type Span,
   SpanKind,
   SpanStatusCode,
@@ -1193,7 +1192,7 @@ function createV7Hooks(
         const state: CallState = {
           opKind,
           rootSpan,
-          rootCtx: trace.setSpan(ROOT_CONTEXT, rootSpan),
+          rootCtx: trace.setSpan(otelContext.active(), rootSpan),
           rootStartedAt: startedAt,
           provider: providerLabel(e.provider),
           model: e.modelId,
@@ -1811,7 +1810,7 @@ function createV7Hooks(
         calls.set(e.callId, {
           opKind: "evaluate",
           rootSpan,
-          rootCtx: trace.setSpan(ROOT_CONTEXT, rootSpan),
+          rootCtx: trace.setSpan(otelContext.active(), rootSpan),
           rootStartedAt: startedAt,
           provider: providerLabel(e.provider),
           model: e.modelId,
