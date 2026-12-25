@@ -112,7 +112,8 @@ def _response_native(value: Any, seen: dict[int, Any] | None = None) -> Any:
     ):
         return _response_native(raw, seen)
     if hasattr(value, "model_dump"):
-        return _response_native(value.model_dump(mode="json", exclude_none=True), seen)
+        # Without `seen`: the dump is freed on return, and a later dump can reuse its id.
+        return _response_native(value.model_dump(mode="json", exclude_none=True))
     if isinstance(value, Mapping):
         result: dict[str, Any] = {}
         seen[value_id] = result

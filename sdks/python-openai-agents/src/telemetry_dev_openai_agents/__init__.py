@@ -120,10 +120,14 @@ class _Fields:
 
     def content(self, input: Any, output: Any) -> None:
         """Sets input and output that the span recorded: the core SDK would send None as "null"."""
-        if input is not None:
-            self.values["input"] = _plain(input)
-        if output is not None:
-            self.values["output"] = _plain(output)
+        for key, value in (("input", input), ("output", output)):
+            if value is None:
+                continue
+            try:
+                self.values[key] = _plain(value)
+            except Exception as exc:
+                _report(exc)
+                self.attributes["telemetry.dev.capture.truncated"] = True
 
 
 def _get(value: object, key: str) -> Any:
@@ -148,7 +152,12 @@ def _list(value: object) -> list[Any]:
 def _plain(value: Any) -> Any:
     """Pydantic models as dicts, so capture serializes their fields instead of their repr."""
     if hasattr(value, "model_dump"):
-        return value.model_dump(mode="json", exclude_none=True)
+        try:
+            return value.model_dump(mode="json", exclude_none=True)
+        except Exception:
+            # JSON mode rejects some values, such as non-UTF-8 bytes. Python mode keeps them as they
+            # are, and capture then sends their repr.
+            return value.model_dump(exclude_none=True)
     if isinstance(value, (list, tuple)):
         return [_plain(item) for item in cast(list[Any], value)]
     return value
