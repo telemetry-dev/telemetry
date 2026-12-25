@@ -1,5 +1,6 @@
 import {
   captureEnabled,
+  captureMasked,
   flush,
   log,
   startSpan,
@@ -231,9 +232,11 @@ export function createCursorTelemetry(
     }
 
     // Cursor derives chat titles from the prompt, so they count as input too.
-    const name = captureEnabled("input")
-      ? (titleFor(conversationId) ?? turn.fallbackName)
-      : undefined;
+    // The mask does not run on span names, so a masked client leaves both out.
+    const name =
+      captureEnabled("input") && !captureMasked()
+        ? (titleFor(conversationId) ?? turn.fallbackName)
+        : undefined;
     turn.span.end({ name, ...fields });
   }
 

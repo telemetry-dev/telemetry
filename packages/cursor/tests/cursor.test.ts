@@ -900,6 +900,18 @@ describe("titles", () => {
       }
     },
   );
+
+  test("a masked client keeps prompt text out of the span name", async () => {
+    const { spans, telemetry } = makeHarness({ mask: () => "[masked]" });
+    telemetry.handle(event("beforeSubmitPrompt", { prompt: "password is hunter2" }));
+    telemetry.handle(event("stop", { status: "completed" }));
+    await flush();
+
+    const agent = agentSpans(spans, "cursor")[0]!;
+    expect(agent.name).toBe("invoke_agent cursor");
+    expect(agent.attributes["gen_ai.input.messages"]).toContain("[masked]");
+  });
+
   test("title lookup rejects path escapes and dot segments", () => {
     const cases = [
       { conversationId: ".", metaDir: ["hash1"] },
