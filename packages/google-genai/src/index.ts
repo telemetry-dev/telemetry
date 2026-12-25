@@ -1348,6 +1348,7 @@ class StreamAggregator {
   private candidates = new Map<number, CandidateAggregate>();
   private usage?: SpanFields["usage"];
   private committedUsage?: SpanFields["usage"];
+  private committedToolUseTokens = 0;
   private attributes: Record<string, AttributeValue> = {};
   private priorOutput: unknown[] = [];
   private afcHistory?: unknown[];
@@ -1517,6 +1518,8 @@ class StreamAggregator {
     } else if (output.length > 0) this.priorOutput.push(...output);
 
     this.committedUsage = sumUsage(this.committedUsage, this.usage);
+    this.committedToolUseTokens =
+      readNumber(this.attributes["google_genai.usage.tool_use_prompt_tokens"]) ?? 0;
     this.candidates.clear();
     this.usage = undefined;
   }
@@ -1682,7 +1685,8 @@ class StreamAggregator {
       const toolUseTokens = toolUsePromptTokens(record);
 
       if (toolUseTokens !== undefined)
-        this.attributes["google_genai.usage.tool_use_prompt_tokens"] = toolUseTokens;
+        this.attributes["google_genai.usage.tool_use_prompt_tokens"] =
+          this.committedToolUseTokens + toolUseTokens;
     } catch (cause) {
       // Only the chunk's usage is lost; the output is whole.
       this.reportError(cause);

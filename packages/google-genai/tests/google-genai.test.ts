@@ -847,7 +847,12 @@ test("streaming automatic function calls keep tool turns out of final output", a
         },
       },
     ],
-    usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 2, totalTokenCount: 12 },
+    usageMetadata: {
+      promptTokenCount: 10,
+      candidatesTokenCount: 2,
+      totalTokenCount: 12,
+      toolUsePromptTokenCount: 2,
+    },
   };
 
   const functionResponseChunk = {
@@ -869,10 +874,19 @@ test("streaming automatic function calls keep tool turns out of final output", a
         finishReason: "STOP",
       },
     ],
-    usageMetadata: { promptTokenCount: 4, candidatesTokenCount: 3, totalTokenCount: 7 },
+    usageMetadata: {
+      promptTokenCount: 4,
+      candidatesTokenCount: 3,
+      totalTokenCount: 7,
+      toolUsePromptTokenCount: 3,
+    },
   };
 
-  const fake = createFakeFetch(sseResponse([functionCallChunk, functionResponseChunk, finalChunk]));
+  const usageChunk = { responseId: "afc_2", usageMetadata: finalChunk.usageMetadata };
+
+  const fake = createFakeFetch(
+    sseResponse([functionCallChunk, functionResponseChunk, usageChunk, finalChunk]),
+  );
   vi.stubGlobal("fetch", fake.fetch);
   const client = clientWith();
 
@@ -895,6 +909,7 @@ test("streaming automatic function calls keep tool turns out of final output", a
   expect(span.attributes["gen_ai.usage.input_tokens"]).toBe(14);
   expect(span.attributes["gen_ai.usage.output_tokens"]).toBe(5);
   expect(span.attributes["gen_ai.usage.total_tokens"]).toBe(19);
+  expect(span.attributes["google_genai.usage.tool_use_prompt_tokens"]).toBe(5);
 });
 
 test("streaming AFC input does not consume the resumed output budget", async () => {
