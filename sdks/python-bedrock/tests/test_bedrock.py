@@ -315,6 +315,50 @@ def test_converse_happy_path(memory: SimpleNamespace, monkeypatch: pytest.Monkey
     ]
 
 
+def test_converse_tool_result_media_becomes_blob_parts(
+    memory: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = _client("bedrock-runtime")
+    _stub_api_call(client, [{}], monkeypatch)
+    wrap_bedrock(client)
+
+    client.converse(  # type: ignore[attr-defined]
+        modelId="m",
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "toolResult": {
+                            "toolUseId": "tool-1",
+                            "content": [
+                                {"text": "sunny"},
+                                {"json": {"degrees": 20}},
+                                {"image": {"format": "png", "source": {"bytes": b"123"}}},
+                                {"document": {"format": "pdf", "source": {"bytes": b"456"}}},
+                            ],
+                        }
+                    }
+                ],
+            }
+        ],
+    )
+
+    span = memory.span_exporter.get_finished_spans()[0]
+    assert _json_attr(span, "gen_ai.input.messages")[0]["parts"] == [
+        {
+            "type": "tool_call_response",
+            "id": "tool-1",
+            "response": [
+                {"type": "text", "content": "sunny"},
+                {"type": "text", "content": '{"json":{"degrees":20}}'},
+                {"type": "blob", "modality": "image", "mime_type": "image/png"},
+                {"type": "blob", "modality": "document", "mime_type": "document/pdf"},
+            ],
+        }
+    ]
+
+
 def test_rerank_captures_query_sources_model_and_results(
     memory: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:

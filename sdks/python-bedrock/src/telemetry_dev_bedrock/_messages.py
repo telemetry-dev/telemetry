@@ -150,4 +150,4 @@ def simplify_tool_result(content: Any) -> Any:
         and isinstance(content[0].get("text"), str)
     ):
         return content[0]["text"]
-    return content
+    return normalize_content_list(content)
