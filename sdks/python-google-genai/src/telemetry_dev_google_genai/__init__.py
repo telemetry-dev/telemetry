@@ -34,7 +34,7 @@ ResponseMapper = Callable[[Any], dict[str, Any]]
 
 _WRAPPED_ATTR = "_telemetry_dev_google_genai_wrapped"
 _ORIGINAL_ATTR = "_telemetry_dev_google_genai_original"
-_ORIGINALS: list[tuple[type[Any], str, Any]] = []
+_ORIGINALS: list[tuple[type[Any], str, Any, Any]] = []
 _installed = False
 _install_lock = threading.Lock()
 
@@ -2166,8 +2166,9 @@ def _patch_class(
     original = getattr(cls, method)
     if getattr(original, _WRAPPED_ATTR, False):
         return
-    _ORIGINALS.append((cls, method, original))
-    setattr(cls, method, wrapper_factory(original, _provider_for_resource))
+    wrapped = wrapper_factory(original, _provider_for_resource)
+    _ORIGINALS.append((cls, method, original, wrapped))
+    setattr(cls, method, wrapped)
 
 
 def _patch_models(
@@ -2296,12 +2297,8 @@ def uninstrument_google_genai() -> None:
         video_tracker = _global_video_tracker
         _global_video_tracker = None
         while _ORIGINALS:
-            cls, method, original = _ORIGINALS.pop()
-            current = getattr(cls, method, None)
-            if (
-                getattr(current, _WRAPPED_ATTR, False)
-                and getattr(current, _ORIGINAL_ATTR, None) is original
-            ):
+            cls, method, original, wrapped = _ORIGINALS.pop()
+            if getattr(cls, method, None) is wrapped:
                 setattr(cls, method, original)
         _installed = False
     if video_tracker is not None:

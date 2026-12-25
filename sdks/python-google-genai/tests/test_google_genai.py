@@ -16,6 +16,7 @@ import traceback
 import tracemalloc
 import weakref
 from collections.abc import AsyncIterator, Callable, Iterator, Sequence
+from functools import wraps
 from io import StringIO
 from types import SimpleNamespace
 from typing import Any, cast
@@ -2762,17 +2763,19 @@ def test_uninstrument_ends_global_video_submission_that_finishes_late(
     assert "instrumentation removed" in str((event.attributes or {})["exception.message"])
 
 
-def test_uninstrument_preserves_later_class_patch(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("wrapped", [False, True], ids=["plain", "functools-wraps"])
+def test_uninstrument_preserves_later_class_patch(wrapped: bool) -> None:
     from google.genai.models import Models
 
     original = Models.generate_content
     instrument_google_genai()
 
-    def later_patch(self: object, *args: Any, **kwargs: Any) -> str:
+    def replacement(self: object, *args: Any, **kwargs: Any) -> str:
         return "patched"
 
+    later_patch: Any = wraps(Models.generate_content)(replacement) if wrapped else replacement
     try:
-        monkeypatch.setattr(Models, "generate_content", later_patch)
+        Models.generate_content = later_patch
         uninstrument_google_genai()
         assert Models.generate_content is later_patch
     finally:
