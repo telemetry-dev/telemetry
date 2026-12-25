@@ -580,6 +580,58 @@ def test_a_result_that_is_being_added_when_the_run_is_cancelled_is_still_posted(
     assert [run["itemId"] for items in api.posts() for run in items] == [item_id(1)]
 
 
+@pytest.mark.parametrize(
+    ("route", "reply", "later", "codes"),
+    [
+        ("GET /v1/datasets/support-golden", None, [], []),
+        ("POST /v1/experiments", None, [f"POST /v1/experiments/{EXPERIMENT_ID}/complete"], []),
+        (
+            "POST /v1/experiments",
+            answer_with(422, {"error": {"code": "evaluator_not_found", "message": "gone"}}),
+            [],
+            ["evaluator_not_found"],
+        ),
+        (f"GET /v1/experiments/{EXPERIMENT_ID}", None, [], []),
+    ],
+    ids=["the dataset", "the create", "a create that fails", "the result"],
+)
+def test_a_cancel_during_a_request_sends_only_the_complete_of_an_experiment_it_made(
+    make: MakeClient, route: str, reply: Reply | None, later: list[str], codes: list[str]
+) -> None:
+    errors: list[BaseException] = []
+    make(environment="experiment", on_error=errors.append)
+    requested = threading.Event()
+    cancelled = threading.Event()
+
+    def hold(request: ApiRequest) -> Reply | None:
+        if request.route != route:
+            return None
+        requested.set()
+        cancelled.wait(10)
+        return reply
+
+    async def run(api: FakeApi) -> None:
+        running = asyncio.create_task(
+            run_experiment_async(
+                api_key="td_live_test", base_url=api.url, dataset="support-golden", task=answer
+            )
+        )
+        assert await asyncio.to_thread(requested.wait, 10)
+        # Each task, as asyncio.run does when it ends, and on Python 3.10 at Ctrl-C.
+        for task in asyncio.all_tasks() - {asyncio.current_task()}:
+            task.cancel()
+        cancelled.set()
+        await running
+
+    with fake_api(results=[result(status="running"), result()], override=hold) as api:
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(run(api))
+
+    # asyncio.run has waited for the threads, so no request comes after this.
+    assert api.routes()[api.routes().index(route) + 1 :] == later
+    assert [getattr(error, "code", None) for error in errors] == codes
+
+
 def test_a_post_that_fails_after_an_earlier_error_goes_to_on_error(make: MakeClient) -> None:
     errors: list[BaseException] = []
     make(environment="experiment", on_error=errors.append)

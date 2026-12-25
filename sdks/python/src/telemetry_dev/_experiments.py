@@ -212,14 +212,16 @@ def run_experiment(
         base_url,
         asynchronous=False,
     )
-    runs, created = _start(api, run)
+    first = _first_page(api, run)
+    created = _create(api, run, first)
     try:
         _announce(run, created)
-        _run_items(api, run, created, runs)
+        _run_items(api, run, created, _Runs(api, run, first))
     except BaseException:
         _complete_after_failure(api, created)
         raise
-    return _finish(api, run, created)
+    result, body = _finish(api, created, time.sleep)
+    return _report(api, run, result, body)
 
 
 async def run_experiment_async(
@@ -259,14 +261,16 @@ async def run_experiment_async(
         base_url,
         asynchronous=True,
     )
-    runs, created = await asyncio.to_thread(_start, api, run)
+    first = await asyncio.to_thread(_first_page, api, run)
+    created = await _create_async(api, run, first)
     try:
         _announce(run, created)
-        await _run_items_async(api, run, created, runs)
+        await _run_items_async(api, run, created, _Runs(api, run, first))
     except BaseException:
         await asyncio.to_thread(_complete_after_failure, api, created)
         raise
-    return await asyncio.to_thread(_finish, api, run, created)
+    result, body = await _finish_async(api, created)
+    return _report(api, run, result, body)
 
 
 @dataclass(frozen=True)
@@ -470,12 +474,16 @@ def _warn_about_client() -> None:
         )
 
 
-def _start(api: Api, run: _Run) -> tuple[_Runs, _Created]:
+def _first_page(api: Api, run: _Run) -> _Page:
     _warn_about_client()
     first = _fetch_page(api, run, run.dataset_version, None)
     if not first.items:
         scope = "" if run.split is None else f" in the split {run.split}"
         raise ExperimentError("dataset_empty", f"The dataset {run.dataset} has no items{scope}")
+    return first
+
+
+def _create(api: Api, run: _Run, first: _Page) -> _Created:
     body = {
         "name": run.name,
         "dataset": run.dataset,
@@ -487,7 +495,7 @@ def _start(api: Api, run: _Run) -> tuple[_Runs, _Created]:
         "ci": run.ci,
         "metadata": run.metadata,
     }
-    created = _parse_created(
+    return _parse_created(
         request(
             api,
             ExperimentError,
@@ -499,7 +507,26 @@ def _start(api: Api, run: _Run) -> tuple[_Runs, _Created]:
             idempotent=False,
         )
     )
-    return _Runs(api, run, first), created
+
+
+async def _create_async(api: Api, run: _Run, first: _Page) -> _Created:
+    caller = contextvars.copy_context()
+    # Not a task: asyncio.run cancels each task when it ends, and on Python 3.10 also at Ctrl-C.
+    create = asyncio.get_running_loop().run_in_executor(
+        None, lambda: caller.run(_create, api, run, first)
+    )
+    try:
+        return await asyncio.shield(create)
+    except asyncio.CancelledError:
+        # The request goes on in its thread. Waiting for it gives the id of the experiment that it
+        # made, which would else stay running.
+        await asyncio.wait({create})
+        error = create.exception()
+        if error is None:
+            await asyncio.to_thread(_complete_after_failure, api, create.result())
+        else:
+            report_error(api.on_error, _NOT_RAISED, error)
+        raise
 
 
 def _announce(run: _Run, created: _Created) -> None:
@@ -1033,11 +1060,30 @@ def _close(awaitable: object) -> None:
         close()
 
 
-def _finish(api: Api, run: _Run, created: _Created) -> ExperimentResult:
+def _finish(
+    api: Api, created: _Created, sleep: Callable[[float], None]
+) -> tuple[ExperimentResult, object]:
     # The spans of the items reach ingest before the server reads their cost.
     flush()
     _complete(api, created)
-    result, body = _wait_for_result(api, created.id)
+    return _wait_for_result(api, created.id, sleep)
+
+
+async def _finish_async(api: Api, created: _Created) -> tuple[ExperimentResult, object]:
+    stopped = threading.Event()
+
+    def sleep(seconds: float) -> None:
+        if stopped.wait(seconds):
+            raise asyncio.CancelledError
+
+    try:
+        return await asyncio.to_thread(_finish, api, created, sleep)
+    finally:
+        # A cancel does not end the thread, and asyncio.run waits for it.
+        stopped.set()
+
+
+def _report(api: Api, run: _Run, result: ExperimentResult, body: object) -> ExperimentResult:
     # The action skips the check of a result with the CI mode off, and counts the items from runs.
     line = {
         **cast("dict[str, Any]", body),
@@ -1063,7 +1109,9 @@ def _complete(api: Api, created: _Created) -> None:
     )
 
 
-def _wait_for_result(api: Api, experiment_id: str) -> tuple[ExperimentResult, object]:
+def _wait_for_result(
+    api: Api, experiment_id: str, sleep: Callable[[float], None]
+) -> tuple[ExperimentResult, object]:
     """Wait until the server evaluators finish and the experiment ends."""
     deadline = time.monotonic() + _MAX_WAIT_S
     interval = 1.0
@@ -1086,7 +1134,7 @@ def _wait_for_result(api: Api, experiment_id: str) -> tuple[ExperimentResult, ob
                 f"{result.url}",
                 result=result,
             )
-        time.sleep(interval)
+        sleep(interval)
         interval = min(interval * 2, _MAX_POLL_INTERVAL_S)
 
 

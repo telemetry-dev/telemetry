@@ -508,7 +508,9 @@ An experiment run sends these requests in this sequence:
    and sends each later error, such as a failure of step 4, to `onError` / `on_error`. The server
    then ends the experiment with the item runs that it has, or fails it when it has none. Python
    does the same after `KeyboardInterrupt` and cancellation, and then raises the interrupt or the
-   cancel, also when an error of the run came first; that error then goes to `on_error`.
+   cancel, also when an error of the run came first; that error then goes to `on_error`. A
+   cancellation during step 2 waits for the answer, and completes the experiment that it made. A
+   cancellation during step 5 stops the polls.
 4. `POST /v1/experiments/{id}/complete`, after `flush()`.
 5. `GET /v1/experiments/{id}`, after 1, 2, 4, and then each 5 seconds, until the `status` is
    `completed`, `failed`, or `stopped`, for 30 minutes at most (`timeout`).
