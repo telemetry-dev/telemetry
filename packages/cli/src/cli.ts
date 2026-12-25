@@ -456,7 +456,7 @@ const main = async (argv: readonly string[]) => {
   }
 
   if (name === "help") {
-    const topic = argv[first + 1];
+    const topic = argv.slice(first + 1).find((arg) => arg !== "--no-color");
 
     if (topic === undefined) return void process.stdout.write(`${topHelp()}\n`);
 
@@ -507,6 +507,8 @@ const main = async (argv: readonly string[]) => {
       hint: `${BIN} ${name} --help`,
     });
   }
+
+  if (parsed.values.version) return void process.stdout.write(`${VERSION}\n`);
 
   const extra = parsed.positionals[command.arguments ?? 0];
 

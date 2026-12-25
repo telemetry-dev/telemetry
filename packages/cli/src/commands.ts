@@ -920,9 +920,8 @@ export async function tracesCommand(context: Context) {
 
 const RANGE_HOURS = { "24h": 24, "72h": 72, "7d": 168, "30d": 720 } as const;
 
-/** A hint naming only the --range values wider than this search's, default 24h. */
-const widerRanges = (range: string | undefined) => {
-  const hours = RANGE_HOURS[(range ?? "24h") as keyof typeof RANGE_HOURS];
+/** A hint naming only the --range values wider than this search's. */
+const widerRanges = (hours: number = RANGE_HOURS["24h"]) => {
   const wider = (["7d", "30d"] as const)
     .filter((name) => RANGE_HOURS[name] > hours)
     .map((name) => `--range ${name}`);
@@ -935,12 +934,13 @@ export async function sessionsCommand(context: Context) {
 
   await withApi(async (api) => {
     const project = await resolveProject(api, context);
+    const hours = choice(context, "range", RANGE_HOURS);
 
     const page = await api.call<SessionPage>(
       "search_sessions",
       {
         project_id: project.id,
-        range_hours: choice(context, "range", RANGE_HOURS),
+        range_hours: hours,
         ...window.args,
         contains: string(context, "contains"),
         agent: string(context, "agent"),
@@ -961,7 +961,7 @@ export async function sessionsCommand(context: Context) {
       nothing(
         window.flags.length > 0 && page.window
           ? `No sessions match ${windowText(page.window)}.`
-          : `No sessions match.${widerRanges(string(context, "range"))}`,
+          : `No sessions match.${widerRanges(hours)}`,
       );
 
       return noteCapped(context, page.window);

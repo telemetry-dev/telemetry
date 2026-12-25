@@ -476,6 +476,30 @@ test("-v prints the version, like --version", async () => {
   for (const flag of ["-v", "--version"]) {
     expect(await run(flag)).toMatchObject({ code: 0, stdout: `${VERSION}\n` });
   }
+
+  // After a command, it prints the version instead of running the command.
+  await signIn(PROJECTS[0]);
+
+  for (const argv of [
+    ["logout", "--version"],
+    ["traces", "-v"],
+  ]) {
+    expect(await run(...argv)).toMatchObject({ code: 0, stdout: `${VERSION}\n` });
+  }
+
+  expect(calls).toEqual([]);
+  expect((await savedSession()).tokens).toBeDefined();
+});
+
+test("help takes --no-color before its topic, or without one", async () => {
+  expect(await run("help", "--no-color")).toMatchObject({
+    code: 0,
+    stdout: expect.stringContaining("telemetry <command> [options]"),
+  });
+  expect(await run("help", "--no-color", "traces")).toMatchObject({
+    code: 0,
+    stdout: expect.stringContaining("telemetry traces [options]"),
+  });
 });
 
 test("input that isn't valid exits 2 before calling telemetry.dev, even from a script", async () => {
@@ -1486,6 +1510,9 @@ test("right after sign-in, the next step fits what the workspace has: a project 
   const widen = async (...range: string[]) => (await run("sessions", ...range)).stderr.trim();
   expect(await widen()).toBe("No sessions match. Widen the window with --range 7d or --range 30d.");
   expect(await widen("--range", "7d")).toBe(
+    "No sessions match. Widen the window with --range 30d.",
+  );
+  expect(await widen("--range", "7D")).toBe(
     "No sessions match. Widen the window with --range 30d.",
   );
   expect(await widen("--range", "30d")).toBe("No sessions match.");
