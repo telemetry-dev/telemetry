@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.10](https://github.com/telemetry-dev/telemetry/compare/cli-v0.1.9...cli-v0.1.10) (2026-12-25)
+
+
+### Features
+
+* **cli:** list run failures in findings ([#270](https://github.com/telemetry-dev/telemetry/issues/270)) ([92764bf](https://github.com/telemetry-dev/telemetry/commit/92764bf020bed9ab68c79312fc05fd785a7e96ef))
+
 ## [0.1.9](https://github.com/telemetry-dev/telemetry/compare/cli-v0.1.8...cli-v0.1.9) (2026-12-07)
 
 
