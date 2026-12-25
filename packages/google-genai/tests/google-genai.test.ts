@@ -3663,7 +3663,7 @@ test.each(["get", "getVideosOperation"] as const)(
   },
 );
 
-test("content telemetry strips binary media from unary, streaming, and AFC history", async () => {
+test("content telemetry strips binary media from unary, streaming, embedding, and AFC history", async () => {
   const spans = setupSpans();
   const binary = "binary-secret";
 
@@ -3697,6 +3697,9 @@ test("content telemetry strips binary media from unary, streaming, and AFC histo
           candidates: [{ content }],
           automaticFunctionCallingHistory: [{ role: "user", parts: content.parts }],
         };
+      },
+      embedContent(_params: unknown) {
+        return { embeddings: [] };
       },
     },
   });
@@ -3733,7 +3736,9 @@ test("content telemetry strips binary media from unary, streaming, and AFC histo
   for await (const _chunk of stream) {
   }
 
-  const exported = await finishedSpans(spans, 2);
+  unary.models.embedContent({ contents: [content] });
+
+  const exported = await finishedSpans(spans, 3);
 
   for (const span of exported) {
     const serialized = JSON.stringify(span.attributes);
@@ -4006,6 +4011,34 @@ test.each([true, false])(
       const captured = String(span.attributes["gen_ai.input.messages"]);
       expect(captured).toContain("gs://bucket/kept.png");
       expect(captured).not.toContain("SECRET");
+    }
+  },
+);
+
+test.each([true, false])(
+  "embedContent withholds input cut to the retention bound from a mask (masked: %s)",
+  async (masked) => {
+    const spy = maskSpy();
+    const spans = setupSpans(masked ? { mask: spy.mask } : {});
+
+    const client = wrapGoogleGenAI({
+      models: {
+        embedContent(_params: unknown) {
+          return { embeddings: [] };
+        },
+      },
+    });
+
+    client.models.embedContent({ model: "gemini", contents: ["kept", CUT_CAPTURE_SECRET] });
+
+    const span = await exportedSpan(spans);
+    expect(span.attributes["telemetry.dev.capture.truncated"]).toBe(true);
+
+    if (masked) {
+      expect(spy.keys).not.toContain("gen_ai.input.messages");
+      expect(span.attributes["gen_ai.input.messages"]).toBeUndefined();
+    } else {
+      expect(messagesAttr(span, "gen_ai.input.messages")).toEqual(["kept"]);
     }
   },
 );

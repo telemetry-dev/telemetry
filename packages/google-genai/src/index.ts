@@ -726,11 +726,19 @@ function embedRequestFields(params: UnknownRecord): RequestMapping {
     attributes["google_genai.request.output_dimensionality"] = outputDimensionality;
   }
 
-  const fields: RequestMapping["fields"] = { type: "embedding", model, input: params.contents };
+  const input = captureEnabled("input") ? boundedTelemetryCapture(params.contents) : undefined;
+
+  if (input?.truncated) attributes["telemetry.dev.capture.truncated"] = true;
+
+  const fields: RequestMapping["fields"] = { type: "embedding", model, input: input?.value };
 
   if (Object.keys(attributes).length > 0) fields.attributes = attributes;
 
-  return { name: `embeddings ${model ?? "unknown"}`, fields };
+  return {
+    name: `embeddings ${model ?? "unknown"}`,
+    fields,
+    cut: input?.truncated ? ["input"] : undefined,
+  };
 }
 
 function embedResponseFields(response: unknown): SpanFields {
