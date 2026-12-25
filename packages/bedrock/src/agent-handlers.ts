@@ -8,7 +8,6 @@ import {
 import {
   arrayValue,
   awsMetadataFields,
-  basenameArn,
   captureMaskedBeforeStart,
   isRecord,
   mergeFields,
@@ -559,7 +558,7 @@ export function flowName(input: JsonRecord): string {
 }
 
 export function ragName(input: JsonRecord): string {
-  return `retrieve_and_generate ${basenameArn(ragModel(input)) ?? "knowledge-base"}`;
+  return `retrieve_and_generate ${ragModel(input)?.split("/").at(-1) ?? "knowledge-base"}`;
 }
 
 type AgentTraceCapture = Record<"input" | "output", boolean>;

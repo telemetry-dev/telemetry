@@ -754,11 +754,3 @@ function asJsonValue<T>(value: T): JsonValue {
 function asError<T>(value: T): Error {
   return value instanceof Error ? value : new Error(String(value));
 }
-
-export function basenameArn<T>(value: T): string | undefined {
-  const text = stringValue(value);
-
-  if (!text) return undefined;
-
-  return text.split(/[/:]/).filter(Boolean).at(-1) ?? text;
-}
