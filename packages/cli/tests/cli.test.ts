@@ -100,6 +100,7 @@ beforeEach(async () => {
     runFailureOccurrences: 3,
     onlyPossibleIssues: false,
     refuseKind: false,
+    usageUnread: { current: false, breakdown: false },
   });
 
   return () => rm(home, { recursive: true, force: true });
@@ -375,6 +376,24 @@ test("trace reads 2,000 spans or logs however few fit a page, and says what it l
   expect((await run("trace", LONG_TRACE_ID)).stderr).toContain(
     "Showing the first 5 of 5 spans and 2,035 of 2,500 logs.",
   );
+});
+
+test("usage shows no numbers for what telemetry.dev couldn't read", async () => {
+  await signIn(PROJECTS[0]);
+
+  serverState.usageUnread = { current: true, breakdown: false };
+  const totals = await run("usage");
+  expect(totals.stdout).toMatch(/^Requests +–$/m);
+  expect(totals.stdout).toMatch(/^Cost +–$/m);
+  expect(totals.stdout).not.toContain("↓");
+  expect(totals.stdout).toContain("gpt-5-mini");
+  expect(totals.stderr).toContain("telemetry.dev couldn't read the totals. Run the command again.");
+
+  serverState.usageUnread = { current: false, breakdown: true };
+  const breakdown = await run("usage");
+  expect(breakdown.stdout).toMatch(/^Requests +12\.5K /m);
+  expect(breakdown.stderr).toContain("couldn't read the breakdown.");
+  expect(breakdown.stderr).not.toContain("may be low");
 });
 
 test("trace links its dashboard page only when the server sends a web address", async () => {

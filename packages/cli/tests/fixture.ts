@@ -836,7 +836,18 @@ const server = () => {
     });
   }
 
-  tool("get_usage_summary", () => usage());
+  tool("get_usage_summary", () => {
+    const { current, breakdown } = serverState.usageUnread;
+
+    return {
+      ...usage(),
+      data_incomplete: current || breakdown,
+      current_unavailable: current,
+      breakdown_unavailable: breakdown,
+      ...(current && { current: { ...totals(0), errorRate: 0 } }),
+      ...(breakdown && { breakdown: [] }),
+    };
+  });
   tool("get_span_payload", (args) => {
     // Offsets and counts are in code points, as the server counts them.
     const characters = Array.from(PAYLOADS[String(args.field)] ?? "");
@@ -893,6 +904,8 @@ export const serverState = {
   refuseKind: false,
   /** How many spans and logs the long trace has. */
   longTrace: { spans: 0, logs: 0 },
+  /** The parts of get_usage_summary that telemetry.dev couldn't read, so it sends zeros or no rows. */
+  usageUnread: { current: false, breakdown: false },
 };
 
 /**

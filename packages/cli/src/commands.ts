@@ -1846,7 +1846,7 @@ export async function usageCommand(context: Context) {
     );
     out();
 
-    const metrics: [string, string, string][] = [
+    const totals: [string, string, string][] = [
       [
         "Requests",
         formatCount(now.totalRequests),
@@ -1871,6 +1871,11 @@ export async function usageCommand(context: Context) {
       ["Active users", formatCount(now.activeUsers), change(now.activeUsers, before?.activeUsers)],
     ];
 
+    // Totals that telemetry.dev couldn't read arrive as zeros.
+    const metrics = summary.current_unavailable
+      ? totals.map(([label]) => [label, DASH, ""] as const)
+      : totals;
+
     const labelWidth = Math.max(...metrics.map(([label]) => label.length));
     const valueWidth = Math.max(...metrics.map(([, value]) => value.length));
 
@@ -1880,9 +1885,19 @@ export async function usageCommand(context: Context) {
       );
     }
 
+    const unread = [
+      ...(summary.current_unavailable ? ["totals"] : []),
+      ...(summary.breakdown_unavailable ? ["breakdown"] : []),
+    ].join(" and ");
+
     if (summary.data_incomplete)
       note(
-        style.dim("\nSome telemetry was unavailable, so these totals may be low.", process.stderr),
+        style.dim(
+          unread
+            ? `\ntelemetry.dev couldn't read the ${unread}. Run the command again.`
+            : "\nSome telemetry was unavailable, so these totals may be low.",
+          process.stderr,
+        ),
       );
 
     if (summary.breakdown.length === 0) return;
