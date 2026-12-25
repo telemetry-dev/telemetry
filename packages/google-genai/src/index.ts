@@ -64,7 +64,7 @@ interface AfcUsage {
   reportError: (cause: unknown) => void;
 }
 
-const afcUsageStore = AlsCtor ? new AlsCtor<AfcUsage>() : undefined;
+const afcUsageStore = AlsCtor ? new AlsCtor<AfcUsage | undefined>() : undefined;
 
 type WrappedFunction = ((...args: unknown[]) => unknown) & {
   [WRAPPED]?: true;
@@ -1202,10 +1202,11 @@ function wrapUnary(
     };
 
     try {
-      const result =
-        usageStore && internalUsage
-          ? usageStore.run(internalUsage, () => original.call(this, ...args))
-          : original.call(this, ...args);
+      // Also run without internalUsage, so the tokens of a call that an AFC tool makes stay off the
+      // outer span.
+      const result = usageStore
+        ? usageStore.run(internalUsage, () => original.call(this, ...args))
+        : original.call(this, ...args);
 
       if (isThenable(result)) {
         return result.then(

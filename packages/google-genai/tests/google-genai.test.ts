@@ -636,6 +636,59 @@ test("generateContent automatic function calls sum usage from internal generateC
   expect(span.attributes["google_genai.usage.tool_use_prompt_tokens"]).toBe(5);
 });
 
+test("a generateContent call made by an automatic function call keeps its usage on its own span", async () => {
+  const spans = setupSpans();
+
+  const response = (part: { [key: string]: JsonValue }, tokens: number) =>
+    jsonResponse({
+      candidates: [{ content: { role: "model", parts: [part] }, finishReason: "STOP" }],
+      usageMetadata: {
+        promptTokenCount: tokens,
+        totalTokenCount: tokens,
+        toolUsePromptTokenCount: tokens,
+      },
+    });
+
+  const fake = createFakeFetch(
+    response({ functionCall: { name: "ask_agent", args: {} } }, 10),
+    response({ text: "nested" }, 100),
+    response({ text: "done" }, 10),
+  );
+
+  vi.stubGlobal("fetch", fake.fetch);
+  const client = clientWith();
+
+  await client.models.generateContent({
+    model: "outer",
+    contents: "go",
+    config: {
+      tools: [
+        {
+          async tool(): Promise<Tool> {
+            return { functionDeclarations: [{ name: "ask_agent" }] };
+          },
+          async callTool(): Promise<Part[]> {
+            const { text } = await client.models.generateContent({
+              model: "nested",
+              contents: "go",
+            });
+
+            return [{ functionResponse: { name: "ask_agent", response: { text } } }];
+          },
+        },
+      ],
+    },
+  });
+
+  const [nested, outer] = await finishedSpans(spans, 2);
+  expect(nested!.name).toBe("chat nested");
+  expect(nested!.attributes["gen_ai.usage.input_tokens"]).toBe(100);
+  expect(outer!.name).toBe("chat outer");
+  expect(outer!.attributes["gen_ai.usage.input_tokens"]).toBe(20);
+  expect(outer!.attributes["gen_ai.usage.total_tokens"]).toBe(20);
+  expect(outer!.attributes["google_genai.usage.tool_use_prompt_tokens"]).toBe(20);
+});
+
 test("built-in tools map every SDK marker to tool definitions", async () => {
   const spans = setupSpans();
 
