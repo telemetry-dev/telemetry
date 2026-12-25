@@ -723,6 +723,18 @@ async def test_streaming_transcription_records_terminal_text_and_usage(
     assert "telemetry.dev.capture.truncated" not in a
 
 
+@pytest.mark.parametrize("endpoint", ["transcriptions", "translations"])
+def test_a_plain_text_transcript_is_recorded(memory: SimpleNamespace, endpoint: str) -> None:
+    client = wrap_openai(sync_client(lambda _request: httpx.Response(200, text="hello world")))
+
+    transcript = getattr(client.audio, endpoint).create(
+        model="whisper-1", file=("audio.wav", b"audio"), response_format="text"
+    )
+
+    assert transcript == "hello world"
+    assert attrs(only_span(memory))["gen_ai.output.messages"] == "hello world"
+
+
 def test_unpaired_surrogate_does_not_replace_unary_result(memory: SimpleNamespace) -> None:
     text = "before\ud800after"
     client = wrap_openai(
@@ -1403,6 +1415,55 @@ def test_chat_completion_maps_native_messages_usage_finish_provider_and_sampling
     assert json.loads(str(a["gen_ai.output.messages"])) == [
         {"role": "assistant", "content": "Telemetry works."}
     ]
+
+
+def test_chat_completion_records_message_fields_the_sdk_does_not_declare(
+    memory: SimpleNamespace,
+) -> None:
+    message = {"role": "assistant", "content": "4", "reasoning_content": "2 + 2"}
+    completion = chat_completion(
+        choices=[{"index": 0, "message": message, "finish_reason": "stop"}]
+    )
+    client = wrap_openai(sync_client(lambda _request: json_response(completion)))
+
+    cast(Any, client.chat.completions.create)(model="deepseek-reasoner", messages=CHAT_MESSAGES)
+
+    a = attrs(only_span(memory))
+    assert json.loads(str(a["gen_ai.output.messages"])) == [message]
+
+
+@pytest.mark.parametrize("async_mode", [False, True])
+async def test_messages_and_tools_from_a_generator_are_recorded_and_sent(
+    memory: SimpleNamespace, async_mode: bool
+) -> None:
+    requests: list[dict[str, Any]] = []
+    tools = [{"type": "function", "function": {"name": "lookup"}}]
+    params: dict[str, Any] = {
+        "messages": (message for message in CHAT_MESSAGES),
+        "tools": (tool for tool in tools),
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request_json(request))
+        return json_response(chat_completion())
+
+    if async_mode:
+
+        async def async_handler(request: httpx.Request) -> httpx.Response:
+            return handler(request)
+
+        client = wrap_openai(async_client(async_handler))
+        await cast(Any, client.chat.completions.create)(model="gpt-4o", **params)
+        await client.close()
+    else:
+        client = wrap_openai(sync_client(handler))
+        cast(Any, client.chat.completions.create)(model="gpt-4o", **params)
+
+    assert requests[0]["messages"] == CHAT_MESSAGES
+    assert requests[0]["tools"] == tools
+    a = attrs(only_span(memory))
+    assert json.loads(str(a["gen_ai.input.messages"])) == CHAT_MESSAGES
+    assert json.loads(str(a["gen_ai.tool.definitions"])) == [{"type": "function", "name": "lookup"}]
 
 
 def test_chat_completion_records_the_body_values_the_sdk_sends(memory: SimpleNamespace) -> None:

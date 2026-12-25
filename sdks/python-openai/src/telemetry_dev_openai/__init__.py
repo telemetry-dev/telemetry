@@ -6,7 +6,15 @@ import threading
 import time
 import types
 import weakref
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from copy import copy
 from functools import partial, wraps
 from io import StringIO
@@ -232,8 +240,12 @@ def _bounded_responses_capture(
                 source = cast(Mapping[Any, Any], item)
             else:
                 attributes = getattr(item, "__dict__", None)
+                # pydantic stores the fields that a model does not declare apart from the others.
+                extras = _stored_namespace(item, "__pydantic_extra__") or {}
                 source = (
-                    cast(Mapping[Any, Any], attributes) if isinstance(attributes, Mapping) else None
+                    {**cast(Mapping[Any, Any], attributes), **extras}
+                    if isinstance(attributes, Mapping)
+                    else None
                 )
             if source is not None:
                 reserve(_BASE_ITEM_BYTES)
@@ -661,7 +673,8 @@ def _media_response(response: Any) -> dict[str, Any]:
 def _text_media_response(response: Any, *, capture_output: bool = False) -> dict[str, Any]:
     fields = _media_response(response)
     if capture_output:
-        text = _string(_field(response, "text"))
+        # The text, srt and vtt formats give the transcript as a plain string.
+        text = response if isinstance(response, str) else _string(_field(response, "text"))
         if text is not None:
             fields["output"] = text
     return _text_media_usage(response, fields)
@@ -2798,6 +2811,25 @@ class _InstrumentedAsyncMediaStream:
         return getattr(self._inner, name)
 
 
+# The parameters that the SDK reads from any iterable, by operation.
+_ITERABLE_PARAMS = {
+    "chat": ("messages", "tools"),
+    "responses": ("tools",),
+    "embeddings": ("input",),
+}
+
+
+def _list_iterables(kwargs: Mapping[str, Any], operation: str) -> dict[str, Any]:
+    """Read a one-time iterable, such as a generator, into a list, because both the span and the
+    request need its items."""
+    listed = dict(kwargs)
+    for key in _ITERABLE_PARAMS.get(operation, ()):
+        value = listed.get(key)
+        if isinstance(value, Iterable) and not isinstance(value, Sequence | Mapping):
+            listed[key] = list(cast(Iterable[Any], value))
+    return listed
+
+
 def _inject_chat_usage(kwargs: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
     current = dict(kwargs)
     stream_options = current.get("stream_options")
@@ -2859,7 +2891,7 @@ def _wrap_sync(
     @wraps(original)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
         resource = args[0] if args else None
-        call_kwargs: dict[str, Any] = dict(kwargs)
+        call_kwargs = _list_iterables(kwargs, operation)
         streaming = call_kwargs.get("stream") is True
         injected = False
         if operation == "chat" and streaming and inject_usage:
@@ -2901,7 +2933,7 @@ def _wrap_async(
     @wraps(original)
     async def wrapper(*args: Any, **kwargs: Any) -> Any:
         resource = args[0] if args else None
-        call_kwargs: dict[str, Any] = dict(kwargs)
+        call_kwargs = _list_iterables(kwargs, operation)
         streaming = call_kwargs.get("stream") is True
         injected = False
         if operation == "chat" and streaming and inject_usage:
