@@ -549,6 +549,44 @@ test("a failed post of items stops new items, completes the experiment, and reje
   ]);
 });
 
+test("after a failed post of items, the workers that wait for the next page start no item", async () => {
+  const api = fakeApi({
+    items: Array.from({ length: 200 }, (_, index) => datasetItem(index + 1)),
+    override: (request) => {
+      if (request.url.pathname.endsWith("/items")) {
+        return Response.json(
+          { error: { code: "item_not_found", message: "support-golden v3 has no item" } },
+          { status: 422 },
+        );
+      }
+
+      if (!request.url.searchParams.has("cursor")) return undefined;
+
+      const page = Response.json({
+        dataset: { id: "dataset-1", name: "support-golden", version: 3 },
+        items: Array.from({ length: 100 }, (_, index) => datasetItem(index + 101)),
+        nextCursor: null,
+      });
+
+      // The post of the first 100 fails before the page arrives.
+      return new Promise((resolve) => setTimeout(() => resolve(page), 50));
+    },
+  });
+  let started = 0;
+
+  const error = await experiment(api, {
+    concurrency: 4,
+    task: () => {
+      started += 1;
+
+      return "ok";
+    },
+  }).catch((caught: unknown) => caught);
+
+  expect(error).toMatchObject({ code: "item_not_found", status: 422 });
+  expect(started).toBe(100);
+});
+
 test("after a failed post of items, the runs that finish later are still posted before the complete", async () => {
   let postSeen!: () => void;
   const seen = new Promise<void>((resolve) => (postSeen = resolve));

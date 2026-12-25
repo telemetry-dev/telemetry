@@ -589,7 +589,8 @@ async function runItems(
         return { done: true as const, value: undefined };
       });
 
-      if (next.done) return;
+      // The run can stop while the worker waits for a page.
+      if (next.done || failure !== undefined) return;
 
       await runItem(run, experiment, next.value, api.onError)
         .then((result) => batch.add(result))
