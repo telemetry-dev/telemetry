@@ -1,5 +1,6 @@
 import { type Attributes, SpanStatusCode } from "@opentelemetry/api";
 import type { ReadableSpan } from "@opentelemetry/sdk-trace-base";
+import { createGateway } from "ai";
 import { expect, test, vi } from "vitest";
 
 import {
@@ -697,15 +698,17 @@ test.each([
 test("media wrappers relabel the gateway provider", async () => {
   const { spans, overrides } = capture();
 
+  // The model classes of AI SDK providers define `provider` as a getter.
   await wrapGenerateImage(
     async (_options: { model: { provider: string; modelId: string }; prompt: string }) => ({
       images: [],
     }),
     config,
     overrides,
-  )({ model: { provider: "gateway", modelId: "openai/gpt-image-1" }, prompt: "x" });
+  )({ model: createGateway().imageModel("openai/gpt-image-1"), prompt: "x" });
 
   expect(spans[0]!.attributes["gen_ai.provider.name"]).toBe("Vercel AI Gateway");
+  expect(spans[0]!.attributes["gen_ai.request.model"]).toBe("openai/gpt-image-1");
 });
 
 test.each([
