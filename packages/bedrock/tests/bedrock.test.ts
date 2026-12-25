@@ -1663,6 +1663,16 @@ test("send errors end one error span, double wrapping traces once, and shutdown 
   expect(disabled.calls).toHaveLength(1);
 });
 
+test("a command whose class has another name is traced", async () => {
+  const spans = setup();
+  class Renamed extends ConverseCommand {}
+  const client = wrapBedrock(new FakeClient([{}]));
+
+  await client.send(new Renamed({ modelId: "m", messages: [] }));
+
+  expect(spans.getFinishedSpans().map((span) => span.name)).toEqual(["chat m"]);
+});
+
 test("callback-style send creates a span while returning undefined", () => {
   const spans = setup();
   let callbackData: unknown;

@@ -54,6 +54,7 @@ export function createInstrumentedSend(
   originalSend: SendFn,
   options: BedrockInstrumentationOptions,
   handlers: { [key: string]: OpHandler },
+  awsModule: Record<string, unknown>,
 ): SendFn {
   return function instrumentedSend<TThis, TCommand, TRest extends unknown[]>(
     this: TThis,
@@ -62,8 +63,8 @@ export function createInstrumentedSend(
   ) {
     const rawCommand = asJsonValue(command);
     const rawRest = rest.map(asJsonValue);
-    const name = isRecord(rawCommand) ? rawCommand.constructor?.name : undefined;
-    const handler = String(name) === name ? handlers[name] : undefined;
+    const name = safe(() => commandName(rawCommand, handlers, awsModule));
+    const handler = name === undefined ? undefined : handlers[name];
 
     if (!handler) {
       return originalSend.apply(this, [rawCommand, ...rawRest]);
@@ -136,6 +137,29 @@ export function createInstrumentedSend(
       },
     );
   };
+}
+
+/**
+ * The name under which the AWS SDK exports the class of a command that has a handler. A minifier
+ * renames the class and an app can subclass it, so a command whose own class name has no handler is
+ * compared with the classes. They are read by key because an older AWS SDK can lack one, and
+ * webpack rejects a direct read of a missing export.
+ */
+function commandName(
+  command: JsonValue,
+  handlers: { [key: string]: OpHandler },
+  awsModule: Record<string, unknown>,
+): string | undefined {
+  if (!isRecord(command)) return undefined;
+  const className = command.constructor.name;
+
+  if (Object.hasOwn(handlers, className)) return className;
+
+  return Object.keys(handlers).find((name) => {
+    const Command = awsModule[name];
+
+    return typeof Command === "function" && command instanceof Command;
+  });
 }
 
 export function commandInput<T>(command: T): JsonRecord {

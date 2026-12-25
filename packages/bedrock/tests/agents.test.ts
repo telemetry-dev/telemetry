@@ -1129,6 +1129,16 @@ test("Rerank without a mask passes cut input to the sampler", async () => {
   expect(sampled[0]?.["telemetry.dev.capture.truncated"]).toBe(true);
 });
 
+test("an agent command whose class has another name is traced", async () => {
+  const spans = setup();
+  class Renamed extends RetrieveCommand {}
+  const client = wrapBedrockAgents(new FakeClient([{}]));
+
+  await client.send(new Renamed({ knowledgeBaseId: "kb-1", retrievalQuery: { text: "q" } }));
+
+  expect(spans.getFinishedSpans().map((span) => span.name)).toEqual(["retrieve kb-1"]);
+});
+
 test("Retrieve and RetrieveAndGenerate capture outputs and citations", async () => {
   const spans = setup();
 
