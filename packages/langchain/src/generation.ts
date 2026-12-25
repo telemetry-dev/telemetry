@@ -1,11 +1,12 @@
 import {
   type BaseMessage,
   isAIMessage,
+  isAIMessageChunk,
   isBaseMessage,
   isToolMessage,
 } from "@langchain/core/messages";
 import type { UsageMetadata } from "@langchain/core/messages";
-import type { LLMResult } from "@langchain/core/outputs";
+import type { ChatGenerationChunk, GenerationChunk, LLMResult } from "@langchain/core/outputs";
 import {
   captureEnabled,
   type GenerationFields,
@@ -57,6 +58,18 @@ export function generationRequest(
     topP: number(params?.["top_p"]) ?? number(params?.["topP"]),
     stopSequences: strings(metadata?.["ls_stop"]),
   };
+}
+
+/** Whether a streamed chunk without text holds tool call arguments or reasoning. */
+export function chunkHasOutput(chunk: GenerationChunk | ChatGenerationChunk | undefined): boolean {
+  const message = chunk && "message" in chunk ? chunk.message : undefined;
+
+  if (!message || !isAIMessageChunk(message)) return false;
+
+  return (
+    message.tool_call_chunks?.some((call) => call.args) ||
+    message.contentBlocks.some((block) => block.type === "reasoning" && block.reasoning)
+  );
 }
 
 /** The response fields of a model run, from its first generation. */
