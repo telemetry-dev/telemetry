@@ -2423,6 +2423,89 @@ def test_final_responses_text_replaces_delta_truncated_output_with_fresh_budget(
     assert "telemetry.dev.capture.truncated" not in a
 
 
+def summary_text_done(output_index: int, summary_index: int) -> dict[str, Any]:
+    return {
+        "type": "response.reasoning_summary_text.done",
+        "item_id": f"rs_{output_index}",
+        "output_index": output_index,
+        "summary_index": summary_index,
+        "text": "Final",
+    }
+
+
+@pytest.mark.parametrize(
+    ("done_events", "texts", "truncated"),
+    [
+        ([summary_text_done(1, 0)], ["Start", "Final"], True),
+        ([summary_text_done(0, 1)], ["Start", "Final"], True),
+        ([summary_text_done(1, 0), summary_text_done(0, 0)], ["Final", "Final"], None),
+        (
+            [
+                summary_text_done(1, 0),
+                {
+                    "type": "response.output_item.done",
+                    "output_index": 0,
+                    "item": {
+                        "id": "rs_0",
+                        "type": "reasoning",
+                        "summary": [{"type": "summary_text", "text": "Final"}],
+                    },
+                },
+            ],
+            ["Final", "Final"],
+            None,
+        ),
+    ],
+    ids=["another item", "another part", "the cut part", "the cut item"],
+)
+def test_a_done_event_clears_the_truncated_flag_only_for_what_it_replaces(
+    memory: SimpleNamespace,
+    done_events: list[dict[str, Any]],
+    texts: list[str],
+    truncated: bool | None,
+) -> None:
+    def delta(text: str) -> dict[str, Any]:
+        return {
+            "type": "response.reasoning_summary_text.delta",
+            "item_id": "rs_0",
+            "output_index": 0,
+            "summary_index": 0,
+            "delta": text,
+        }
+
+    events = [
+        delta("Start"),
+        delta("y" * (70 * 1024)),
+        # The integration does not record this event, so it cuts nothing.
+        {
+            "type": "response.mcp_call_arguments.delta",
+            "item_id": "mcp_2",
+            "output_index": 2,
+            "delta": "{}",
+        },
+        done_events[0],
+        delta("end"),
+        {"type": "response.web_search_call.completed", "item_id": "ws_3", "output_index": 3},
+        *done_events[1:],
+    ]
+    events = [{**event, "sequence_number": index} for index, event in enumerate(events)]
+    events.append(completed_without_output(len(events)))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return sse_response(events)
+
+    stream = cast(Any, wrap_open_router(sync_client(handler)).responses.send)(
+        model="openai/gpt-4o-mini", input="long answer", stream=True
+    )
+    assert len(list(stream)) == len(events)
+
+    a = attrs(only_span(memory))
+    output = json.loads(str(a["gen_ai.output.messages"]))
+    assert [part["text"] for item in output for part in item.get("summary", [])] == texts
+    assert output[-1]["event_type"] == "response.web_search_call.completed"
+    assert a.get("telemetry.dev.capture.truncated") is truncated
+
+
 def test_final_responses_text_preserves_provider_event_truncation(
     memory: SimpleNamespace,
 ) -> None:
