@@ -880,6 +880,39 @@ test("a real chat() run opens one iteration span per model call", async () => {
   expect(metrics.filter((m) => m.metric === "duration")).toHaveLength(1);
 });
 
+test("input messages keep tool calls and the call id of tool results", async () => {
+  const { spanBatches, overrides } = makeCapture();
+  const mw = middleware(overrides);
+  const ctx = makeCtx();
+
+  const call = {
+    id: "call_1",
+    type: "function",
+    function: { name: "getWeather", arguments: '{"city":"SF"}' },
+  };
+
+  await mw.onStart?.(ctx);
+  await mw.onConfig?.(
+    ctx,
+    chatConfig({
+      messages: [
+        { role: "user", content: "weather?" },
+        { role: "assistant", content: null, toolCalls: [call] },
+        { role: "tool", content: "70F", toolCallId: "call_1" },
+      ],
+    }),
+  );
+  await mw.onFinish?.(ctx, { finishReason: "stop", duration: 5, content: "ok" } as never);
+
+  for (const span of spanBatches[0]!) {
+    expect(JSON.parse(String(span.attributes["gen_ai.input.messages"]))).toEqual([
+      { role: "user", content: "weather?" },
+      { role: "assistant", content: null, tool_calls: [call] },
+      { role: "tool", content: "70F", tool_call_id: "call_1" },
+    ]);
+  }
+});
+
 // Supported engines call onConfig after onStart only before a model call, so no engine run reaches
 // the phase guard; this calls it directly.
 test.each(["init", "afterModel", "modelStream", "beforeTools", "afterTools"] as const)(

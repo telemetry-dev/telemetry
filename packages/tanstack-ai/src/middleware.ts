@@ -384,7 +384,12 @@ export function chatTelemetryDev(
         // spans nest under it and usage lands on it. Close it just before the next model call.
         closeIteration(state);
 
-        const inputMessages: Array<{ role: string; content: unknown }> = [];
+        const inputMessages: Array<{
+          role: string;
+          content: unknown;
+          tool_calls?: unknown;
+          tool_call_id?: string;
+        }> = [];
 
         for (const prompt of chatConfig.systemPrompts) {
           inputMessages.push({
@@ -394,7 +399,12 @@ export function chatTelemetryDev(
         }
 
         for (const message of chatConfig.messages) {
-          inputMessages.push({ role: message.role, content: message.content });
+          inputMessages.push({
+            role: message.role,
+            content: message.content,
+            tool_calls: message.toolCalls,
+            tool_call_id: message.toolCallId,
+          });
         }
 
         const inputJson = jsonAttr(inputMessages);
