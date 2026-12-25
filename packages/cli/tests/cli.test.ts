@@ -21,6 +21,7 @@ import { afterAll, beforeAll, beforeEach, expect, test, vi } from "vitest";
 
 import { VERSION } from "../src/api.ts";
 import { type Session, sessionFile, updateSession } from "../src/session.ts";
+import { formatDuration } from "../src/terminal.ts";
 import {
   beforeRefresh,
   beforeTool,
@@ -376,6 +377,14 @@ test("trace reads 2,000 spans or logs however few fit a page, and says what it l
   expect((await run("trace", LONG_TRACE_ID)).stderr).toContain(
     "Showing the first 5 of 5 spans and 2,035 of 2,500 logs.",
   );
+});
+
+test("a duration just under a full minute rounds up to it", () => {
+  expect([119_499, 119_500, 3_599_700].map(formatDuration)).toEqual([
+    "1m 59s",
+    "2m 00s",
+    "60m 00s",
+  ]);
 });
 
 test("usage shows no numbers for what telemetry.dev couldn't read", async () => {
