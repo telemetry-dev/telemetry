@@ -27,6 +27,11 @@ All four are also settable through SDK options. `eve dev` loads them from the ap
 `telemetryDevHook()` and `wrapEveClient()` share one SDK instance per process: pass options to one
 of them; whichever initializes first wins. Pass `serviceName` or set `OTEL_SERVICE_NAME` for them.
 
+Don't also call `init()` from `@telemetry-dev/sdk` in the same process: the hook or the wrapper
+replaces a client that `init()` made earlier. Every later span of the app then uses the options of
+the hook or the wrapper, so pass all your options there, such as `captureInput`, `captureOutput`,
+`mask`, and `sampler`. Without them, prompts and replies are captured with no mask.
+
 Earlier versions sent data to `https://ingest.telemetry.dev` by default. That hostname reaches the
 same service and stays supported: if a firewall allows only it, set `TELEMETRY_DEV_BASE_URL` to it.
 
