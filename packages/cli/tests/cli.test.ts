@@ -28,6 +28,7 @@ import {
   EMAIL,
   findings,
   logs,
+  LONG_TRACE_ID,
   PARALLEL_TRACE_ID,
   PAYLOADS,
   PROJECTS,
@@ -351,6 +352,29 @@ test("a trace with no failures and no repeated calls goes straight to the span t
   expect(result.stdout).toMatch(/^SPAN /m);
   expect(result.stdout).not.toMatch(/^(Errors|Repeated) /m);
   expect(result.stderr).toBe("");
+});
+
+test("trace reads 2,000 spans or logs however few fit a page, and says what it left out", async () => {
+  await signIn(PROJECTS[0]);
+
+  serverState.longTrace = { spans: 1_990, logs: 10 };
+  const whole = JSON.parse((await run("trace", LONG_TRACE_ID, "--json")).stdout);
+  expect(whole.complete).toBe(true);
+  expect(whole.spans).toHaveLength(1_990);
+  expect(whole.logs).toHaveLength(10);
+
+  serverState.longTrace = { spans: 2_500, logs: 1 };
+  const cut = JSON.parse((await run("trace", LONG_TRACE_ID, "--json")).stdout);
+  expect(cut.complete).toBe(false);
+  expect(cut.spans).toHaveLength(2_040);
+  expect((await run("trace", LONG_TRACE_ID)).stderr).toContain(
+    "Showing the first 2,040 of 2,500 spans and 0 of 1 logs.",
+  );
+
+  serverState.longTrace = { spans: 5, logs: 2_500 };
+  expect((await run("trace", LONG_TRACE_ID)).stderr).toContain(
+    "Showing the first 5 of 5 spans and 2,035 of 2,500 logs.",
+  );
 });
 
 test("trace links its dashboard page only when the server sends a web address", async () => {

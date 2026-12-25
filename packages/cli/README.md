@@ -129,7 +129,7 @@ The results of `traces`, `sessions`, `logs`, and `findings` include the window t
 
 An older telemetry.dev deployment may ignore `--since`, `--until`, the `traces` filters, and `logs --cursor` and return unfiltered results, or the first page of logs again. So when the CLI sends one of them and the result has no `window`, or no `next_cursor` for `logs --cursor`, the command fails with `server_unsupported` and prints no results. A deployment that refuses `--agent` or `--tool` because it doesn't know them also fails with `server_unsupported`; one that refuses another argument fails with `tool_error`. `findings` on a deployment from before findings also fails with `server_unsupported`, and so does `findings --kind` with a possible issue kind (`reported_failure`, `run_failure`, or `policy_break`) on a deployment that doesn't list that kind yet.
 
-`telemetry trace` and `telemetry payload` read every page of a trace or a captured text, up to a limit: 2,000 spans for a trace, and 1,000,000 characters for each payload field. Their JSON output has `complete: false` when the limit cut it short, and human output says so on stderr.
+`telemetry trace` and `telemetry payload` read every page of a trace or a captured text, up to a limit: about 2,000 spans or 2,000 logs for a trace, and 1,000,000 characters for each payload field. Their JSON output has `complete: false` when the limit cut it short, and human output says so on stderr.
 
 An option with an empty value, such as `--project "$PROJECT"` when the variable isn't set, fails with exit code 2. Only `--cursor` can be empty, and it then reads the first page.
 

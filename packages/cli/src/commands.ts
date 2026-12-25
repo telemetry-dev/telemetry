@@ -1004,8 +1004,9 @@ export async function sessionsCommand(context: Context) {
   });
 }
 
-// get_trace returns at most 100 spans and logs a page; this many pages covers 2,000.
-const MAX_TRACE_PAGES = 20;
+// The CLI stops at the end of the page that reaches this many spans or logs. It counts rows, not
+// pages, because get_trace sends only the rows that fit in its result.
+const MAX_TRACE_ROWS = 2_000;
 
 // Bars are three-quarter blocks, like the bands of the mark, so stacked rows keep a gap.
 const BAR = "▆";
@@ -1106,9 +1107,8 @@ export async function traceCommand(context: Context) {
     );
     const spans = [...page.spans];
     const logs = [...page.logs];
-    let pages = 1;
 
-    while (page.next_cursor && pages < MAX_TRACE_PAGES) {
+    while (page.next_cursor && spans.length < MAX_TRACE_ROWS && logs.length < MAX_TRACE_ROWS) {
       page = await api
         .call<TraceDetailPage>(
           "get_trace",
@@ -1129,7 +1129,6 @@ export async function traceCommand(context: Context) {
         });
       spans.push(...page.spans);
       logs.push(...page.logs);
-      pages += 1;
     }
 
     const complete = page.next_cursor === null;
@@ -1150,7 +1149,7 @@ export async function traceCommand(context: Context) {
     if (!complete) {
       note(
         style.dim(
-          `\nShowing the first ${spans.length} of ${page.span_count} spans. The CLI reads up to ${MAX_TRACE_PAGES * 100}, and --json stops at the same point with complete: false.`,
+          `\nShowing the first ${formatInteger(spans.length)} of ${formatInteger(page.span_count)} spans and ${formatInteger(logs.length)} of ${formatInteger(page.log_count)} logs. The CLI stops after ${formatInteger(MAX_TRACE_ROWS)} of either, and --json stops at the same point with complete: false.`,
           process.stderr,
         ),
       );
