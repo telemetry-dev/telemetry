@@ -447,6 +447,13 @@ function toolDefinitions<T>(tools: T): Record<string, string> | undefined {
   return definitions.length > 0 ? { "gen_ai.tool.definitions": toolsJson(definitions) } : undefined;
 }
 
+// The SDK names a message's tool calls `toolCalls`; spans hold the wire name, as chatOutput does.
+function chatMessage(message: JsonValue): JsonValue {
+  const { toolCalls, ...rest } = asRecord(message) ?? {};
+
+  return toolCalls === undefined ? message : { ...rest, tool_calls: toolCalls };
+}
+
 function chatRequest(request: JsonRecord): RequestMapping {
   const body = asRecord(request.chatRequest) ?? {};
   const model = readString(body.model);
@@ -457,7 +464,7 @@ function chatRequest(request: JsonRecord): RequestMapping {
       type: "generation",
       provider: "openrouter",
       model,
-      input: body.messages,
+      input: asArray(body.messages)?.map(chatMessage),
       temperature: readNumber(body.temperature),
       topP: readNumber(body.topP),
       topK: readNumber(body.topK),
@@ -510,7 +517,7 @@ function chatResponse<T>(response: T): SpanFields {
     responseModel: readString(r.model),
     responseId: readString(r.id),
     output: choices
-      .map((choice) => asRecord(choice)?.message)
+      .map((choice) => chatMessage(asRecord(choice)?.message))
       .filter((message) => message !== undefined),
     usage: chatUsage(r.usage),
     costUsd: usageCost(r.usage),

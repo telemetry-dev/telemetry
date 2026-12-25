@@ -489,6 +489,39 @@ test("chat maps request, response, usage, primary cost, provider, and sampling f
   expect(span.attributes["gen_ai.request.presence_penalty"]).toBe(0.2);
 });
 
+test("chat records the tool calls of requests and responses as tool_calls", async () => {
+  const spans = setupSpans();
+  const functionCall = { name: "weather", arguments: '{"city":"Paris"}' };
+  const askedCall = { id: "call_1", type: "function" as const, function: functionCall };
+  const answeredCall = { ...askedCall, id: "call_2" };
+  const body = chatBody("chat_tools");
+
+  Object.assign(body.choices[0]!, {
+    message: { role: "assistant", content: null, tool_calls: [answeredCall] },
+    finish_reason: "tool_calls",
+  });
+
+  const fake = createFakeFetcher(jsonResponse(body));
+  const user = { role: "user" as const, content: "Weather" };
+  const asked = { role: "assistant" as const, content: null, toolCalls: [askedCall] };
+  const result = { role: "tool" as const, content: "Sunny", toolCallId: "call_1" };
+
+  await clientWith(fake.fetcher).chat.send({
+    chatRequest: { model: "openai/gpt-4o", messages: [user, asked, result] },
+  });
+
+  const span = await exportedSpan(spans);
+  expect(jsonAttr(span, "gen_ai.input.messages")).toEqual([
+    user,
+    { role: "assistant", content: null, tool_calls: [askedCall] },
+    result,
+  ]);
+  expect(jsonAttr(span, "gen_ai.output.messages")).toEqual([
+    { role: "assistant", content: null, tool_calls: [answeredCall] },
+  ]);
+  expect(asked).toEqual({ role: "assistant", content: null, toolCalls: [askedCall] });
+});
+
 // For a request with the user's own provider key (BYOK), the provider bills the inference,
 // and `cost` is only OpenRouter's fee.
 test.each([
