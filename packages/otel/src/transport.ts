@@ -24,9 +24,9 @@ export interface Transport {
   onError?: (error: Error) => void;
   exportTimeoutMillis?: number;
   /**
-   * Failure state shared by the exporters of one SDK client or `TelemetrySpanProcessor`, so that
-   * an outage that stops traces, logs, and metrics is one report. Without it, each exporter keeps
-   * its own state.
+   * Failure state shared by the exporters of one SDK client, `TelemetrySpanProcessor`, or
+   * generation emitter, so that an outage that stops traces, logs, and metrics is one report.
+   * Without it, each exporter keeps its own state.
    */
   failures?: ExportFailures;
   /**
@@ -592,7 +592,10 @@ async function probeCapture(
   // One attempt, without the retries of an export: a failed probe only leaves content out of
   // the export that waits for it, so retrying would only delay that export.
   const sent = capture.sent();
-  const res = await transport.fetchImpl(target.url, {
+  // A plain call, not a method call: Workers and browsers reject a fetch whose `this` is not the
+  // global object.
+  const { fetchImpl } = transport;
+  const res = await fetchImpl(target.url, {
     method: "POST",
     headers: {
       ...target.headers,
@@ -842,12 +845,19 @@ function createOtlpBatchSender<T extends ExportRecord>(
 
   return async (items) => {
     if (items.length === 0) return false;
-    const allowed = await capture.allows(() =>
-      timed(
-        (signal) => probeCapture(items[0], target, transport, capture, label, signal),
-        Math.min(PROBE_TIMEOUT_MS, timeoutMillis),
-      ),
-    );
+    const probeTimeoutMillis = Math.min(PROBE_TIMEOUT_MS, timeoutMillis);
+    // Each export limits its own wait: on Workers, a probe never settles when the request that
+    // sent it ends first.
+    const allowed = await timed(
+      () =>
+        capture.allows(() =>
+          timed(
+            (signal) => probeCapture(items[0], target, transport, capture, label, signal),
+            probeTimeoutMillis,
+          ),
+        ),
+      probeTimeoutMillis,
+    ).catch(() => false);
 
     return send(allowed ? items : items.map((item) => withoutContent(item)));
   };

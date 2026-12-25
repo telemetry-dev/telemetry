@@ -16,7 +16,7 @@ export interface TelemetryDevOptions {
   fetch?: typeof fetch;
   /** Serverless extender (e.g. Cloudflare `ctx.waitUntil`). When provided, `onFinish` does not await the POST. */
   waitUntil?: (p: Promise<unknown>) => void;
-  /** Receives any error raised while emitting telemetry; the integration never throws into the SDK. */
+  /** Receives any error raised while emitting telemetry. A series of failed exports is reported once, and the next failure after an export reaches the ingest is reported again. The integration never throws into the SDK. */
   onError?: (cause: unknown) => void;
 }
 

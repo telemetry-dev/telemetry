@@ -606,6 +606,30 @@ test("OTLP requests identify the calling SDK package", async () => {
   expect(requests[0]?.headers.get("x-telemetry-dev-sdk")).toBe("@telemetry-dev/cursor");
 });
 
+test("a flush in immediate mode waits for the log exports in flight", async () => {
+  let delivered = false;
+  init({
+    apiKey: "td_live_test",
+    baseUrl: "https://ingest.test",
+    exportMode: "immediate",
+    logLevel: "silent",
+    fetch: async (_input, request) => {
+      const probe = captureProbeAnswer(request);
+
+      if (probe) return probe;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      delivered = true;
+
+      return new Response(null, { status: 200 });
+    },
+  });
+
+  log("last line");
+  await flush();
+
+  expect(delivered).toBe(true);
+});
+
 test("an ingest outage reaches onError once until an export gets through again", async () => {
   vi.useFakeTimers();
 
