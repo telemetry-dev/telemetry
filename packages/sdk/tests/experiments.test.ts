@@ -2,6 +2,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { SpanStatusCode } from "@opentelemetry/api";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import {
@@ -411,6 +412,18 @@ test("a task that throws fails only its item", async () => {
   expect(failed).not.toHaveProperty("scores");
   expect(passed).toMatchObject({ itemId: itemId(2), output: "fine" });
   expect(passed).not.toHaveProperty("error");
+});
+
+test("a task that rejects with undefined marks its span as failed", async () => {
+  const { spans } = setup({ environment: "experiment" });
+  const api = fakeApi({ items: [datasetItem(1)] });
+
+  await experiment(api, { task: () => Promise.reject() });
+
+  expect(api.posts()[0]![0].error).toBe("Error: The task threw a nullish value");
+  const span = spans.getFinishedSpans()[0]!;
+  expect(span.status.code).toBe(SpanStatusCode.ERROR);
+  expect(span.events[0]!.attributes!["exception.message"]).toBe("The task threw a nullish value");
 });
 
 test("an output or an error that cannot be encoded does not stop the run", async () => {

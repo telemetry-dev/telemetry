@@ -735,13 +735,11 @@ async function runItem(
         span.update({ output });
 
         return { output, traceId: traceIdOf(span) };
-      } catch (error) {
+      } catch (thrown) {
+        const error = thrown ?? new Error("The task threw a nullish value");
         span.update({ error });
 
-        return {
-          error: error ?? new Error("The task threw a nullish value"),
-          traceId: traceIdOf(span),
-        };
+        return { error, traceId: traceIdOf(span) };
       }
     },
   );
