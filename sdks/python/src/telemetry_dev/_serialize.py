@@ -37,6 +37,13 @@ def utf16_length(text: str) -> int:
     return len(text.encode("utf-16-le", "surrogatepass")) // 2
 
 
+def well_formed(text: str) -> str:
+    """``text`` with each lone surrogate as U+FFFD, as TextEncoder of JavaScript writes it. OTLP
+    text is UTF-8, so a lone surrogate in a span name or a log body, as ``os.fsdecode`` gives for
+    a file name that is not UTF-8, fails the export of its whole batch."""
+    return text.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
+
+
 def truncate(text: str, max_len: int, *, keep_end: bool = False) -> str:
     """Cap ``text`` at ``max_len`` UTF-16 units, marking the cut.
 

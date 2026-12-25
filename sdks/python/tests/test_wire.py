@@ -306,6 +306,42 @@ def test_no_posts_when_disabled() -> None:
         assert capture.requests == []
 
 
+def test_a_lone_surrogate_in_a_name_or_a_message_does_not_lose_the_batch() -> None:
+    # As os.fsdecode gives for a file name that is not UTF-8.
+    text = "read \udcff.txt"
+    with otlp_capture_server() as capture:
+        telemetry_dev.init(
+            api_key="td_live_wire", base_url=capture.url, log_level="silent", disable_atexit=True
+        )
+        telemetry_dev.start_span("whole").end()
+        telemetry_dev.start_span(text).end()
+        telemetry_dev.start_span("renamed").update(name=text).end()
+        telemetry_dev.log("whole")
+        telemetry_dev.log(text, event_name=text)
+        assert telemetry_dev.flush() == telemetry_dev.FlushResult(ok=True)
+
+        spans = ExportTraceServiceRequest()
+        for request in capture.requests_for("/v1/traces"):
+            spans.MergeFromString(request.decompressed())
+        logs = ExportLogsServiceRequest()
+        for request in capture.requests_for("/v1/logs"):
+            logs.MergeFromString(request.decompressed())
+
+    replaced = "read \ufffd.txt"
+    assert [
+        span.name
+        for resource in spans.resource_spans
+        for scope in resource.scope_spans
+        for span in scope.spans
+    ] == ["whole", replaced, replaced]
+    assert [
+        (record.body.string_value, record.event_name)
+        for resource in logs.resource_logs
+        for scope in resource.scope_logs
+        for record in scope.log_records
+    ] == [("whole", ""), (replaced, replaced)]
+
+
 def test_env_api_key_and_base_url_reach_the_wire(monkeypatch: pytest.MonkeyPatch) -> None:
     with otlp_capture_server() as capture:
         monkeypatch.setenv("TELEMETRY_DEV_API_KEY", "td_live_env")
