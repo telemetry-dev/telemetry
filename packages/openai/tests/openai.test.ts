@@ -4483,6 +4483,51 @@ test("AzureOpenAI clients report Azure provider for wrapped and global instrumen
   expect(global?.attributes["gen_ai.provider.name"]).toBe("azure.ai.openai");
 });
 
+test("Azure chat streams report the response id and model that follow the prompt filter chunk", async () => {
+  const spans = setupSpans();
+  const blank = { id: "", object: "", created: 0, model: "" };
+
+  const base = {
+    id: "chatcmpl_azure_stream",
+    object: "chat.completion.chunk",
+    created: 1,
+    model: "gpt-4o-2024-11-20",
+  };
+
+  const fake = createFakeFetch(
+    sseResponse([
+      { ...blank, choices: [], prompt_filter_results: [{ prompt_index: 0 }] },
+      {
+        ...base,
+        choices: [{ index: 0, delta: { role: "assistant", content: "Hi" }, finish_reason: null }],
+      },
+      { ...base, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+      { ...blank, choices: [{ index: 0, finish_reason: null, content_filter_results: {} }] },
+    ]),
+  );
+
+  const client = wrapOpenAI(
+    new AzureOpenAI({
+      apiKey: "test",
+      apiVersion: "2024-10-21",
+      endpoint: "https://example.azure.com",
+      fetch: fake.fetch,
+      maxRetries: 0,
+    }),
+  );
+
+  const stream = await client.chat.completions.create({
+    model: "my-deployment",
+    messages: [{ role: "user", content: "Say hi" }],
+    stream: true,
+  });
+
+  expect(await collectStream(stream)).toHaveLength(4);
+  const span = await exportedSpan(spans);
+  expect(span.attributes["gen_ai.response.id"]).toBe("chatcmpl_azure_stream");
+  expect(span.attributes["gen_ai.response.model"]).toBe("gpt-4o-2024-11-20");
+});
+
 test("wrapOpenAI supports require-created streams and Azure clients", async () => {
   const spans = setupSpans();
   const require = createRequire(import.meta.url);

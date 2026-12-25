@@ -1765,6 +1765,8 @@ function createObservedChatStream(
     };
 
     let usage: SpanFields["usage"];
+    let responseId: string | undefined;
+    let responseModel: string | undefined;
     let sawFirst = false;
     let completedNormally = false;
     let terminalError: Error | undefined;
@@ -1803,12 +1805,12 @@ function createObservedChatStream(
 
         if (!sawFirst) {
           sawFirst = true;
-          span.update({
-            timeToFirstChunkMs: performance.now() - startedAt,
-            responseId: update.responseId,
-            responseModel: update.responseModel,
-          });
+          span.update({ timeToFirstChunkMs: performance.now() - startedAt });
         }
+
+        // Azure sends content filter chunks whose id and model are empty strings.
+        responseId ||= update.responseId;
+        responseModel ||= update.responseModel;
 
         if (update.usage) usage = update.usage;
 
@@ -1855,6 +1857,9 @@ function createObservedChatStream(
           finishReasonBudget.truncated ||
           rejectedFinishReasons.size > 0,
       );
+
+      fields.responseId = responseId;
+      fields.responseModel = responseModel;
 
       if (terminalError) fields.error = terminalError;
 
