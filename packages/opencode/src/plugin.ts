@@ -334,8 +334,8 @@ export function telemetryDevPlugin(
 
           // opencode can refuse a prompt with a session.error and no idle event after it. An
           // earlier error belongs to this prompt only when an attachment read failed: opencode
-          // then puts the error text in the prompt.
-          if (!errorMessage || !prompt?.includes(errorMessage))
+          // then adds "... with the following error: <message>" to the prompt.
+          if (!prompt?.includes(`with the following error: ${errorMessage}`))
             pendingErrors.delete(input.sessionID);
 
           const parentID = parentSession.get(input.sessionID);

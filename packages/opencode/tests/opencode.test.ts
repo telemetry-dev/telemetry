@@ -603,7 +603,7 @@ test.each([
     // An unknown command or agent: opencode refuses the prompt and never goes idle.
     name: "a refused prompt does not fail the next prompt",
     message: 'Command not found: "deploy".',
-    parts: [{ type: "text", text: "fix the bug" }],
+    parts: [{ type: "text", text: 'What does this mean? Command not found: "deploy".' }],
     status: SpanStatusCode.UNSET,
   },
   {
