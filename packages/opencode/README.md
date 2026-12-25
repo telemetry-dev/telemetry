@@ -87,7 +87,7 @@ invoke_agent                        (session turn)
 ```
 
 - `invoke_agent` starts at `chat.message` and ends when the session goes idle (a `session.status` event with type `idle`, or the older `session.idle` event) or when opencode disposes the plugin. A `session.error` does not end it, because opencode can compact the context and continue the same prompt: if a compaction follows, the error is dropped; otherwise it is applied when the session goes idle. An error that opencode publishes before `chat.message`, for example for an unknown command, is only a log. The exception is a failed attachment read, which is applied to the prompt that has the attachment.
-- Assistant `message.updated` events open a `chat` span at first sight (start = `time.created`) and close it at `time.completed` with provider, model, finish reason, cost, and token usage.
+- Assistant `message.updated` events open a `chat` span at first sight (start = `time.created`) and close it at `time.completed` with provider, model, finish reason, cost, and token usage. The messages that opencode copies into a forked session get no spans, because their model calls ran in the source session.
 - Tool callbacks become `execute_tool` spans nested under the session's open `chat` span (falling back to the `invoke_agent` span). Tool failures are reconstructed from `message.part.updated` events.
 - Subagent (task) sessions run in-process; their `invoke_agent` spans nest under the parent session's open span using `session.created`'s `parentID`.
 - Session creation, compaction, and errors are emitted as logs with their raw opencode event type as `eventName`.

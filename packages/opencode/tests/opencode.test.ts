@@ -632,6 +632,36 @@ test.each([
   expect(spanByName(harness.exporters, "invoke_agent").status.code).toBe(status);
 });
 
+test("a forked session exports its own model calls, not the copied ones", async () => {
+  const harness = await makeHarness();
+  await event(harness.hooks, "session.created", {
+    info: { id: "session-2", time: { created: 1_700_000_010_000 } },
+  });
+  await event(harness.hooks, "message.updated", {
+    info: assistantMessage({ id: "copy-1", sessionID: "session-2" }),
+  });
+  await event(harness.hooks, "message.updated", {
+    info: assistantMessage({
+      id: "copy-2",
+      sessionID: "session-2",
+      time: { created: 1_700_000_005_000 },
+    }),
+  });
+  await chatMessage(harness.hooks, "session-2");
+  await event(harness.hooks, "message.updated", {
+    info: assistantMessage({
+      id: "message-2",
+      sessionID: "session-2",
+      time: { created: 1_700_000_020_000, completed: 1_700_000_022_000 },
+    }),
+  });
+  await event(harness.hooks, "session.idle", { sessionID: "session-2" });
+  await flush();
+
+  const chat = spanByName(harness.exporters, "chat claude-sonnet-4-5");
+  expect(chat.startTime[0]).toBe(1_700_000_020);
+});
+
 test("failed Task produces an execute_tool error span despite undefined after-hook output", async () => {
   const harness = await makeHarness();
   await chatMessage(harness.hooks);
