@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 import threading
 import time
 from collections.abc import Generator
@@ -463,6 +464,26 @@ def test_an_interrupted_run_posts_the_runs_that_finished_and_completes_the_exper
         f"POST /v1/experiments/{EXPERIMENT_ID}/items",
         f"POST /v1/experiments/{EXPERIMENT_ID}/complete",
     ]
+
+
+def test_a_sys_exit_in_a_task_stops_the_other_workers() -> None:
+    exiting = threading.Event()
+
+    def task(item: ExperimentItem) -> str:
+        if item.number == 2:
+            exiting.set()
+            sys.exit(1)
+        # Holds the other worker at item 1 until the exit.
+        exiting.wait(10)
+        time.sleep(0.05)
+        return "ok"
+
+    with fake_api(items=[dataset_item(n) for n in range(1, 21)]) as api:
+        with pytest.raises(SystemExit):
+            experiment(api, task=task, concurrency=2)
+
+    assert len([run for items in api.posts() for run in items]) < 19
+    assert api.routes()[-1] == f"POST /v1/experiments/{EXPERIMENT_ID}/complete"
 
 
 @pytest.mark.parametrize("page_fails", [False, True], ids=["cancel", "cancel after a failed page"])

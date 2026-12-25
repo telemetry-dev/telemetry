@@ -705,6 +705,9 @@ def _run_items(api: Api, run: _Run, created: _Created, runs: _Runs) -> None:
                 batch.add(caller.copy().run(_run_item, run, created, item, api.on_error))
             except Exception as exc:
                 _stop(api, failures, exc)
+            except BaseException as exc:
+                # A stop that a task raises, such as sys.exit(), also stops the other workers.
+                failures.append(exc)
 
     with ThreadPoolExecutor(run.concurrency, thread_name_prefix="telemetry-dev-experiment") as pool:
         futures = [pool.submit(worker) for _ in range(run.concurrency)]
