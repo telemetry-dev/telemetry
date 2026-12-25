@@ -1789,7 +1789,7 @@ class _InstrumentedStream:
                     continue
                 yield chunk
         finally:
-            self.close()
+            self._finish()
 
     def __iter__(self) -> Iterator[Any]:
         return self._iterate()
@@ -1953,7 +1953,7 @@ class _InstrumentedAsyncStream:
                     continue
                 yield chunk
         finally:
-            await self.close()
+            self._finish()
 
     def __aiter__(self) -> AsyncIterator[Any]:
         return self._aiterate()
@@ -2131,7 +2131,7 @@ class _InstrumentedResponsesStream:
                         self._end(**self._partial, error=failure)
                 yield event
         finally:
-            self.close()
+            self._finish()
 
     def __iter__(self) -> Iterator[Any]:
         return self._iterate()
@@ -2301,7 +2301,7 @@ class _InstrumentedAsyncResponsesStream:
                         self._end(**self._partial, error=failure)
                 yield event
         finally:
-            await self.close()
+            self._finish()
 
     def __aiter__(self) -> AsyncIterator[Any]:
         return self._aiterate()

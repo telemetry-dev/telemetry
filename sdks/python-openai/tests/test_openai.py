@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import gc
 import importlib
 import json
@@ -11,6 +12,7 @@ import tracemalloc
 import types
 from collections.abc import AsyncIterator, Callable, Coroutine, Iterator, Mapping, Sequence
 from io import StringIO
+from operator import attrgetter
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
@@ -2308,6 +2310,16 @@ def open_stream(kind: str, events: list[dict[str, Any]]) -> Any:
     return cast(Any, client.audio.transcriptions.create)(
         model="gpt-4o-transcribe", file=("audio.wav", b"audio"), stream=True
     )
+
+
+STREAM_CALLS: dict[str, tuple[str, dict[str, Any]]] = {
+    "chat": ("chat.completions", {"model": "gpt-4o-mini", "messages": CHAT_MESSAGES}),
+    "responses": ("responses", {"model": "gpt-4o", "input": "hi"}),
+    "transcription": (
+        "audio.transcriptions",
+        {"model": "gpt-4o-transcribe", "file": ("audio.wav", b"audio")},
+    ),
+}
 
 
 def kept_then_ending_events(kind: str) -> list[dict[str, Any]]:
@@ -4717,6 +4729,55 @@ def test_chat_stream_plain_for_break_ends_span_once(memory: SimpleNamespace) -> 
     ]
     assert attrs(span)["telemetry.dev.capture.truncated"] is True
     client.close()
+
+
+@pytest.mark.parametrize("async_mode", [False, True])
+@pytest.mark.parametrize("kind", ["chat", "responses"])
+async def test_a_loop_that_breaks_ends_the_span_and_leaves_the_stream_open(
+    memory: SimpleNamespace, async_mode: bool, kind: str
+) -> None:
+    events = kept_then_ending_events(kind)
+    body = [f"data: {json.dumps(event)}\n\n".encode() for event in events]
+    headers = {"Content-Type": "text/event-stream"}
+    path, params = STREAM_CALLS[kind]
+    received: list[Any] = []
+
+    if async_mode:
+
+        async def async_body() -> AsyncIterator[bytes]:
+            for event in body:
+                yield event
+
+        async def handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, content=async_body(), headers=headers)
+
+        client = wrap_openai(async_client(handler))
+        stream = await attrgetter(path)(client).create(**params, stream=True)
+        async for event in stream:
+            received.append(event)
+            break
+        while not memory.span_exporter.get_finished_spans():
+            await asyncio.sleep(0)
+        assert not stream.response.is_closed
+        async for event in stream:
+            received.append(event)
+        await client.close()
+    else:
+        client = wrap_openai(
+            sync_client(lambda _request: httpx.Response(200, content=iter(body), headers=headers))
+        )
+        stream = attrgetter(path)(client).create(**params, stream=True)
+        for event in stream:
+            received.append(event)
+            break
+        assert len(memory.span_exporter.get_finished_spans()) == 1
+        assert not stream.response.is_closed
+        received.extend(stream)
+
+    assert len(received) == len(events)
+    a = attrs(only_span(memory))
+    assert "world" not in str(a["gen_ai.output.messages"])
+    assert a["telemetry.dev.capture.truncated"] is True
 
 
 @pytest.mark.parametrize("async_mode", [False, True])
