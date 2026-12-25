@@ -29,6 +29,10 @@ const TERMINAL_RESPONSE_EVENTS = new Set([
   "response.incomplete",
 ]);
 
+// The events that build the output items of a Responses stream.
+const OUTPUT_ITEM_EVENT =
+  /^response\.(?:output_item|content_part|output_text|refusal|reasoning_|function_call_arguments|custom_tool_call_input)/;
+
 // Older cores enforce captureOutput and masking when the span ends but expose no policy, so
 // withhold incomplete output from their mask. Retention uses the fixed stream bounds either way;
 // maxAttributeLength is only here to satisfy the policy type.
@@ -447,6 +451,13 @@ function toolDefinitions<T>(tools: T): Record<string, string> | undefined {
   return definitions.length > 0 ? { "gen_ai.tool.definitions": toolsJson(definitions) } : undefined;
 }
 
+// The SDK names a message's tool calls `toolCalls`; spans hold the wire name, as chatOutput does.
+function chatMessage(message: JsonValue): JsonValue {
+  const { toolCalls, ...rest } = asRecord(message) ?? {};
+
+  return toolCalls === undefined ? message : { ...rest, tool_calls: toolCalls };
+}
+
 function chatRequest(request: JsonRecord): RequestMapping {
   const body = asRecord(request.chatRequest) ?? {};
   const model = readString(body.model);
@@ -457,7 +468,7 @@ function chatRequest(request: JsonRecord): RequestMapping {
       type: "generation",
       provider: "openrouter",
       model,
-      input: body.messages,
+      input: asArray(body.messages)?.map(chatMessage),
       temperature: readNumber(body.temperature),
       topP: readNumber(body.topP),
       topK: readNumber(body.topK),
@@ -510,7 +521,7 @@ function chatResponse<T>(response: T): SpanFields {
     responseModel: readString(r.model),
     responseId: readString(r.id),
     output: choices
-      .map((choice) => asRecord(choice)?.message)
+      .map((choice) => chatMessage(asRecord(choice)?.message))
       .filter((message) => message !== undefined),
     usage: chatUsage(r.usage),
     costUsd: usageCost(r.usage),
@@ -1560,13 +1571,45 @@ function createObservedResponsesStream(
   const syntheticEvents: JsonRecord[] = [];
   const providerCapture = { truncated: false };
   let budget = new OutputBudget(new StreamCapture());
+  // The parts that lost an event, as "output index/content index/summary index". A `.done` event
+  // resets `budget.truncated`, but it replaces only its own part or item.
+  const cutParts = new Set<string>();
   let sawFirst = false;
   let sawTerminalSnapshot = false;
+
+  const isCut = () => budget.truncated || cutParts.size > 0;
+
+  const recordEvent = (event: JsonRecord): boolean => {
+    const record = () =>
+      recordResponsesEvent(event, outputStates, syntheticEvents, budget, providerCapture);
+
+    const type = readString(event.type) ?? "";
+
+    if (!OUTPUT_ITEM_EVENT.test(type)) return record();
+    const item = `${eventNumber(event, "outputIndex", "output_index") ?? 0}/`;
+    const contentIndex = eventNumber(event, "contentIndex", "content_index") ?? "";
+    const summaryIndex = eventNumber(event, "summaryIndex", "summary_index") ?? "";
+    const part = `${item}${contentIndex}/${summaryIndex}`;
+
+    // A later delta would continue the text after the gap.
+    if (cutParts.has(part) && !type.endsWith(".done")) return false;
+    const recorded = record();
+
+    if (!recorded) {
+      if (budget.truncated) cutParts.add(part);
+    } else if (type === "response.output_item.done") {
+      for (const cut of cutParts) if (cut.startsWith(item)) cutParts.delete(cut);
+    } else {
+      cutParts.delete(part);
+    }
+
+    return recorded;
+  };
 
   const capturedFields = (incomplete: boolean): SpanFields => {
     const fields: SpanFields = { ...partial };
 
-    return incomplete || budget.truncated || !sawTerminalSnapshot
+    return incomplete || isCut() || !sawTerminalSnapshot
       ? markCaptureIncomplete(fields, maskOutputWhenIncomplete(span()))
       : fields;
   };
@@ -1611,6 +1654,7 @@ function createObservedResponsesStream(
                   budget.truncated = true;
                 } else {
                   outputStates.clear();
+                  cutParts.clear();
 
                   for (const [index, value] of responseItems.entries()) {
                     const item = asRecord(value);
@@ -1633,16 +1677,14 @@ function createObservedResponsesStream(
           if (typeof e.type === "string" && TERMINAL_RESPONSE_EVENTS.has(e.type)) {
             sawTerminalSnapshot = true;
           }
-        } else if (
-          recordResponsesEvent(e, outputStates, syntheticEvents, budget, providerCapture)
-        ) {
+        } else if (recordEvent(e)) {
           partial = {
             ...partial,
             output: responsesStreamOutput(outputStates, syntheticEvents),
           };
         }
 
-        if (budget.truncated) {
+        if (isCut()) {
           partial = {
             ...partial,
             attributes: {
