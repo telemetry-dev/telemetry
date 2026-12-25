@@ -2383,6 +2383,23 @@ async def test_responses_and_aresponses_map_response_shape_and_modalities(
     assert attrs(async_span)["gen_ai.response.id"] == "resp_123"
 
 
+def test_dropins_pass_a_name_keyword_to_litellm(
+    memory: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    received: dict[str, Any] = {}
+
+    def fake_responses(*_args: Any, **kwargs: Any) -> SimpleNamespace:
+        received.update(kwargs)
+        return responses_result()
+
+    monkeypatch.setattr(litellm, "responses", fake_responses)
+
+    telemetry_dev_litellm.responses("Hi", "openai/gpt-4.1-mini", name="greeting")
+
+    assert received == {"name": "greeting"}
+    assert only_span(memory).name == "chat gpt-4.1-mini"
+
+
 class ResponsesStream:
     def __init__(self, events: Iterable[SimpleNamespace]) -> None:
         self._events = iter(events)

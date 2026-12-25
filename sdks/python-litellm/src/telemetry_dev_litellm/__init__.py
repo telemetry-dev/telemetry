@@ -2289,7 +2289,7 @@ def _wrapper_for(name: str, original: Callable[..., Any]) -> Callable[..., Any]:
     return _wrap_sync(original, op, mapper, response_mapper, stream_index=stream_index)
 
 
-def _dropin(name: str, *args: Any, **kwargs: Any) -> Any:
+def _dropin(name: str, /, *args: Any, **kwargs: Any) -> Any:
     current = getattr(litellm, name)
     if getattr(current, _WRAPPED_ATTR, False):
         return current(*args, **kwargs)
