@@ -16,7 +16,12 @@ import {
   retrieveRequestFields,
   retrieveResponseFields,
 } from "./agent-handlers.ts";
-import { ConverseStreamState, converseRequestFields, converseResponseFields } from "./converse.ts";
+import {
+  ConverseStreamState,
+  converseRequestFields,
+  converseResponseFields,
+  guardrailContent,
+} from "./converse.ts";
 import {
   invokeModelRequestFields,
   invokeModelResponseFields,
@@ -117,7 +122,7 @@ export const RUNTIME_HANDLERS = {
       provider: PROVIDER,
       input: omitUndefined({
         source: input.source,
-        content: input.content,
+        content: guardrailContent(input.content),
         guardrailIdentifier: input.guardrailIdentifier,
         guardrailVersion: input.guardrailVersion,
       }),

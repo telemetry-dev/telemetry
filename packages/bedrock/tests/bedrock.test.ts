@@ -185,6 +185,36 @@ test("Converse normalizes tool calls, tool results, and reasoning", async () => 
   ]);
 });
 
+test("Converse keeps empty text and guarded images without their bytes", async () => {
+  const spans = setup();
+  const client = wrapBedrock(new FakeClient([{}]));
+
+  await client.send(
+    new ConverseCommand({
+      modelId: "anthropic.claude",
+      messages: [
+        {
+          role: "user",
+          content: [
+            { text: "" },
+            { toolResult: { toolUseId: "tool-1", content: [{ text: "" }] } },
+            { guardContent: { text: { text: "" } } },
+            { guardContent: { image: { format: "png", source: { bytes: new Uint8Array([1]) } } } },
+          ],
+        },
+      ],
+    }),
+  );
+
+  const [span] = spans.getFinishedSpans();
+  expect(jsonAttr(span, "gen_ai.input.messages")[0].parts).toEqual([
+    { type: "text", content: "" },
+    { type: "tool_call_response", id: "tool-1", response: "" },
+    { type: "text", content: "" },
+    { type: "blob", modality: "image", mime_type: "image/png" },
+  ]);
+});
+
 test("Converse normalizes citationsContent as cited text", async () => {
   const spans = setup();
 
@@ -480,6 +510,37 @@ test("ConverseStream records modeled errors and non-text blocks", async () => {
     modality: "image",
     mime_type: "image/png",
   });
+});
+
+test("ConverseStream records a tool call without arguments as an empty object", async () => {
+  const spans = setup();
+
+  const client = wrapBedrock(
+    new FakeClient([
+      {
+        stream: streamOf([
+          {
+            contentBlockStart: {
+              contentBlockIndex: 0,
+              start: { toolUse: { toolUseId: "tool-1", name: "ping" } },
+            },
+          },
+          { contentBlockDelta: { contentBlockIndex: 0, delta: { toolUse: { input: "" } } } },
+        ]),
+      },
+    ]),
+  );
+
+  const response = (await client.send(
+    new ConverseStreamCommand({ modelId: "anthropic.claude", messages: [] }),
+  )) as { stream: AsyncIterable<unknown> };
+
+  await collect(response.stream);
+
+  const [span] = spans.getFinishedSpans();
+  expect(jsonAttr(span, "gen_ai.output.messages")[0].parts).toEqual([
+    { type: "tool_call", id: "tool-1", name: "ping", arguments: {} },
+  ]);
 });
 
 test("ConverseStream records stream errors with partial output", async () => {
@@ -1557,11 +1618,18 @@ test("ApplyGuardrail captures action metadata", async () => {
       guardrailIdentifier: "gr-1",
       guardrailVersion: "1",
       source: "INPUT",
-      content: [{ text: { text: "bad" } }],
+      content: [
+        { text: { text: "bad" } },
+        { image: { format: "png", source: { bytes: new Uint8Array([1, 2, 3]) } } },
+      ],
     }),
   );
 
   const [span] = spans.getFinishedSpans();
+  expect(jsonAttr(span, "gen_ai.input.messages").content).toEqual([
+    { text: { text: "bad" } },
+    { type: "blob", modality: "image", mime_type: "image/png" },
+  ]);
   expect(span.name).toBe("apply_guardrail gr-1");
   expect(span.attributes["gen_ai.operation.name"]).toBe("function");
   expect(span.attributes["td.metadata.guardrail_action"]).toBe("GUARDRAIL_INTERVENED");

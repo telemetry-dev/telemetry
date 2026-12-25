@@ -162,14 +162,19 @@ function normalizeContentList<T>(value: T): MessagePart[] {
   return blocks.flatMap((block) => normalizeContentBlock(block));
 }
 
-function normalizeContentBlock(block: JsonRecord): MessagePart[] {
-  const text = stringValue(block.text);
+/** `ApplyGuardrail` content as sent, but with each image as a part without its bytes. */
+export function guardrailContent<T>(value: T): object[] | undefined {
+  return arrayValue<JsonRecord>(value)?.flatMap((block) =>
+    isRecord(block.image) ? normalizeContentBlock(block) : [block],
+  );
+}
 
-  if (text !== undefined)
+function normalizeContentBlock(block: JsonRecord): MessagePart[] {
+  if (typeof block.text === "string")
     return [
       omitUndefined({
         type: "text",
-        content: text,
+        content: block.text,
         citations: arrayValue<unknown>(block.citations),
       }),
     ];
@@ -252,10 +257,11 @@ function normalizeContentBlock(block: JsonRecord): MessagePart[] {
   const guardContent = isRecord(block.guardContent) ? block.guardContent : undefined;
 
   if (guardContent) {
-    const guardText = isRecord(guardContent.text) ? guardContent.text : undefined;
-    const content = stringValue(guardText?.text) ?? stringValue(guardContent.text);
+    const content = isRecord(guardContent.text) ? guardContent.text.text : guardContent.text;
 
-    if (content) return [{ type: "text", content }];
+    if (typeof content === "string") return [{ type: "text", content }];
+
+    if (isRecord(guardContent.image)) return normalizeContentBlock({ image: guardContent.image });
   }
 
   try {
@@ -269,9 +275,9 @@ function simplifyToolResult<T>(content: T): JsonValue {
   const blocks = arrayValue<JsonRecord>(content);
 
   if (!blocks) return isJsonValue(content) ? content : undefined;
-  const text = stringValue(blocks[0]?.text);
+  const text = blocks[0]?.text;
 
-  if (blocks.length === 1 && text !== undefined) return text;
+  if (blocks.length === 1 && typeof text === "string") return text;
 
   return blocks.flatMap((block) => normalizeContentBlock(block)) as JsonValue[];
 }
@@ -484,7 +490,7 @@ function blockToPart(block: StreamBlock) {
       type: "tool_call",
       id: block.toolUseId,
       name: block.name,
-      arguments: parseJson(block.input) ?? block.input ?? "",
+      arguments: block.input ? (parseJson(block.input) ?? block.input) : {},
     });
   }
 
