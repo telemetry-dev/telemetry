@@ -1421,15 +1421,18 @@ def test_chat_completion_records_message_fields_the_sdk_does_not_declare(
     memory: SimpleNamespace,
 ) -> None:
     message = {"role": "assistant", "content": "4", "reasoning_content": "2 + 2"}
+    image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
     completion = chat_completion(
-        choices=[{"index": 0, "message": message, "finish_reason": "stop"}]
+        choices=[{"index": 0, "message": {**message, "images": [image]}, "finish_reason": "stop"}]
     )
     client = wrap_openai(sync_client(lambda _request: json_response(completion)))
 
     cast(Any, client.chat.completions.create)(model="deepseek-reasoner", messages=CHAT_MESSAGES)
 
     a = attrs(only_span(memory))
-    assert json.loads(str(a["gen_ai.output.messages"])) == [message]
+    assert json.loads(str(a["gen_ai.output.messages"])) == [
+        {**message, "images": [{"type": "image_url", "image_url": {}}]}
+    ]
 
 
 @pytest.mark.parametrize("async_mode", [False, True])
@@ -1464,6 +1467,36 @@ async def test_messages_and_tools_from_a_generator_are_recorded_and_sent(
     a = attrs(only_span(memory))
     assert json.loads(str(a["gen_ai.input.messages"])) == CHAT_MESSAGES
     assert json.loads(str(a["gen_ai.tool.definitions"])) == [{"type": "function", "name": "lookup"}]
+
+
+@pytest.mark.parametrize(
+    ("resource", "param", "items", "attribute"),
+    [
+        (
+            "responses",
+            "tools",
+            [{"type": "function", "name": "lookup"}],
+            "gen_ai.tool.definitions",
+        ),
+        ("embeddings", "input", ["first", "second"], "gen_ai.input.messages"),
+    ],
+)
+def test_responses_tools_and_embeddings_input_from_a_generator_are_recorded_and_sent(
+    memory: SimpleNamespace, resource: str, param: str, items: list[Any], attribute: str
+) -> None:
+    requests: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request_json(request))
+        return json_response(
+            embeddings_payload() if resource == "embeddings" else response_payload()
+        )
+
+    client = wrap_openai(sync_client(handler))
+    getattr(client, resource).create(**{"model": "gpt-4o", param: (item for item in items)})
+
+    assert requests[0][param] == items
+    assert json.loads(str(attrs(only_span(memory))[attribute])) == items
 
 
 def test_chat_completion_records_the_body_values_the_sdk_sends(memory: SimpleNamespace) -> None:
@@ -2374,11 +2407,13 @@ def open_stream(kind: str, events: list[dict[str, Any]]) -> Any:
     )
 
 
-STREAM_CALLS: dict[str, tuple[str, dict[str, Any]]] = {
-    "chat": ("chat.completions", {"model": "gpt-4o-mini", "messages": CHAT_MESSAGES}),
-    "responses": ("responses", {"model": "gpt-4o", "input": "hi"}),
+STREAM_CALLS: dict[str, tuple[str, str, dict[str, Any]]] = {
+    "chat": ("chat.completions", "create", {"model": "gpt-4o-mini", "messages": CHAT_MESSAGES}),
+    "responses": ("responses", "create", {"model": "gpt-4o", "input": "hi"}),
+    "retrieve": ("responses", "retrieve", {"response_id": "resp_123"}),
     "transcription": (
         "audio.transcriptions",
+        "create",
         {"model": "gpt-4o-transcribe", "file": ("audio.wav", b"audio")},
     ),
 }
@@ -2388,7 +2423,7 @@ def kept_then_ending_events(kind: str) -> list[dict[str, Any]]:
     """Events whose first one keeps output and whose last one ends the span."""
     if kind == "chat":
         return chat_stream_events()
-    if kind == "responses":
+    if kind in ("responses", "retrieve"):
         return [
             {"type": "response.in_progress", "response": response_payload(text="Hello")},
             {"type": "response.completed", "response": response_payload(text="Hello world")},
@@ -4801,7 +4836,7 @@ async def test_a_loop_that_breaks_ends_the_span_and_leaves_the_stream_open(
     events = kept_then_ending_events(kind)
     body = [f"data: {json.dumps(event)}\n\n".encode() for event in events]
     headers = {"Content-Type": "text/event-stream"}
-    path, params = STREAM_CALLS[kind]
+    path, method, params = STREAM_CALLS[kind]
     received: list[Any] = []
 
     if async_mode:
@@ -4814,7 +4849,7 @@ async def test_a_loop_that_breaks_ends_the_span_and_leaves_the_stream_open(
             return httpx.Response(200, content=async_body(), headers=headers)
 
         client = wrap_openai(async_client(handler))
-        stream = await attrgetter(path)(client).create(**params, stream=True)
+        stream = await attrgetter(f"{path}.{method}")(client)(**params, stream=True)
         async for event in stream:
             received.append(event)
             break
@@ -4828,7 +4863,7 @@ async def test_a_loop_that_breaks_ends_the_span_and_leaves_the_stream_open(
         client = wrap_openai(
             sync_client(lambda _request: httpx.Response(200, content=iter(body), headers=headers))
         )
-        stream = attrgetter(path)(client).create(**params, stream=True)
+        stream = attrgetter(f"{path}.{method}")(client)(**params, stream=True)
         for event in stream:
             received.append(event)
             break
@@ -5214,12 +5249,12 @@ def test_a_raw_response_that_does_not_parse_records_the_error(make: Any) -> None
 
 
 @pytest.mark.parametrize("async_mode", [False, True])
-@pytest.mark.parametrize("kind", ["chat", "responses", "transcription"])
+@pytest.mark.parametrize("kind", ["chat", "responses", "retrieve", "transcription"])
 async def test_a_raw_response_stream_is_recorded_from_its_parse(
     memory: SimpleNamespace, async_mode: bool, kind: str
 ) -> None:
     events = kept_then_ending_events(kind)
-    path, params = STREAM_CALLS[kind]
+    path, method, params = STREAM_CALLS[kind]
 
     if async_mode:
 
@@ -5227,12 +5262,14 @@ async def test_a_raw_response_stream_is_recorded_from_its_parse(
             return sse_response(events)
 
         client = wrap_openai(async_client(handler))
-        raw = await attrgetter(path)(client).with_raw_response.create(**params, stream=True)
+        create = attrgetter(f"{path}.with_raw_response.{method}")(client)
+        raw = await create(**params, stream=True)
         received = [event async for event in raw.parse()]
         await client.close()
     else:
         client = wrap_openai(sync_client(lambda _request: sse_response(events)))
-        raw = attrgetter(path)(client).with_raw_response.create(**params, stream=True)
+        create = attrgetter(f"{path}.with_raw_response.{method}")(client)
+        raw = create(**params, stream=True)
         received = list(raw.parse())
 
     assert type(raw) is LegacyAPIResponse
@@ -5243,12 +5280,12 @@ async def test_a_raw_response_stream_is_recorded_from_its_parse(
 
 
 @pytest.mark.parametrize("async_mode", [False, True])
-@pytest.mark.parametrize("kind", ["chat", "responses", "transcription"])
+@pytest.mark.parametrize("kind", ["chat", "responses", "retrieve", "transcription"])
 async def test_leaving_a_streaming_response_block_ends_the_span_of_its_stream(
     memory: SimpleNamespace, async_mode: bool, kind: str
 ) -> None:
     events = kept_then_ending_events(kind)
-    path, params = STREAM_CALLS[kind]
+    path, method, params = STREAM_CALLS[kind]
 
     if async_mode:
 
@@ -5256,14 +5293,14 @@ async def test_leaving_a_streaming_response_block_ends_the_span_of_its_stream(
             return sse_response(events)
 
         client = wrap_openai(async_client(handler))
-        create = attrgetter(path)(client).with_streaming_response.create
+        create = attrgetter(f"{path}.with_streaming_response.{method}")(client)
         async with create(**params, stream=True) as response:
             await (await response.parse()).__anext__()
         assert type(response) is openai.AsyncAPIResponse
         await client.close()
     else:
         client = wrap_openai(sync_client(lambda _request: sse_response(events)))
-        create = attrgetter(path)(client).with_streaming_response.create
+        create = attrgetter(f"{path}.with_streaming_response.{method}")(client)
         with create(**params, stream=True) as response:
             next(response.parse())
         assert type(response) is openai.APIResponse
