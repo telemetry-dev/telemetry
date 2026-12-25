@@ -1534,6 +1534,19 @@ describe("install and uninstall", () => {
 
     try {
       await runInstall("/opt/telemetry/cli.js", [
+        "--api-key=td_live_test",
+        "--base-url=https://example.test/?a=b",
+        "--capture-input=true",
+        "--capture-output=false",
+      ]);
+      expect(readConfig()).toMatchObject({
+        apiKey: "td_live_test",
+        baseUrl: "https://example.test/?a=b",
+        captureInput: true,
+        captureOutput: false,
+      });
+
+      await runInstall("/opt/telemetry/cli.js", [
         "--api-key",
         "td_live_test",
         "--capture-input",
@@ -1556,6 +1569,15 @@ describe("install and uninstall", () => {
       ).rejects.toThrow("exit(1)");
       expect(stderr).toHaveBeenCalledWith("--capture-output must be true or false.\n");
       expect(snapshot()).toEqual(installed);
+
+      for (const args of [["--capture-inputs=false"], ["--capture-input", "false", "true"]]) {
+        await expect(
+          runInstall("/opt/telemetry/cli.js", ["--api-key", "td_live_x", ...args]),
+        ).rejects.toThrow("exit(1)");
+        expect(snapshot(), args.join(" ")).toEqual(installed);
+      }
+
+      expect(stderr).toHaveBeenCalledWith("Unknown option '--capture-inputs'.\n");
 
       for (const content of ['{"captureInput":false', '[{"captureInput":false}]']) {
         writeFileSync(configFile, content);
