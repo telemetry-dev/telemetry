@@ -734,6 +734,21 @@ def test_a_ctrl_c_during_the_final_posts_still_reports_each_error_and_completes(
     assert api.routes()[-1] == f"POST /v1/experiments/{EXPERIMENT_ID}/complete"
 
 
+def test_a_ctrl_c_during_the_flush_completes_the_experiment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def interrupted() -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(experiments_module, "flush", interrupted)
+
+    with fake_api() as api:
+        with pytest.raises(KeyboardInterrupt):
+            experiment(api)
+
+    assert api.routes()[-1] == f"POST /v1/experiments/{EXPERIMENT_ID}/complete"
+
+
 class UnreadableError(Exception):
     def __str__(self) -> str:
         raise RuntimeError("no message")

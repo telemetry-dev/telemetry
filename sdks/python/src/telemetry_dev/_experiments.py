@@ -1035,7 +1035,11 @@ def _close(awaitable: object) -> None:
 
 def _finish(api: Api, run: _Run, created: _Created) -> ExperimentResult:
     # The spans of the items reach ingest before the server reads their cost.
-    flush()
+    try:
+        flush()
+    except BaseException:
+        _complete_after_failure(api, created)
+        raise
     _complete(api, created)
     result, body = _wait_for_result(api, created.id)
     # The action skips the check of a result with the CI mode off, and counts the items from runs.

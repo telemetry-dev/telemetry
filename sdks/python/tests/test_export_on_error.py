@@ -21,6 +21,7 @@ import opentelemetry.sdk._logs.export as log_export
 import pytest
 import requests
 from google.rpc.status_pb2 import Status
+from opentelemetry import context as otel_context
 from opentelemetry import trace
 from opentelemetry.exporter.otlp.proto.common._log_encoder import encode_logs
 from opentelemetry.exporter.otlp.proto.common.trace_encoder import encode_spans
@@ -680,6 +681,74 @@ def test_a_span_exporter_that_fails_to_shut_down_does_not_lose_the_queued_logs_a
         telemetry_dev.log("queued")
         telemetry_dev.shutdown()
         assert {request.path for request in ingest.requests} == {"/v1/logs", "/v1/metrics"}
+
+
+@pytest.mark.parametrize("during_probe", [True, False])
+def test_an_interrupt_during_an_export_is_raised(
+    monkeypatch: pytest.MonkeyPatch, during_probe: bool
+) -> None:
+    errors: list[BaseException] = []
+    context = otel_context.get_current()
+    request = requests.Session.request
+
+    def interrupted(self: requests.Session, *args: Any, **kwargs: Any) -> requests.Response:
+        if not during_probe and "x-telemetry-dev-capture-probe" in kwargs.get("headers", {}):
+            return request(self, *args, **kwargs)
+        raise KeyboardInterrupt
+
+    with otlp_capture_server() as ingest:
+        telemetry_dev.init(
+            api_key="td_live_test",
+            base_url=ingest.url,
+            export_mode="immediate",
+            log_level="silent",
+            disable_atexit=True,
+            on_error=errors.append,
+        )
+        provider = TracerProvider()
+        provider.add_span_processor(
+            TelemetrySpanProcessor(
+                api_key="td_live_test", base_url=ingest.url, export_mode="immediate"
+            )
+        )
+        with monkeypatch.context() as patch:
+            patch.setattr(requests.Session, "request", interrupted)
+            with pytest.raises(KeyboardInterrupt):
+                telemetry_dev.start_span("chat", type="generation").end()
+            with pytest.raises(KeyboardInterrupt):
+                telemetry_dev.log("interrupted")
+            # The metrics of the span.
+            with pytest.raises(KeyboardInterrupt):
+                telemetry_dev.flush()
+            attributes = {"gen_ai.operation.name": "chat"}
+            with pytest.raises(KeyboardInterrupt):
+                provider.get_tracer("byo").start_span("chat", attributes=attributes).end()
+            with pytest.raises(KeyboardInterrupt):
+                provider.force_flush()
+        # An app that catches the interrupt goes on in the context that it had.
+        assert otel_context.get_current() == context
+        provider.shutdown()
+        telemetry_dev.shutdown()
+    assert errors == []
+
+
+def test_an_interrupt_in_an_exporter_override_does_not_fail_the_next_flush(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("TELEMETRY_DEV_API_KEY", raising=False)
+    errors: list[BaseException] = []
+    telemetry_dev.init(
+        log_level="silent",
+        disable_atexit=True,
+        on_error=errors.append,
+        span_exporter=FakeSpanExporter(KeyboardInterrupt()),
+        export_mode="immediate",
+    )
+    with pytest.raises(KeyboardInterrupt):
+        telemetry_dev.start_span("interrupted").end()
+    assert telemetry_dev.flush().ok
+    assert errors == []
+    telemetry_dev.shutdown()
 
 
 def test_a_flush_reports_a_failure_of_an_override_next_to_a_refusal_of_the_ingest() -> None:

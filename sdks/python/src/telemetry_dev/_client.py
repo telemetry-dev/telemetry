@@ -56,6 +56,7 @@ from ._export import (
     ReportingLogExporter,
     ReportingSpanExporter,
     after_export,
+    keeping_context,
     otlp_session,
     resolve_byte_bound,
     shutdown_within,
@@ -352,6 +353,7 @@ class Client:
             keep_end=keep_end,
         )
 
+    @keeping_context()
     def flush(self, timeout_s: float = 10.0) -> FlushResult:
         """Export pending data and return whether telemetry reaches telemetry.dev. A flush that
         on_error calls during an export runs later on a new thread, and returns the state before
@@ -385,7 +387,7 @@ class Client:
                             "still be pending"
                         )
                         break
-            except BaseException as exc:
+            except Exception as exc:
                 self.report("flush failed", exc)
                 flush_error = exc
         # A failed export of an exporter override fails this flush only: no export of it says
@@ -530,7 +532,7 @@ def init(
         logger.warning("telemetry-dev: init() called again; replacing the previous client")
         try:
             previous.shutdown()
-        except BaseException as exc:
+        except Exception as exc:
             report_error(on_error, "failed to shut down the previous client", exc)
     return client
 
@@ -541,7 +543,7 @@ def get_client() -> Client | None:
 
 def flush(timeout_s: float = 10.0) -> FlushResult:
     """Force-flush pending traces, logs, and metrics (serverless-friendly), and return whether
-    telemetry reaches telemetry.dev. Never raises."""
+    telemetry reaches telemetry.dev. It raises only an interrupt, such as Ctrl-C, not a failure."""
     client = _client
     if client is None:
         return FlushResult(ok=False, reason=_shut_down_reason or "not_initialized")

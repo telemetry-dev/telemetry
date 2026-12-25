@@ -8,6 +8,7 @@ from opentelemetry._logs import SeverityNumber
 from ._client import get_client
 from ._config import logger
 from ._context import context_with_propagated_attributes, propagated_attributes
+from ._export import keeping_context
 from ._semconv import ATTR_SESSION_ID, SEVERITY, LogLevel
 from ._serialize import AttributeValue, coerce_attr_value, well_formed
 
@@ -65,13 +66,14 @@ def log(
             if attr is not None:
                 attrs[key] = attr
         body = client.serialize(message, "log.message") or ""
-        client.otel_logger.emit(
-            context=context,
-            severity_number=SeverityNumber(severity),
-            severity_text=normalized.upper(),
-            body=well_formed(body),
-            attributes=attrs or None,
-            event_name=None if event_name is None else well_formed(event_name),
-        )
-    except BaseException as exc:
+        with keeping_context():
+            client.otel_logger.emit(
+                context=context,
+                severity_number=SeverityNumber(severity),
+                severity_text=normalized.upper(),
+                body=well_formed(body),
+                attributes=attrs or None,
+                event_name=None if event_name is None else well_formed(event_name),
+            )
+    except Exception as exc:
         client.report("log() failed", exc)

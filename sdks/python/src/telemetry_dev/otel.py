@@ -30,6 +30,7 @@ from ._export import (
     NoOpSpanExporter,
     ReportingSpanExporter,
     after_export,
+    keeping_context,
     otlp_session,
     resolve_byte_bound,
 )
@@ -211,14 +212,15 @@ class TelemetrySpanProcessor(SpanProcessor):
         if self._inner is not None:
             try:
                 self._inner.shutdown()
-            except BaseException as exc:
+            except Exception as exc:
                 report_error(self._on_error, "span processor shutdown failed", exc)
         if self._meter_provider is not None:
             try:
                 self._meter_provider.shutdown(timeout_millis=30_000)
-            except BaseException as exc:
+            except Exception as exc:
                 report_error(self._on_error, "metric provider shutdown failed", exc)
 
+    @keeping_context()
     def force_flush(self, timeout_millis: int = 30000) -> bool:
         if after_export((self, "flush"), lambda: self.force_flush(timeout_millis)):
             return False
@@ -226,13 +228,13 @@ class TelemetrySpanProcessor(SpanProcessor):
         if self._inner is not None:
             try:
                 ok = self._inner.force_flush(timeout_millis)
-            except BaseException as exc:
+            except Exception as exc:
                 report_error(self._on_error, "span processor force_flush failed", exc)
                 ok = False
         if self._meter_provider is not None:
             try:
                 ok = self._meter_provider.force_flush(timeout_millis=timeout_millis) and ok
-            except BaseException as exc:
+            except Exception as exc:
                 report_error(self._on_error, "metric provider force_flush failed", exc)
                 ok = False
         return ok
