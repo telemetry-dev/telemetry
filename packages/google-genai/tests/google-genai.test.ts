@@ -636,6 +636,59 @@ test("generateContent automatic function calls sum usage from internal generateC
   expect(span.attributes["google_genai.usage.tool_use_prompt_tokens"]).toBe(5);
 });
 
+test("a generateContent call made by an automatic function call keeps its usage on its own span", async () => {
+  const spans = setupSpans();
+
+  const response = (part: { [key: string]: JsonValue }, tokens: number) =>
+    jsonResponse({
+      candidates: [{ content: { role: "model", parts: [part] }, finishReason: "STOP" }],
+      usageMetadata: {
+        promptTokenCount: tokens,
+        totalTokenCount: tokens,
+        toolUsePromptTokenCount: tokens,
+      },
+    });
+
+  const fake = createFakeFetch(
+    response({ functionCall: { name: "ask_agent", args: {} } }, 10),
+    response({ text: "nested" }, 100),
+    response({ text: "done" }, 10),
+  );
+
+  vi.stubGlobal("fetch", fake.fetch);
+  const client = clientWith();
+
+  await client.models.generateContent({
+    model: "outer",
+    contents: "go",
+    config: {
+      tools: [
+        {
+          async tool(): Promise<Tool> {
+            return { functionDeclarations: [{ name: "ask_agent" }] };
+          },
+          async callTool(): Promise<Part[]> {
+            const { text } = await client.models.generateContent({
+              model: "nested",
+              contents: "go",
+            });
+
+            return [{ functionResponse: { name: "ask_agent", response: { text } } }];
+          },
+        },
+      ],
+    },
+  });
+
+  const [nested, outer] = await finishedSpans(spans, 2);
+  expect(nested!.name).toBe("chat nested");
+  expect(nested!.attributes["gen_ai.usage.input_tokens"]).toBe(100);
+  expect(outer!.name).toBe("chat outer");
+  expect(outer!.attributes["gen_ai.usage.input_tokens"]).toBe(20);
+  expect(outer!.attributes["gen_ai.usage.total_tokens"]).toBe(20);
+  expect(outer!.attributes["google_genai.usage.tool_use_prompt_tokens"]).toBe(20);
+});
+
 test("built-in tools map every SDK marker to tool definitions", async () => {
   const spans = setupSpans();
 
@@ -768,8 +821,12 @@ test("streaming aggregates chunks, preserves passthrough, and records time to fi
   ]);
 });
 
-test("streaming automatic function calls keep tool turns out of final output", async () => {
-  const spans = setupSpans();
+test.each([
+  { captureInput: true, captureOutput: true },
+  { captureInput: false, captureOutput: true },
+  { captureInput: false, captureOutput: false },
+])("streaming automatic function calls keep tool turns out of final output %j", async (capture) => {
+  const spans = setupSpans(capture);
   const requestContents = [{ role: "user", parts: [{ text: "Weather?" }] }];
 
   const expectedInput = [
@@ -794,7 +851,12 @@ test("streaming automatic function calls keep tool turns out of final output", a
         },
       },
     ],
-    usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 2, totalTokenCount: 12 },
+    usageMetadata: {
+      promptTokenCount: 10,
+      candidatesTokenCount: 2,
+      totalTokenCount: 12,
+      toolUsePromptTokenCount: 2,
+    },
   };
 
   const functionResponseChunk = {
@@ -816,10 +878,19 @@ test("streaming automatic function calls keep tool turns out of final output", a
         finishReason: "STOP",
       },
     ],
-    usageMetadata: { promptTokenCount: 4, candidatesTokenCount: 3, totalTokenCount: 7 },
+    usageMetadata: {
+      promptTokenCount: 4,
+      candidatesTokenCount: 3,
+      totalTokenCount: 7,
+      toolUsePromptTokenCount: 3,
+    },
   };
 
-  const fake = createFakeFetch(sseResponse([functionCallChunk, functionResponseChunk, finalChunk]));
+  const usageChunk = { responseId: "afc_2", usageMetadata: finalChunk.usageMetadata };
+
+  const fake = createFakeFetch(
+    sseResponse([functionCallChunk, functionResponseChunk, usageChunk, finalChunk]),
+  );
   vi.stubGlobal("fetch", fake.fetch);
   const client = clientWith();
 
@@ -833,15 +904,23 @@ test("streaming automatic function calls keep tool turns out of final output", a
 
   const span = await exportedSpan(spans);
   expect(requestContents).toEqual([{ role: "user", parts: [{ text: "Weather?" }] }]);
-  expect(messagesAttr(span, "gen_ai.input.messages")).toEqual(expectedInput);
-  expect(messagesAttr(span, "gen_ai.output.messages")).toEqual([
-    { role: "model", parts: [{ text: "Sunny." }] },
-  ]);
+
+  if (capture.captureInput)
+    expect(messagesAttr(span, "gen_ai.input.messages")).toEqual(expectedInput);
+  else expect(span.attributes["gen_ai.input.messages"]).toBeUndefined();
+
+  if (capture.captureOutput)
+    expect(messagesAttr(span, "gen_ai.output.messages")).toEqual([
+      { role: "model", parts: [{ text: "Sunny." }] },
+    ]);
+  else expect(span.attributes["gen_ai.output.messages"]).toBeUndefined();
+
   expect(span.attributes["google_genai.automatic_function_calling"]).toBe(true);
   expect(span.attributes["gen_ai.response.id"]).toBe("afc_2");
   expect(span.attributes["gen_ai.usage.input_tokens"]).toBe(14);
   expect(span.attributes["gen_ai.usage.output_tokens"]).toBe(5);
   expect(span.attributes["gen_ai.usage.total_tokens"]).toBe(19);
+  expect(span.attributes["google_genai.usage.tool_use_prompt_tokens"]).toBe(5);
 });
 
 test("streaming AFC input does not consume the resumed output budget", async () => {
@@ -3584,7 +3663,7 @@ test.each(["get", "getVideosOperation"] as const)(
   },
 );
 
-test("content telemetry strips binary media from unary, streaming, and AFC history", async () => {
+test("content telemetry strips binary media from unary, streaming, embedding, and AFC history", async () => {
   const spans = setupSpans();
   const binary = "binary-secret";
 
@@ -3618,6 +3697,9 @@ test("content telemetry strips binary media from unary, streaming, and AFC histo
           candidates: [{ content }],
           automaticFunctionCallingHistory: [{ role: "user", parts: content.parts }],
         };
+      },
+      embedContent(_params: unknown) {
+        return { embeddings: [] };
       },
     },
   });
@@ -3654,7 +3736,9 @@ test("content telemetry strips binary media from unary, streaming, and AFC histo
   for await (const _chunk of stream) {
   }
 
-  const exported = await finishedSpans(spans, 2);
+  unary.models.embedContent({ contents: [content] });
+
+  const exported = await finishedSpans(spans, 3);
 
   for (const span of exported) {
     const serialized = JSON.stringify(span.attributes);
@@ -3927,6 +4011,34 @@ test.each([true, false])(
       const captured = String(span.attributes["gen_ai.input.messages"]);
       expect(captured).toContain("gs://bucket/kept.png");
       expect(captured).not.toContain("SECRET");
+    }
+  },
+);
+
+test.each([true, false])(
+  "embedContent withholds input cut to the retention bound from a mask (masked: %s)",
+  async (masked) => {
+    const spy = maskSpy();
+    const spans = setupSpans(masked ? { mask: spy.mask } : {});
+
+    const client = wrapGoogleGenAI({
+      models: {
+        embedContent(_params: unknown) {
+          return { embeddings: [] };
+        },
+      },
+    });
+
+    client.models.embedContent({ model: "gemini", contents: ["kept", CUT_CAPTURE_SECRET] });
+
+    const span = await exportedSpan(spans);
+    expect(span.attributes["telemetry.dev.capture.truncated"]).toBe(true);
+
+    if (masked) {
+      expect(spy.keys).not.toContain("gen_ai.input.messages");
+      expect(span.attributes["gen_ai.input.messages"]).toBeUndefined();
+    } else {
+      expect(messagesAttr(span, "gen_ai.input.messages")).toEqual(["kept"]);
     }
   },
 );

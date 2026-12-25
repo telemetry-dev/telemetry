@@ -64,7 +64,7 @@ interface AfcUsage {
   reportError: (cause: unknown) => void;
 }
 
-const afcUsageStore = AlsCtor ? new AlsCtor<AfcUsage>() : undefined;
+const afcUsageStore = AlsCtor ? new AlsCtor<AfcUsage | undefined>() : undefined;
 
 type WrappedFunction = ((...args: unknown[]) => unknown) & {
   [WRAPPED]?: true;
@@ -726,11 +726,19 @@ function embedRequestFields(params: UnknownRecord): RequestMapping {
     attributes["google_genai.request.output_dimensionality"] = outputDimensionality;
   }
 
-  const fields: RequestMapping["fields"] = { type: "embedding", model, input: params.contents };
+  const input = captureEnabled("input") ? boundedTelemetryCapture(params.contents) : undefined;
+
+  if (input?.truncated) attributes["telemetry.dev.capture.truncated"] = true;
+
+  const fields: RequestMapping["fields"] = { type: "embedding", model, input: input?.value };
 
   if (Object.keys(attributes).length > 0) fields.attributes = attributes;
 
-  return { name: `embeddings ${model ?? "unknown"}`, fields };
+  return {
+    name: `embeddings ${model ?? "unknown"}`,
+    fields,
+    cut: input?.truncated ? ["input"] : undefined,
+  };
 }
 
 function embedResponseFields(response: unknown): SpanFields {
@@ -1202,10 +1210,11 @@ function wrapUnary(
     };
 
     try {
-      const result =
-        usageStore && internalUsage
-          ? usageStore.run(internalUsage, () => original.call(this, ...args))
-          : original.call(this, ...args);
+      // Also run without internalUsage, so the tokens of a call that an AFC tool makes stay off the
+      // outer span.
+      const result = usageStore
+        ? usageStore.run(internalUsage, () => original.call(this, ...args))
+        : original.call(this, ...args);
 
       if (isThenable(result)) {
         return result.then(
@@ -1347,6 +1356,7 @@ class StreamAggregator {
   private candidates = new Map<number, CandidateAggregate>();
   private usage?: SpanFields["usage"];
   private committedUsage?: SpanFields["usage"];
+  private committedToolUseTokens = 0;
   private attributes: Record<string, AttributeValue> = {};
   private priorOutput: unknown[] = [];
   private afcHistory?: unknown[];
@@ -1439,8 +1449,6 @@ class StreamAggregator {
   }
 
   private ensureAfcHistory(): unknown[] {
-    this.automaticFunctionCalling = true;
-
     if (!captureEnabled("input")) return [];
 
     if (!this.afcHistory) {
@@ -1516,6 +1524,8 @@ class StreamAggregator {
     } else if (output.length > 0) this.priorOutput.push(...output);
 
     this.committedUsage = sumUsage(this.committedUsage, this.usage);
+    this.committedToolUseTokens =
+      readNumber(this.attributes["google_genai.usage.tool_use_prompt_tokens"]) ?? 0;
     this.candidates.clear();
     this.usage = undefined;
   }
@@ -1584,13 +1594,14 @@ class StreamAggregator {
 
     for (const candidate of candidates) {
       const candidateRecord = asRecord(candidate) ?? {};
-      const content = capturesContent ? asRecord(candidateRecord.content) : undefined;
+      const content = asRecord(candidateRecord.content);
 
       if (content && hasFunctionResponse(content)) {
+        this.automaticFunctionCalling = true;
         let capture: ReturnType<typeof boundedTelemetryCapture> | undefined;
 
         try {
-          capture = boundedTelemetryCapture(copyContent(content));
+          if (captureEnabled("input")) capture = boundedTelemetryCapture(copyContent(content));
         } catch (cause) {
           this.loseAfcHistory(cause);
         }
@@ -1601,7 +1612,7 @@ class StreamAggregator {
         const appended =
           capturedContent !== undefined && this.appendAfcHistory(copyContent(capturedContent));
 
-        if (capture?.truncated && captureEnabled("input")) {
+        if (capture?.truncated) {
           this.afcCaptureTruncated = true;
 
           if (appended) this.afcInputIncomplete = true;
@@ -1634,7 +1645,7 @@ class StreamAggregator {
         this.candidates.set(index, state);
       }
 
-      if (content) {
+      if (capturesContent && content) {
         const roleCapture = boundedTelemetryCaptureDetails(content.role);
 
         if (roleCapture.truncated) this.outputCaptureTruncated = true;
@@ -1681,7 +1692,8 @@ class StreamAggregator {
       const toolUseTokens = toolUsePromptTokens(record);
 
       if (toolUseTokens !== undefined)
-        this.attributes["google_genai.usage.tool_use_prompt_tokens"] = toolUseTokens;
+        this.attributes["google_genai.usage.tool_use_prompt_tokens"] =
+          this.committedToolUseTokens + toolUseTokens;
     } catch (cause) {
       // Only the chunk's usage is lost; the output is whole.
       this.reportError(cause);
