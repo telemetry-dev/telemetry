@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import json
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncGenerator, AsyncIterator, Generator, Iterator
 from types import SimpleNamespace
 
 import pytest
@@ -9,7 +10,7 @@ from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.trace import StatusCode
 
 from telemetry_dev import observe
-from tests.conftest import span_context
+from tests.conftest import MakeClient, span_context
 
 
 def only_span(env: SimpleNamespace) -> ReadableSpan:
@@ -149,6 +150,26 @@ def test_sync_generator_error(memory: SimpleNamespace) -> None:
     assert only_span(memory).status.status_code == StatusCode.ERROR
 
 
+@pytest.mark.parametrize("enabled", [True, False])
+def test_sync_generator_return_value(make: MakeClient, enabled: bool) -> None:
+    env = make(enabled=enabled)
+
+    @observe
+    def answer() -> Generator[int, None, str]:
+        yield 1
+        return "answer"
+
+    returned: list[str] = []
+
+    def caller() -> Iterator[int]:
+        returned.append((yield from answer()))
+
+    assert list(caller()) == [1]
+    assert returned == ["answer"]
+    outputs = [attrs(s)["gen_ai.output.messages"] for s in env.span_exporter.get_finished_spans()]
+    assert outputs == (["answer"] if enabled else [])
+
+
 async def test_async_generator(memory: SimpleNamespace) -> None:
     @observe
     async def stream(n: int) -> AsyncIterator[int]:
@@ -158,6 +179,35 @@ async def test_async_generator(memory: SimpleNamespace) -> None:
     assert [i async for i in stream(2)] == [0, 1]
     a = attrs(only_span(memory))
     assert json.loads(str(a["gen_ai.input.messages"])) == {"n": 2}
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_async_generator_gets_sent_values_and_thrown_errors_and_closes_in_aclose(
+    make: MakeClient, enabled: bool
+) -> None:
+    env = make(enabled=enabled)
+    events: list[str] = []
+
+    @observe
+    async def chat() -> AsyncGenerator[str, str]:
+        try:
+            events.append((yield "ready"))
+            try:
+                yield "waiting"
+            except KeyError as exc:
+                yield f"caught {exc.args[0]}"
+        finally:
+            await asyncio.sleep(0)
+            events.append("closed")
+
+    gen = chat()
+    assert await gen.__anext__() == "ready"
+    assert await gen.asend("hello") == "waiting"
+    assert await gen.athrow(KeyError("key")) == "caught key"
+    await gen.aclose()
+    assert events == ["hello", "closed"]
+    statuses = [span.status.status_code for span in env.span_exporter.get_finished_spans()]
+    assert statuses == ([StatusCode.UNSET] if enabled else [])
 
 
 def test_uninitialized_calls_through() -> None:
