@@ -737,6 +737,67 @@ test.each([
   check(errors[0]);
 });
 
+test("failed exports of several generations are one report until an export reaches the ingest", async () => {
+  const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+  const errors: unknown[] = [];
+  let status = 401;
+
+  const integ = telemetryDev({
+    apiKey: "td_live_series",
+    environment: "test",
+    serviceName: "series",
+    fetch: async () => new Response(null, { status }),
+    onError: (e) => errors.push(e),
+  });
+
+  const generate = async () => {
+    integ.onStart?.({ model, prompt: "hi" });
+    integ.onStepStart?.({ stepNumber: 0, model });
+    integ.onStepFinish?.({
+      stepNumber: 0,
+      model,
+      text: "ok",
+      finishReason: "stop",
+      response: { id: "r", modelId: "gpt-4o" },
+      usage: { inputTokens: 1, outputTokens: 1 },
+    });
+    await integ.onFinish?.({ text: "ok", finishReason: "stop" });
+  };
+
+  // The span export and the metric export of each generation fail.
+  await generate();
+  await generate();
+  expect(errors.map(String)).toEqual(["IngestError: telemetry.dev trace ingest failed: 401"]);
+  expect(logged).toHaveBeenCalledTimes(1);
+
+  status = 200;
+  await generate();
+  status = 401;
+  await generate();
+  expect(errors).toHaveLength(2);
+  expect(logged).toHaveBeenCalledTimes(2);
+  logged.mockRestore();
+});
+
+test("a span over the export size limit is reported to onError", async () => {
+  const errors: unknown[] = [];
+
+  const integ = telemetryDev({
+    apiKey: "td_live_oversized",
+    environment: "test",
+    serviceName: "oversized",
+    fetch: async () => new Response(null, { status: 200 }),
+    onError: (e) => errors.push(e),
+  });
+
+  integ.onStart?.({ model, prompt: "p".repeat(17_000_000) });
+  await integ.onFinish?.({ text: "ok", finishReason: "stop" });
+
+  expect(errors.map(String)).toEqual([
+    "Error: telemetry.dev: trace record exceeds max export size; its longest values were truncated",
+  ]);
+}, 30_000);
+
 test("step metrics attribute tokens and duration to each step's own model, not the root", async () => {
   const { metrics, overrides } = makeCapture();
 

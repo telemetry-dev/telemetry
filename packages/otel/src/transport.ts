@@ -24,9 +24,9 @@ export interface Transport {
   onError?: (error: Error) => void;
   exportTimeoutMillis?: number;
   /**
-   * Failure state shared by the exporters of one SDK client or `TelemetrySpanProcessor`, so that
-   * an outage that stops traces, logs, and metrics is one report. Without it, each exporter keeps
-   * its own state.
+   * Failure state shared by the exporters of one SDK client, `TelemetrySpanProcessor`, or
+   * generation emitter, so that an outage that stops traces, logs, and metrics is one report.
+   * Without it, each exporter keeps its own state.
    */
   failures?: ExportFailures;
   /**
