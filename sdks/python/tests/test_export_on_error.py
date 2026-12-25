@@ -661,6 +661,27 @@ def test_shutdown_reports_a_failed_final_export_of_an_exporter_override(
     ]
 
 
+def test_a_span_exporter_that_fails_to_shut_down_does_not_lose_the_queued_logs_and_metrics() -> (
+    None
+):
+    class BadShutdown(FakeSpanExporter):
+        def shutdown(self) -> None:
+            raise RuntimeError("shutdown failed")
+
+    with otlp_capture_server() as ingest:
+        telemetry_dev.init(
+            api_key="td_live_test",
+            base_url=ingest.url,
+            log_level="silent",
+            disable_atexit=True,
+            span_exporter=BadShutdown(SpanExportResult.SUCCESS),
+        )
+        telemetry_dev.start_span("chat", type="generation").end()
+        telemetry_dev.log("queued")
+        telemetry_dev.shutdown()
+        assert {request.path for request in ingest.requests} == {"/v1/logs", "/v1/metrics"}
+
+
 def test_a_flush_reports_a_failure_of_an_override_next_to_a_refusal_of_the_ingest() -> None:
     errors: list[BaseException] = []
     with otlp_capture_server() as ingest:

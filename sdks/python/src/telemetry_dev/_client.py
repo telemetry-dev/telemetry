@@ -421,16 +421,19 @@ class Client:
             self._shut_down_providers(timeout_s)
 
     def _shut_down_providers(self, timeout_s: float) -> None:
-        timeout_millis = int(timeout_s * 1000)
-        try:
-            if self._tracer_provider is not None:
-                self._tracer_provider.shutdown()
-            if self._logger_provider is not None:
-                self._logger_provider.shutdown()
-            if self._meter_provider is not None:
-                self._meter_provider.shutdown(timeout_millis=timeout_millis)
-        except BaseException as exc:
-            self.report("shutdown failed", exc)
+        meter = self._meter_provider
+        shutdowns: list[Callable[[], None]] = [
+            provider.shutdown
+            for provider in (self._tracer_provider, self._logger_provider)
+            if provider is not None
+        ]
+        if meter is not None:
+            shutdowns.append(lambda: meter.shutdown(timeout_millis=int(timeout_s * 1000)))
+        for shut_down in shutdowns:
+            try:
+                shut_down()
+            except Exception as exc:
+                self.report("shutdown failed", exc)
         failed_override = self._take_override_failure()
         if failed_override is not None:
             self.report("exporter override failed", failed_override)
