@@ -6,7 +6,16 @@ import threading
 import time
 import types
 import weakref
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
+from copy import copy
 from functools import partial, wraps
 from io import StringIO
 from typing import Any, Literal, TypeVar, cast
@@ -14,6 +23,7 @@ from urllib.parse import urlsplit
 
 import openai
 import telemetry_dev
+from openai._legacy_response import LegacyAPIResponse
 from openai.resources.audio.speech import AsyncSpeech, Speech
 from openai.resources.audio.transcriptions import AsyncTranscriptions, Transcriptions
 from openai.resources.audio.translations import AsyncTranslations, Translations
@@ -230,8 +240,12 @@ def _bounded_responses_capture(
                 source = cast(Mapping[Any, Any], item)
             else:
                 attributes = getattr(item, "__dict__", None)
+                # pydantic stores the fields that a model does not declare apart from the others.
+                extras = _stored_namespace(item, "__pydantic_extra__") or {}
                 source = (
-                    cast(Mapping[Any, Any], attributes) if isinstance(attributes, Mapping) else None
+                    {**cast(Mapping[Any, Any], attributes), **extras}
+                    if isinstance(attributes, Mapping)
+                    else None
                 )
             if source is not None:
                 reserve(_BASE_ITEM_BYTES)
@@ -659,7 +673,8 @@ def _media_response(response: Any) -> dict[str, Any]:
 def _text_media_response(response: Any, *, capture_output: bool = False) -> dict[str, Any]:
     fields = _media_response(response)
     if capture_output:
-        text = _string(_field(response, "text"))
+        # The text, srt and vtt formats give the transcript as a plain string.
+        text = response if isinstance(response, str) else _string(_field(response, "text"))
         if text is not None:
             fields["output"] = text
     return _text_media_usage(response, fields)
@@ -1723,6 +1738,17 @@ def _end_mapped_response(
     mapper: ResponseMapper,
     response: Any,
 ) -> None:
+    if isinstance(response, openai.APIResponse | openai.AsyncAPIResponse):
+        # with_streaming_response: the app reads the body itself, after this call.
+        end()
+        return
+    if isinstance(response, LegacyAPIResponse):
+        try:
+            response = cast(Any, response).parse()
+        except Exception as exc:
+            # The app gets the same error from its own parse().
+            end(error=exc)
+            return
     try:
         if mapper is _text_media_response:
             capture_output, _ = _chat_span_capture_policy(handle)
@@ -1789,7 +1815,7 @@ class _InstrumentedStream:
                     continue
                 yield chunk
         finally:
-            self.close()
+            self._finish()
 
     def __iter__(self) -> Iterator[Any]:
         return self._iterate()
@@ -1953,7 +1979,7 @@ class _InstrumentedAsyncStream:
                     continue
                 yield chunk
         finally:
-            await self.close()
+            self._finish()
 
     def __aiter__(self) -> AsyncIterator[Any]:
         return self._aiterate()
@@ -2131,7 +2157,7 @@ class _InstrumentedResponsesStream:
                         self._end(**self._partial, error=failure)
                 yield event
         finally:
-            self.close()
+            self._finish()
 
     def __iter__(self) -> Iterator[Any]:
         return self._iterate()
@@ -2301,7 +2327,7 @@ class _InstrumentedAsyncResponsesStream:
                         self._end(**self._partial, error=failure)
                 yield event
         finally:
-            await self.close()
+            self._finish()
 
     def __aiter__(self) -> AsyncIterator[Any]:
         return self._aiterate()
@@ -2785,6 +2811,25 @@ class _InstrumentedAsyncMediaStream:
         return getattr(self._inner, name)
 
 
+# The parameters that the SDK reads from any iterable, by operation.
+_ITERABLE_PARAMS = {
+    "chat": ("messages", "tools"),
+    "responses": ("tools",),
+    "embeddings": ("input",),
+}
+
+
+def _list_iterables(kwargs: Mapping[str, Any], operation: str) -> dict[str, Any]:
+    """Read a one-time iterable, such as a generator, into a list, because both the span and the
+    request need its items."""
+    listed = dict(kwargs)
+    for key in _ITERABLE_PARAMS.get(operation, ()):
+        value = listed.get(key)
+        if isinstance(value, Iterable) and not isinstance(value, Sequence | Mapping):
+            listed[key] = list(cast(Iterable[Any], value))
+    return listed
+
+
 def _inject_chat_usage(kwargs: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
     current = dict(kwargs)
     stream_options = current.get("stream_options")
@@ -2796,6 +2841,35 @@ def _inject_chat_usage(kwargs: Mapping[str, Any]) -> tuple[dict[str, Any], bool]
     options["include_usage"] = True
     current["stream_options"] = options
     return current, True
+
+
+def _trace_stream(result: Any, trace: Callable[[Any], Any]) -> Any:
+    """Trace the stream of a call. With ``with_raw_response`` or ``with_streaming_response`` the
+    app gets it from the ``parse()`` of the response that the call returns."""
+    if not isinstance(result, LegacyAPIResponse | openai.APIResponse):
+        return trace(result)
+    # A copy, because a closure over the response itself would add a reference cycle.
+    untraced = copy(cast(Any, result))
+    stream = trace(untraced.parse())
+
+    def parse(*, to: Any = None) -> Any:
+        return stream if to is None else untraced.parse(to=to)
+
+    vars(result).update(parse=parse, close=stream.close)
+    return cast(Any, result)
+
+
+async def _trace_async_stream(result: Any, trace: Callable[[Any], Any]) -> Any:
+    if not isinstance(result, openai.AsyncAPIResponse):
+        return _trace_stream(result, trace)
+    untraced = copy(cast(Any, result))
+    stream = trace(await untraced.parse())
+
+    async def parse(*, to: Any = None) -> Any:
+        return stream if to is None else await untraced.parse(to=to)
+
+    vars(result).update(parse=parse, close=stream.close)
+    return cast(Any, result)
 
 
 def _start_span(
@@ -2817,7 +2891,7 @@ def _wrap_sync(
     @wraps(original)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
         resource = args[0] if args else None
-        call_kwargs: dict[str, Any] = dict(kwargs)
+        call_kwargs = _list_iterables(kwargs, operation)
         streaming = call_kwargs.get("stream") is True
         injected = False
         if operation == "chat" and streaming and inject_usage:
@@ -2829,11 +2903,17 @@ def _wrap_sync(
             end(error=exc)
             raise
         if streaming and operation == "chat":
-            return _InstrumentedStream(result, handle, injected, started_at)
+            return _trace_stream(
+                result, lambda stream: _InstrumentedStream(stream, handle, injected, started_at)
+            )
         if streaming and operation == "responses":
-            return _InstrumentedResponsesStream(result, handle, started_at)
+            return _trace_stream(
+                result, lambda stream: _InstrumentedResponsesStream(stream, handle, started_at)
+            )
         if streaming and operation == "media":
-            return _InstrumentedMediaStream(result, handle, response_mapper)
+            return _trace_stream(
+                result, lambda stream: _InstrumentedMediaStream(stream, handle, response_mapper)
+            )
         _end_mapped_response(handle, end, response_mapper, result)
         return result
 
@@ -2853,7 +2933,7 @@ def _wrap_async(
     @wraps(original)
     async def wrapper(*args: Any, **kwargs: Any) -> Any:
         resource = args[0] if args else None
-        call_kwargs: dict[str, Any] = dict(kwargs)
+        call_kwargs = _list_iterables(kwargs, operation)
         streaming = call_kwargs.get("stream") is True
         injected = False
         if operation == "chat" and streaming and inject_usage:
@@ -2865,11 +2945,20 @@ def _wrap_async(
             end(error=exc)
             raise
         if streaming and operation == "chat":
-            return _InstrumentedAsyncStream(result, handle, injected, started_at)
+            return await _trace_async_stream(
+                result,
+                lambda stream: _InstrumentedAsyncStream(stream, handle, injected, started_at),
+            )
         if streaming and operation == "responses":
-            return _InstrumentedAsyncResponsesStream(result, handle, started_at)
+            return await _trace_async_stream(
+                result,
+                lambda stream: _InstrumentedAsyncResponsesStream(stream, handle, started_at),
+            )
         if streaming and operation == "media":
-            return _InstrumentedAsyncMediaStream(result, handle, response_mapper)
+            return await _trace_async_stream(
+                result,
+                lambda stream: _InstrumentedAsyncMediaStream(stream, handle, response_mapper),
+            )
         _end_mapped_response(handle, end, response_mapper, result)
         return result
 
@@ -2978,7 +3067,9 @@ def _wrap_sync_retrieve(
         except BaseException as exc:
             end(error=exc)
             raise
-        return _InstrumentedResponsesStream(result, handle, started_at)
+        return _trace_stream(
+            result, lambda stream: _InstrumentedResponsesStream(stream, handle, started_at)
+        )
 
     setattr(wrapper, _WRAPPED_ATTR, True)
     setattr(wrapper, _ORIGINAL_ATTR, original)
@@ -3007,7 +3098,9 @@ def _wrap_async_retrieve(
         except BaseException as exc:
             end(error=exc)
             raise
-        return _InstrumentedAsyncResponsesStream(result, handle, started_at)
+        return await _trace_async_stream(
+            result, lambda stream: _InstrumentedAsyncResponsesStream(stream, handle, started_at)
+        )
 
     setattr(wrapper, _WRAPPED_ATTR, True)
     setattr(wrapper, _ORIGINAL_ATTR, original)

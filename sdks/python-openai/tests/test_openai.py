@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import gc
 import importlib
 import json
@@ -11,6 +12,7 @@ import tracemalloc
 import types
 from collections.abc import AsyncIterator, Callable, Coroutine, Iterator, Mapping, Sequence
 from io import StringIO
+from operator import attrgetter
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
@@ -20,6 +22,7 @@ import pytest
 import telemetry_dev
 from conftest import STREAM_LIMIT
 from openai import AsyncOpenAI, OpenAI
+from openai._legacy_response import LegacyAPIResponse
 from openai.resources.audio.speech import AsyncSpeech, Speech
 from openai.resources.audio.transcriptions import AsyncTranscriptions, Transcriptions
 from openai.resources.audio.translations import AsyncTranslations, Translations
@@ -720,6 +723,18 @@ async def test_streaming_transcription_records_terminal_text_and_usage(
     assert "telemetry.dev.capture.truncated" not in a
 
 
+@pytest.mark.parametrize("endpoint", ["transcriptions", "translations"])
+def test_a_plain_text_transcript_is_recorded(memory: SimpleNamespace, endpoint: str) -> None:
+    client = wrap_openai(sync_client(lambda _request: httpx.Response(200, text="hello world")))
+
+    transcript = getattr(client.audio, endpoint).create(
+        model="whisper-1", file=("audio.wav", b"audio"), response_format="text"
+    )
+
+    assert transcript == "hello world"
+    assert attrs(only_span(memory))["gen_ai.output.messages"] == "hello world"
+
+
 def test_unpaired_surrogate_does_not_replace_unary_result(memory: SimpleNamespace) -> None:
     text = "before\ud800after"
     client = wrap_openai(
@@ -1400,6 +1415,88 @@ def test_chat_completion_maps_native_messages_usage_finish_provider_and_sampling
     assert json.loads(str(a["gen_ai.output.messages"])) == [
         {"role": "assistant", "content": "Telemetry works."}
     ]
+
+
+def test_chat_completion_records_message_fields_the_sdk_does_not_declare(
+    memory: SimpleNamespace,
+) -> None:
+    message = {"role": "assistant", "content": "4", "reasoning_content": "2 + 2"}
+    image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+    completion = chat_completion(
+        choices=[{"index": 0, "message": {**message, "images": [image]}, "finish_reason": "stop"}]
+    )
+    client = wrap_openai(sync_client(lambda _request: json_response(completion)))
+
+    cast(Any, client.chat.completions.create)(model="deepseek-reasoner", messages=CHAT_MESSAGES)
+
+    a = attrs(only_span(memory))
+    assert json.loads(str(a["gen_ai.output.messages"])) == [
+        {**message, "images": [{"type": "image_url", "image_url": {}}]}
+    ]
+
+
+@pytest.mark.parametrize("async_mode", [False, True])
+async def test_messages_and_tools_from_a_generator_are_recorded_and_sent(
+    memory: SimpleNamespace, async_mode: bool
+) -> None:
+    requests: list[dict[str, Any]] = []
+    tools = [{"type": "function", "function": {"name": "lookup"}}]
+    params: dict[str, Any] = {
+        "messages": (message for message in CHAT_MESSAGES),
+        "tools": (tool for tool in tools),
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request_json(request))
+        return json_response(chat_completion())
+
+    if async_mode:
+
+        async def async_handler(request: httpx.Request) -> httpx.Response:
+            return handler(request)
+
+        client = wrap_openai(async_client(async_handler))
+        await cast(Any, client.chat.completions.create)(model="gpt-4o", **params)
+        await client.close()
+    else:
+        client = wrap_openai(sync_client(handler))
+        cast(Any, client.chat.completions.create)(model="gpt-4o", **params)
+
+    assert requests[0]["messages"] == CHAT_MESSAGES
+    assert requests[0]["tools"] == tools
+    a = attrs(only_span(memory))
+    assert json.loads(str(a["gen_ai.input.messages"])) == CHAT_MESSAGES
+    assert json.loads(str(a["gen_ai.tool.definitions"])) == [{"type": "function", "name": "lookup"}]
+
+
+@pytest.mark.parametrize(
+    ("resource", "param", "items", "attribute"),
+    [
+        (
+            "responses",
+            "tools",
+            [{"type": "function", "name": "lookup"}],
+            "gen_ai.tool.definitions",
+        ),
+        ("embeddings", "input", ["first", "second"], "gen_ai.input.messages"),
+    ],
+)
+def test_responses_tools_and_embeddings_input_from_a_generator_are_recorded_and_sent(
+    memory: SimpleNamespace, resource: str, param: str, items: list[Any], attribute: str
+) -> None:
+    requests: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request_json(request))
+        return json_response(
+            embeddings_payload() if resource == "embeddings" else response_payload()
+        )
+
+    client = wrap_openai(sync_client(handler))
+    getattr(client, resource).create(**{"model": "gpt-4o", param: (item for item in items)})
+
+    assert requests[0][param] == items
+    assert json.loads(str(attrs(only_span(memory))[attribute])) == items
 
 
 def test_chat_completion_records_the_body_values_the_sdk_sends(memory: SimpleNamespace) -> None:
@@ -2310,11 +2407,23 @@ def open_stream(kind: str, events: list[dict[str, Any]]) -> Any:
     )
 
 
+STREAM_CALLS: dict[str, tuple[str, str, dict[str, Any]]] = {
+    "chat": ("chat.completions", "create", {"model": "gpt-4o-mini", "messages": CHAT_MESSAGES}),
+    "responses": ("responses", "create", {"model": "gpt-4o", "input": "hi"}),
+    "retrieve": ("responses", "retrieve", {"response_id": "resp_123"}),
+    "transcription": (
+        "audio.transcriptions",
+        "create",
+        {"model": "gpt-4o-transcribe", "file": ("audio.wav", b"audio")},
+    ),
+}
+
+
 def kept_then_ending_events(kind: str) -> list[dict[str, Any]]:
     """Events whose first one keeps output and whose last one ends the span."""
     if kind == "chat":
         return chat_stream_events()
-    if kind == "responses":
+    if kind in ("responses", "retrieve"):
         return [
             {"type": "response.in_progress", "response": response_payload(text="Hello")},
             {"type": "response.completed", "response": response_payload(text="Hello world")},
@@ -4720,6 +4829,55 @@ def test_chat_stream_plain_for_break_ends_span_once(memory: SimpleNamespace) -> 
 
 
 @pytest.mark.parametrize("async_mode", [False, True])
+@pytest.mark.parametrize("kind", ["chat", "responses"])
+async def test_a_loop_that_breaks_ends_the_span_and_leaves_the_stream_open(
+    memory: SimpleNamespace, async_mode: bool, kind: str
+) -> None:
+    events = kept_then_ending_events(kind)
+    body = [f"data: {json.dumps(event)}\n\n".encode() for event in events]
+    headers = {"Content-Type": "text/event-stream"}
+    path, method, params = STREAM_CALLS[kind]
+    received: list[Any] = []
+
+    if async_mode:
+
+        async def async_body() -> AsyncIterator[bytes]:
+            for event in body:
+                yield event
+
+        async def handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, content=async_body(), headers=headers)
+
+        client = wrap_openai(async_client(handler))
+        stream = await attrgetter(f"{path}.{method}")(client)(**params, stream=True)
+        async for event in stream:
+            received.append(event)
+            break
+        while not memory.span_exporter.get_finished_spans():
+            await asyncio.sleep(0)
+        assert not stream.response.is_closed
+        async for event in stream:
+            received.append(event)
+        await client.close()
+    else:
+        client = wrap_openai(
+            sync_client(lambda _request: httpx.Response(200, content=iter(body), headers=headers))
+        )
+        stream = attrgetter(f"{path}.{method}")(client)(**params, stream=True)
+        for event in stream:
+            received.append(event)
+            break
+        assert len(memory.span_exporter.get_finished_spans()) == 1
+        assert not stream.response.is_closed
+        received.extend(stream)
+
+    assert len(received) == len(events)
+    a = attrs(only_span(memory))
+    assert "world" not in str(a["gen_ai.output.messages"])
+    assert a["telemetry.dev.capture.truncated"] is True
+
+
+@pytest.mark.parametrize("async_mode", [False, True])
 async def test_chat_stream_iteration_error_records_one_error_span(
     memory: SimpleNamespace, async_mode: bool
 ) -> None:
@@ -5040,6 +5198,130 @@ def test_wrap_openai_shadows_global_instrumentation_and_survives_uninstrument(
     assert second.choices[0].message.content == "Telemetry works."
     assert len(spans) == 2
     assert all(span.name == "chat gpt-4o-mini" for span in spans)
+
+
+@pytest.mark.parametrize("async_mode", [False, True])
+async def test_a_raw_response_call_records_the_parsed_response(
+    memory: SimpleNamespace, async_mode: bool
+) -> None:
+    if async_mode:
+
+        async def handler(_request: httpx.Request) -> httpx.Response:
+            return json_response(chat_completion())
+
+        client = wrap_openai(async_client(handler))
+        raw = await cast(Any, client.chat.completions.with_raw_response.create)(
+            model="gpt-4o", messages=CHAT_MESSAGES
+        )
+        await client.close()
+    else:
+        client = wrap_openai(sync_client(lambda _request: json_response(chat_completion())))
+        raw = cast(Any, client.chat.completions.with_raw_response.create)(
+            model="gpt-4o", messages=CHAT_MESSAGES
+        )
+
+    assert raw.parse().id == "chatcmpl_123"
+    a = attrs(only_span(memory))
+    assert a["gen_ai.response.model"] == "gpt-4o-2024-08-06"
+    assert a["gen_ai.usage.input_tokens"] == 11
+    assert json.loads(str(a["gen_ai.output.messages"])) == [
+        {"role": "assistant", "content": "Telemetry works."}
+    ]
+
+
+def test_a_raw_response_that_does_not_parse_records_the_error(make: Any) -> None:
+    errors: list[BaseException] = []
+    memory = make(on_error=errors.append)
+    message = {"role": "assistant", "content": '{"answer": "4'}
+    completion = chat_completion(
+        choices=[{"index": 0, "message": message, "finish_reason": "length"}]
+    )
+    client = wrap_openai(sync_client(lambda _request: json_response(completion)))
+
+    raw = cast(Any, client.chat.completions.with_raw_response.parse)(
+        model="gpt-4o", messages=CHAT_MESSAGES, response_format=ParsedAnswer
+    )
+
+    with pytest.raises(openai.LengthFinishReasonError):
+        raw.parse()
+    assert attrs(only_span(memory))["error.type"] == "LengthFinishReasonError"
+    assert errors == []
+
+
+@pytest.mark.parametrize("async_mode", [False, True])
+@pytest.mark.parametrize("kind", ["chat", "responses", "retrieve", "transcription"])
+async def test_a_raw_response_stream_is_recorded_from_its_parse(
+    memory: SimpleNamespace, async_mode: bool, kind: str
+) -> None:
+    events = kept_then_ending_events(kind)
+    path, method, params = STREAM_CALLS[kind]
+
+    if async_mode:
+
+        async def handler(_request: httpx.Request) -> httpx.Response:
+            return sse_response(events)
+
+        client = wrap_openai(async_client(handler))
+        create = attrgetter(f"{path}.with_raw_response.{method}")(client)
+        raw = await create(**params, stream=True)
+        received = [event async for event in raw.parse()]
+        await client.close()
+    else:
+        client = wrap_openai(sync_client(lambda _request: sse_response(events)))
+        create = attrgetter(f"{path}.with_raw_response.{method}")(client)
+        raw = create(**params, stream=True)
+        received = list(raw.parse())
+
+    assert type(raw) is LegacyAPIResponse
+    assert len(received) == len(events)
+    a = attrs(only_span(memory))
+    assert "Hello world" in str(a["gen_ai.output.messages"])
+    assert "telemetry.dev.capture.truncated" not in a
+
+
+@pytest.mark.parametrize("async_mode", [False, True])
+@pytest.mark.parametrize("kind", ["chat", "responses", "retrieve", "transcription"])
+async def test_leaving_a_streaming_response_block_ends_the_span_of_its_stream(
+    memory: SimpleNamespace, async_mode: bool, kind: str
+) -> None:
+    events = kept_then_ending_events(kind)
+    path, method, params = STREAM_CALLS[kind]
+
+    if async_mode:
+
+        async def handler(_request: httpx.Request) -> httpx.Response:
+            return sse_response(events)
+
+        client = wrap_openai(async_client(handler))
+        create = attrgetter(f"{path}.with_streaming_response.{method}")(client)
+        async with create(**params, stream=True) as response:
+            await (await response.parse()).__anext__()
+        assert type(response) is openai.AsyncAPIResponse
+        await client.close()
+    else:
+        client = wrap_openai(sync_client(lambda _request: sse_response(events)))
+        create = attrgetter(f"{path}.with_streaming_response.{method}")(client)
+        with create(**params, stream=True) as response:
+            next(response.parse())
+        assert type(response) is openai.APIResponse
+
+    assert response.is_closed
+    a = attrs(only_span(memory))
+    assert "Hello" in str(a["gen_ai.output.messages"])
+    assert a["telemetry.dev.capture.truncated"] is True
+
+
+def test_a_streaming_response_call_records_no_output_for_a_body_the_app_reads(
+    memory: SimpleNamespace,
+) -> None:
+    client = wrap_openai(sync_client(lambda _request: json_response(chat_completion())))
+
+    with cast(Any, client.chat.completions.with_streaming_response.create)(
+        model="gpt-4o", messages=CHAT_MESSAGES
+    ) as response:
+        assert response.parse().id == "chatcmpl_123"
+
+    assert "gen_ai.output.messages" not in attrs(only_span(memory))
 
 
 def test_chat_streaming_reconstructs_split_tool_call_arguments(memory: SimpleNamespace) -> None:

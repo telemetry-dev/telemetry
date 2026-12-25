@@ -105,7 +105,8 @@ OpenAI-compatible URLs on Groq, xAI, DeepSeek, Together, Fireworks, and Anthropi
 ## Limitations
 
 - `with_raw_response` and `with_streaming_response` snapshot bound methods on first access in the OpenAI Python SDK. Call `wrap_openai()` or `instrument_openai()` before accessing either helper if those methods need instrumentation.
-- Unconsumed streams end their spans only when the stream is exhausted, errors, or is closed.
+- A `with_streaming_response` call without `stream=True` records only the request, because the app reads the response body itself.
+- Unconsumed streams end their spans only when the stream is exhausted, errors, or is closed. A chat or Responses span also ends when a `for` loop over the stream breaks. The app can read the rest of the stream, but the span can miss it. As with the OpenAI SDK alone, the connection stays open until the app reads the rest or closes the stream.
 - Binary image and audio bodies are never captured, including binary fields nested in Responses API input and output. Speech download/streaming response spans cover request creation, not later byte consumption. Transcription stream spans remain open through stream consumption and record terminal or bounded partial transcript text and usage.
 - Realtime is not wrapped: OpenAI Python 2.x exposes an async WebSocket connection (`realtime.connect`), not an event emitter with a stable listener lifecycle, so an explicit event-emitter wrapper would be misleading.
 - Videos (`client.videos`) are not traced because OpenAI shut down the Videos API on 2026-09-24; video create and retrieve calls produce no spans. The TypeScript integration keeps its legacy video tracing for compatible endpoints.
