@@ -845,12 +845,19 @@ function createOtlpBatchSender<T extends ExportRecord>(
 
   return async (items) => {
     if (items.length === 0) return false;
-    const allowed = await capture.allows(() =>
-      timed(
-        (signal) => probeCapture(items[0], target, transport, capture, label, signal),
-        Math.min(PROBE_TIMEOUT_MS, timeoutMillis),
-      ),
-    );
+    const probeTimeoutMillis = Math.min(PROBE_TIMEOUT_MS, timeoutMillis);
+    // Each export limits its own wait: on Workers, a probe never settles when the request that
+    // sent it ends first.
+    const allowed = await timed(
+      () =>
+        capture.allows(() =>
+          timed(
+            (signal) => probeCapture(items[0], target, transport, capture, label, signal),
+            probeTimeoutMillis,
+          ),
+        ),
+      probeTimeoutMillis,
+    ).catch(() => false);
 
     return send(allowed ? items : items.map((item) => withoutContent(item)));
   };

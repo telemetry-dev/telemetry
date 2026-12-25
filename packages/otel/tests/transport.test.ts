@@ -1090,6 +1090,29 @@ describe("the project's capture answer", () => {
     expect(requests[1]!.text).toContain("secret-prompt");
   });
 
+  test("a probe that never settles leaves content out of the export that waits for it", async () => {
+    vi.useFakeTimers();
+
+    try {
+      const { requests, fetchImpl } = ingest([{ capture: "on" }]);
+      const capture = createCapturePolicy();
+      const exporter = createTraceExporter(target, { fetchImpl, capture });
+      // On Workers, the probe of a request that ended.
+      void capture.allows(() => new Promise(() => {}));
+
+      const waiting = exportSpans(exporter, [chatSpan()]);
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(await waiting).toBe(ExportResultCode.SUCCESS);
+      await exportSpans(exporter, [chatSpan()]);
+
+      expect(requests.map((request) => request.probe)).toEqual([false, false]);
+      expect(requests[0]!.text).not.toContain("secret-prompt");
+      expect(requests[1]!.text).toContain("secret-prompt");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   test("one probe serves the trace and log exporters of one policy", async () => {
     const { requests, fetchImpl } = ingest([{ capture: "on" }]);
     const capture = createCapturePolicy();
