@@ -14,6 +14,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
+from contextlib import suppress
 from functools import wraps
 from io import StringIO
 from typing import Any, TypeVar, cast
@@ -55,7 +56,8 @@ if hasattr(os, "register_at_fork") and "_install_fork_hook" not in globals():
 
 _T = TypeVar("_T")
 # Each call sets it, to None without AFC, so a call made inside an AFC tool does not add its usage
-# to the outer call.
+# to the outer call. A destroyed task closes its coroutine in another context, where reset() raises
+# ValueError, so the async calls ignore that error.
 _AFC_USAGE_STATE: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
     "telemetry_dev_google_genai_afc_usage_state", default=None
 )
@@ -1559,7 +1561,8 @@ class _ObservedAsyncStream:
                 self._end(**_clean_fields(self._fields()), error=exc)
             raise
         finally:
-            _AFC_USAGE_STATE.reset(token)
+            with suppress(ValueError):
+                _AFC_USAGE_STATE.reset(token)
         try:
             if _chunk_has_output(chunk):
                 self._handle.record_output_chunk(received_at * 1000)
@@ -1750,7 +1753,8 @@ def _wrap_async_generate(
             end(error=exc)
             raise
         finally:
-            _AFC_USAGE_STATE.reset(token)
+            with suppress(ValueError):
+                _AFC_USAGE_STATE.reset(token)
         metadata_content = _capture_metadata_content(handle)
         fields = _safe_fields(
             lambda response: _generate_response_fields(response, metadata_content),

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import contextvars
 import copy
 import gc
 import json
@@ -2799,14 +2800,36 @@ def test_wrap_shadows_global_instrumentation_and_survives_uninstrument(
     assert len(memory.span_exporter.get_finished_spans()) == 2
 
 
-def test_sync_stream_close_ends_partial_span(memory: SimpleNamespace) -> None:
+@pytest.mark.parametrize("async_mode", [False, True], ids=["sync", "async"])
+def test_stream_close_ends_partial_span_and_closes_sdk_stream(
+    memory: SimpleNamespace, async_mode: bool
+) -> None:
     client, _transport = client_with_transport([stream_chunks()])
     wrapped = wrap_google_genai(client)
-    stream = wrapped.models.generate_content_stream(model="gemini-2.5-flash", contents=USER_CONTENT)
-    iterator = iter(stream)
-    first = next(iterator)
-    assert first.text == "Hello"
-    stream.close()
+
+    if async_mode:
+        import asyncio
+
+        async def run() -> list[Any]:
+            stream = await wrapped.aio.models.generate_content_stream(
+                model="gemini-2.5-flash", contents=USER_CONTENT
+            )
+            iterator = aiter(stream)
+            assert (await anext(iterator)).text == "Hello"
+            await stream.aclose()
+            return [chunk async for chunk in stream]
+
+        rest = asyncio.run(run())
+    else:
+        stream = wrapped.models.generate_content_stream(
+            model="gemini-2.5-flash", contents=USER_CONTENT
+        )
+        iterator = iter(stream)
+        assert next(iterator).text == "Hello"
+        stream.close()
+        rest = list(stream)
+
+    assert rest == []
     assert json.loads(str(attrs(only_span(memory))["gen_ai.output.messages"])) == [
         {"role": "model", "parts": [{"text": "Hello"}]}
     ]
@@ -3157,6 +3180,31 @@ def test_a_call_inside_an_afc_tool_counts_only_on_its_own_span(
     inner, outer = memory.span_exporter.get_finished_spans()
     assert attrs(inner)["gen_ai.usage.input_tokens"] == 1000
     assert attrs(outer)["gen_ai.usage.input_tokens"] == 30
+
+
+@pytest.mark.parametrize("streamed", [False, True], ids=["unary", "streamed"])
+def test_async_call_can_close_in_another_context(memory: SimpleNamespace, streamed: bool) -> None:
+    import asyncio
+
+    async def wait(*_args: Any, **_kwargs: Any) -> None:
+        await asyncio.Event().wait()
+
+    client, _transport = client_with_transport([])
+    client._api_client.async_request = wait
+    client._api_client.async_request_streamed = wait
+    models = wrap_google_genai(client).aio.models
+    request: dict[str, Any] = {"model": "gemini-2.5-flash", "contents": USER_CONTENT}
+
+    async def run() -> None:
+        if streamed:
+            call = anext(await models.generate_content_stream(**request))
+        else:
+            call = models.generate_content(**request)
+        # The garbage collector closes the coroutine of a destroyed task like this.
+        contextvars.copy_context().run(call.send, None)
+        call.close()
+
+    asyncio.run(run())
 
 
 def test_stream_state_folds_usage_and_output_across_response_ids() -> None:
