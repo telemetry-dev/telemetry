@@ -1596,7 +1596,8 @@ class _InstrumentedStream:
                 self._update_first(update)
                 yield event
         finally:
-            self.close()
+            # A loop that breaks drops this generator, and the caller can still read the stream.
+            self.finish()
 
     def __iter__(self) -> Iterator[Any]:
         return self._iterate()
@@ -1687,7 +1688,8 @@ class _InstrumentedAsyncStream:
                 self._update_first(update)
                 yield event
         finally:
-            await self.close()
+            # A loop that breaks drops this generator, and the caller can still read the stream.
+            self.finish()
 
     def __aiter__(self) -> AsyncIterator[Any]:
         return self._aiterate()
