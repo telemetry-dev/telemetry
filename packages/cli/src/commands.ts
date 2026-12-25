@@ -37,6 +37,7 @@ import {
 } from "./terminal.ts";
 import { cachedLatestVersion } from "./update.ts";
 import type {
+  Finding,
   FindingPage,
   LogList,
   PayloadPage,
@@ -1591,10 +1592,15 @@ const KINDS = {
   alert: "alert",
   check: "check",
   reported_failure: "reported_failure",
+  run_failure: "run_failure",
   policy_break: "policy_break",
 } as const;
 
-const POSSIBLE_KINDS: readonly string[] = [KINDS.reported_failure, KINDS.policy_break];
+const POSSIBLE_KINDS: readonly string[] = [
+  KINDS.reported_failure,
+  KINDS.run_failure,
+  KINDS.policy_break,
+];
 
 /**
  * Lists the window's findings, newest first. An alert or a failed check in the window sets exit
@@ -1631,8 +1637,9 @@ export async function findingsCommand(context: Context) {
           );
         }
 
-        // A deployment from before possible issues refuses their kinds with its MCP SDK's own
-        // text and no error code, such as "…: kind: Expected \"alert\" | \"check\"".
+        // A deployment from before possible issues, or from before run_failure, refuses newer
+        // kinds with its MCP SDK's own text and no error code, such as
+        // "…: kind: Expected \"alert\" | \"check\"".
         if (
           error instanceof CliError &&
           error.code === "tool_error" &&
@@ -1650,17 +1657,21 @@ export async function findingsCommand(context: Context) {
       });
 
     const { counts } = result;
-    // A server from before possible issues counts none.
+    // Servers from before possible issues or run_failure omit those counts.
     const reported = counts.reported_failures ?? 0;
+    const runFailures = counts.run_failures ?? 0;
     const broken = counts.policy_breaks ?? 0;
-    const total = counts.alerts + counts.checks + reported + broken;
+    const possibleCount = reported + runFailures + broken;
+    const total = counts.alerts + counts.checks + possibleCount;
 
     const gating =
       kind === KINDS.reported_failure
         ? reported
-        : kind === KINDS.policy_break
-          ? broken
-          : counts.alerts + counts.checks;
+        : kind === KINDS.run_failure
+          ? runFailures
+          : kind === KINDS.policy_break
+            ? broken
+            : counts.alerts + counts.checks;
 
     if (gating > 0) process.exitCode = EXIT.findings;
 
@@ -1670,6 +1681,10 @@ export async function findingsCommand(context: Context) {
       `${formatInteger(n)} ${n === 1 ? one : many}`;
 
     const asked = (one: string) => kind === undefined || kind === one;
+    const hasPossibleCounts =
+      counts.reported_failures !== undefined ||
+      counts.run_failures !== undefined ||
+      counts.policy_breaks !== undefined;
 
     // The server counts 0 for the kinds that --kind leaves out, so only the asked kinds show. A
     // server from before possible issues sends no count of them, and 0 would claim it checked.
@@ -1678,9 +1693,10 @@ export async function findingsCommand(context: Context) {
         `${count(counts.alerts, "alert", "alerts")} (${formatInteger(counts.open_alerts)} open)`,
       asked(KINDS.check) && count(counts.checks, "failed check", "failed checks"),
       kind === undefined &&
-        counts.reported_failures !== undefined &&
-        `${count(reported + broken, "possible issue", "possible issues")}, judged by a model, which don't set exit code 3`,
+        hasPossibleCounts &&
+        `${count(possibleCount, "possible issue", "possible issues")}, judged by a model, which don't set exit code 3`,
       kind === KINDS.reported_failure && count(reported, "reported failure", "reported failures"),
+      kind === KINDS.run_failure && count(runFailures, "run failure", "run failures"),
       kind === KINDS.policy_break && count(broken, "policy break", "policy breaks"),
     ].filter((part) => part !== false);
 
@@ -1712,7 +1728,7 @@ export async function findingsCommand(context: Context) {
           text: oneLine(finding.status),
           paint: statusPaint(finding.status),
         },
-        oneLine(finding.summary ? `${finding.title}: ${finding.summary}` : finding.title),
+        oneLine(findingText(finding)),
       ]),
     ).split("\n");
 
@@ -1756,6 +1772,23 @@ export async function findingsCommand(context: Context) {
     );
   });
 }
+
+/**
+ * The text of one finding row. Multi-run `run_failure` findings carry their run count right after
+ * the title so narrow terminals do not truncate it off the end of the summary.
+ */
+const findingText = (finding: Finding) => {
+  const runs =
+    finding.kind === KINDS.run_failure &&
+    typeof finding.occurrences === "number" &&
+    Number.isInteger(finding.occurrences) &&
+    finding.occurrences > 1
+      ? ` (${formatInteger(finding.occurrences)} runs)`
+      : "";
+  const heading = `${finding.title}${runs}`;
+
+  return finding.summary ? `${heading}: ${finding.summary}` : heading;
+};
 
 /**
  * A finding's status: red while something is wrong, green once an alert resolved or a member
