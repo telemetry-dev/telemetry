@@ -20,6 +20,7 @@ from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
     ExportTraceServiceRequest,
 )
 from opentelemetry.proto.common.v1.common_pb2 import KeyValue
+from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter
 from opentelemetry.sdk.trace import SpanLimits, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -304,6 +305,24 @@ def test_no_posts_when_disabled() -> None:
         telemetry_dev.flush()
         telemetry_dev.shutdown()
         assert capture.requests == []
+
+
+def test_a_log_exporter_without_an_api_key_posts_no_spans() -> None:
+    logs = InMemoryLogRecordExporter()
+    with otlp_capture_server() as capture:
+        telemetry_dev.init(
+            base_url=capture.url,
+            log_exporter=logs,
+            log_level="silent",
+            disable_atexit=True,
+        )
+        with telemetry_dev.start_span("offline"):
+            telemetry_dev.log("offline")
+        assert telemetry_dev.flush() == telemetry_dev.FlushResult(ok=True)
+        assert capture.requests == []
+        assert capture.probes == []
+    (record,) = logs.get_finished_logs()
+    assert record.log_record.trace_id
 
 
 def test_a_lone_surrogate_in_a_name_or_a_message_does_not_lose_the_batch() -> None:

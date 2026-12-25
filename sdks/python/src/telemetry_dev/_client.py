@@ -51,6 +51,7 @@ from ._export import (
     DEFAULT_MAX_QUEUE_BYTES,
     ExportFailures,
     ExportQueueBudget,
+    NoOpSpanExporter,
     ObservedExporter,
     ReportingLogExporter,
     ReportingSpanExporter,
@@ -250,7 +251,9 @@ class Client:
 
         # One capture answer for the span and log exporters, so that one probe serves both.
         capture = CapturePolicy()
-        if span_exporter is None:
+        if span_exporter is None and config.api_key is None:
+            span_exporter = NoOpSpanExporter()
+        elif span_exporter is None:
             endpoint = f"{config.base_url}/v1/traces"
             session = otlp_session(capture)
             span_exporter = ReportingSpanExporter(

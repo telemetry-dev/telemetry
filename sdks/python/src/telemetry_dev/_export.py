@@ -958,6 +958,17 @@ class ReportingSpanExporter(SpanExporter):
         self._inner.shutdown()
 
 
+class NoOpSpanExporter(SpanExporter):
+    def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
+        return SpanExportResult.SUCCESS
+
+    def shutdown(self) -> None:
+        pass
+
+    def force_flush(self, timeout_millis: int = 30000) -> bool:
+        return True
+
+
 class ObservedExporter:
     """Wraps a span or log exporter that the application passed instead of this SDK's, so that a
     flush sees its failed exports: OpenTelemetry's processors drop the result of an export.

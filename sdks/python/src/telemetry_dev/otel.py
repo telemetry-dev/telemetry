@@ -7,7 +7,7 @@ opentelemetry-distro, ...) to ship its spans to telemetry.dev without calling
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 
 from opentelemetry.context import Context
 from opentelemetry.exporter.otlp.proto.http import Compression
@@ -19,7 +19,7 @@ from opentelemetry.sdk.metrics.export import (
 )
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor
-from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
+from opentelemetry.sdk.trace.export import SpanExporter
 
 from ._capture import DEFAULT_MAX_STREAM_BYTES
 from ._capture_policy import CapturePolicy, capture_probe
@@ -27,6 +27,7 @@ from ._config import SDK_VERSION, report_error, resolve_config, warn_missing_api
 from ._export import (
     DEFAULT_MAX_QUEUE_BYTES,
     ExportFailures,
+    NoOpSpanExporter,
     ReportingSpanExporter,
     after_export,
     otlp_session,
@@ -41,17 +42,6 @@ __all__ = ["ExportMode", "TelemetrySpanProcessor", "create_telemetry_span_export
 _EXPORTER_TIMEOUT_S = 10.0
 _BATCHED_METRIC_INTERVAL_MILLIS = 60_000
 _DORMANT_METRIC_INTERVAL_MILLIS = 2**31 - 1
-
-
-class _NoOpSpanExporter(SpanExporter):
-    def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
-        return SpanExportResult.SUCCESS
-
-    def shutdown(self) -> None:
-        pass
-
-    def force_flush(self, timeout_millis: int = 30000) -> bool:
-        return True
 
 
 def _otlp_span_exporter(
@@ -102,7 +92,7 @@ def create_telemetry_span_exporter(
     requests, and a span over the limit has its longest string attributes cut.
     """
     exporter = _otlp_span_exporter(api_key, base_url, timeout, ExportFailures(None))
-    return _NoOpSpanExporter() if exporter is None else exporter
+    return NoOpSpanExporter() if exporter is None else exporter
 
 
 class TelemetrySpanProcessor(SpanProcessor):
