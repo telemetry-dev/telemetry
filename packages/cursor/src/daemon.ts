@@ -28,6 +28,8 @@ interface JsonRecord {
 
 /** Exit after this long without events once every turn has settled. */
 const IDLE_MS = 15 * 60 * 1000;
+/** Exit after this long without events even with an open turn: its agent may have died. */
+const OPEN_TURN_IDLE_MS = 24 * 60 * 60 * 1000;
 /** Stop waiting for in-flight hook connections after this long when shutting down. */
 const DRAIN_MS = 2000;
 /** A lock older than this belongs to a crashed process and may be broken. */
@@ -141,21 +143,30 @@ export async function runDaemon(): Promise<void> {
     return;
   }
 
+  exitWhenIdle(server, telemetry, shutdown);
+
+  process.on("SIGTERM", shutdown);
+  process.on("SIGINT", shutdown);
+}
+
+/** Exported for tests; production wiring lives in runDaemon. */
+export function exitWhenIdle(
+  server: Server,
+  telemetry: CursorTelemetry,
+  shutdown: () => void,
+): void {
   let idleTimer: NodeJS.Timeout | undefined;
 
-  const touch = (): void => {
+  const wait = (idleMs: number): void => {
     clearTimeout(idleTimer);
     idleTimer = setTimeout(() => {
-      if (telemetry.open()) touch();
+      if (telemetry.open() && idleMs < OPEN_TURN_IDLE_MS) wait(idleMs + IDLE_MS);
       else shutdown();
     }, IDLE_MS);
   };
 
-  server.on("connection", touch);
-  touch();
-
-  process.on("SIGTERM", shutdown);
-  process.on("SIGINT", shutdown);
+  server.on("connection", () => wait(IDLE_MS));
+  wait(IDLE_MS);
 }
 
 async function stop(server: Server, telemetry: CursorTelemetry): Promise<void> {

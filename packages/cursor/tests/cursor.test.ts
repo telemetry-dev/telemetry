@@ -24,7 +24,7 @@ import { afterEach, describe, expect, expectTypeOf, onTestFinished, test, vi } f
 import { sessionSpanContext } from "../../otel/src/index.ts";
 
 import { fileConfig, resetForTesting, type TelemetryDevCursorOptions } from "../src/config.ts";
-import { listen, readPipeKey, tryLock, unlock } from "../src/daemon.ts";
+import { exitWhenIdle, listen, readPipeKey, tryLock, unlock } from "../src/daemon.ts";
 import { send } from "../src/hook.ts";
 import { runInstall, runUninstall } from "../src/install.ts";
 import { createCursorTelemetry, type CursorTelemetry } from "../src/telemetry.ts";
@@ -1473,6 +1473,35 @@ describe.skipIf(process.platform === "win32")("daemon socket protocol", () => {
       await telemetry.settle();
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("idle daemon", () => {
+  const minute = 60 * 1000;
+  const hour = 60 * minute;
+
+  test("shuts down after 15 idle minutes, or 24 idle hours while a turn is open", () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    onTestFinished(() => void vi.useRealTimers());
+    const { telemetry } = makeHarness();
+    const server = createServer();
+    const shutdown = vi.fn();
+    exitWhenIdle(server, telemetry, shutdown);
+
+    telemetry.handle(event("beforeSubmitPrompt", { prompt: "x" }));
+    server.emit("connection");
+    vi.advanceTimersByTime(23 * hour);
+    // Each event starts the wait again.
+    server.emit("connection");
+    vi.advanceTimersByTime(23 * hour);
+    expect(shutdown).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(hour);
+    expect(shutdown).toHaveBeenCalledTimes(1);
+
+    telemetry.handle(event("stop", { status: "completed" }));
+    server.emit("connection");
+    vi.advanceTimersByTime(15 * minute);
+    expect(shutdown).toHaveBeenCalledTimes(2);
   });
 });
 

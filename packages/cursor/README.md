@@ -52,7 +52,9 @@ parts:
   its first start.
 - `telemetry-dev-cursor daemon` — the first hook starts it on demand. It
   holds open spans across hook processes and exports batched OTLP. It stops
-  after 15 minutes without events.
+  after 15 minutes without events. If a turn is still open, for example because
+  the agent was killed, it waits for 24 hours without events, then exports the
+  turn as `incomplete` and stops.
 
 ## Configuration
 
