@@ -3003,15 +3003,25 @@ def test_streaming_afc_accumulates_usage_and_records_history(
             },
         }
     ]
+    # Usage is cumulative over the chunks of a turn.
     turn_two = [
+        {
+            "candidates": [
+                {"index": 0, "content": {"role": "model", "parts": [{"text": "It is sunny "}]}}
+            ],
+            "responseId": "afc_s2",
+            "usageMetadata": {
+                "promptTokenCount": 20,
+                "candidatesTokenCount": 4,
+                "totalTokenCount": 24,
+                "toolUsePromptTokenCount": 3,
+            },
+        },
         {
             "candidates": [
                 {
                     "index": 0,
-                    "content": {
-                        "role": "model",
-                        "parts": [{"text": "It is sunny in Paris."}],
-                    },
+                    "content": {"role": "model", "parts": [{"text": "in Paris."}]},
                     "finishReason": "STOP",
                 }
             ],
@@ -3022,7 +3032,7 @@ def test_streaming_afc_accumulates_usage_and_records_history(
                 "totalTokenCount": 30,
                 "toolUsePromptTokenCount": 3,
             },
-        }
+        },
     ]
     client, transport = client_with_transport([turn_one, turn_two])
     wrapped = wrap_google_genai(client)
@@ -3074,6 +3084,66 @@ def test_streaming_afc_accumulates_usage_and_records_history(
     assert json.loads(str(a["gen_ai.output.messages"])) == [
         {"role": "model", "parts": [{"text": "It is sunny in Paris."}]}
     ]
+
+
+@pytest.mark.parametrize("streamed", [False, True], ids=["unary", "streamed"])
+@pytest.mark.parametrize("async_mode", [False, True], ids=["sync", "async"])
+def test_a_call_inside_an_afc_tool_counts_only_on_its_own_span(
+    memory: SimpleNamespace, async_mode: bool, streamed: bool
+) -> None:
+    import asyncio
+
+    def payload(part: dict[str, Any], input_tokens: int) -> dict[str, Any]:
+        return {
+            "candidates": [{"content": {"role": "model", "parts": [part]}}],
+            "usageMetadata": {"promptTokenCount": input_tokens},
+        }
+
+    def ask(config: Any = None) -> None:
+        if streamed:
+            list(wrapped.models.generate_content_stream(**request, config=config))
+        else:
+            wrapped.models.generate_content(**request, config=config)
+
+    async def ask_async(config: Any = None) -> None:
+        if streamed:
+            async for _chunk in await wrapped.aio.models.generate_content_stream(
+                **request, config=config
+            ):
+                pass
+        else:
+            await wrapped.aio.models.generate_content(**request, config=config)
+
+    def ask_model(question: str) -> str:
+        """Ask the model."""
+        ask()
+        return "yes"
+
+    async def ask_model_async(question: str) -> str:
+        """Ask the model."""
+        await ask_async()
+        return "yes"
+
+    tool: Callable[..., Any] = ask_model_async if async_mode else ask_model
+    tool.__annotations__["question"] = str
+    call = {"functionCall": {"name": tool.__name__, "args": {"question": "Is it sunny?"}}}
+    turns = [
+        payload(call, 10),
+        payload({"text": "yes"}, 1000),
+        payload({"text": "It is sunny."}, 20),
+    ]
+    client, _transport = client_with_transport([[turn] for turn in turns] if streamed else turns)
+    wrapped = wrap_google_genai(client)
+    request: dict[str, Any] = {"model": "gemini-2.5-flash", "contents": USER_CONTENT}
+    config = types.GenerateContentConfig(tools=[tool])
+    if async_mode:
+        asyncio.run(ask_async(config))
+    else:
+        ask(config)
+
+    inner, outer = memory.span_exporter.get_finished_spans()
+    assert attrs(inner)["gen_ai.usage.input_tokens"] == 1000
+    assert attrs(outer)["gen_ai.usage.input_tokens"] == 30
 
 
 def test_stream_state_folds_usage_and_output_across_response_ids() -> None:

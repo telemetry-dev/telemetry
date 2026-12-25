@@ -54,6 +54,8 @@ if hasattr(os, "register_at_fork") and "_install_fork_hook" not in globals():
     os.register_at_fork(after_in_child=_reset_install_lock_in_child)
 
 _T = TypeVar("_T")
+# Each call sets it, to None without AFC, so a call made inside an AFC tool does not add its usage
+# to the outer call.
 _AFC_USAGE_STATE: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
     "telemetry_dev_google_genai_afc_usage_state", default=None
 )
@@ -202,7 +204,13 @@ def _afc_usage_state(config: Any) -> dict[str, Any] | None:
         return None
 
 
-def _record_afc_usage(response: Any) -> Any:
+def _earlier_afc_usage() -> dict[str, Any]:
+    return dict(_AFC_USAGE_STATE.get() or {})
+
+
+def _record_afc_usage(response: Any, earlier: Mapping[str, Any]) -> Any:
+    """Sets the call's usage to that of the ``earlier`` turns plus this response's. The chunks of
+    a streamed turn carry cumulative usage, so each one replaces the last."""
     state = _AFC_USAGE_STATE.get()
     if state is None:
         return response
@@ -211,15 +219,15 @@ def _record_afc_usage(response: Any) -> Any:
         usage = fields.get("usage")
         if isinstance(usage, dict):
             state["usage"] = _sum_usage(
-                cast(dict[str, int | float] | None, state.get("usage")), usage
+                cast(dict[str, int | float] | None, earlier.get("usage")), usage
             )
         attrs = fields.get("attributes")
         if isinstance(attrs, Mapping):
             tool_use = _number(attrs.get("google_genai.usage.tool_use_prompt_tokens"))
             if tool_use is not None:
-                state["tool_use_prompt_tokens"] = int(state.get("tool_use_prompt_tokens", 0)) + int(
-                    tool_use
-                )
+                state["tool_use_prompt_tokens"] = int(
+                    earlier.get("tool_use_prompt_tokens", 0)
+                ) + int(tool_use)
     except Exception as exc:
         # The turn's usage is lost, so the call's usage is undercounted; its output is not cut.
         report_error = state.get("report_error")
@@ -1440,11 +1448,7 @@ class _ObservedStream:
         return self._advance(pull)
 
     def _advance(self, pull: Callable[[], Any]) -> Any:
-        token = (
-            _AFC_USAGE_STATE.set(self._afc_usage_state)
-            if self._afc_usage_state is not None
-            else None
-        )
+        token = _AFC_USAGE_STATE.set(self._afc_usage_state)
         try:
             chunk = pull()
             received_at = time.perf_counter()
@@ -1457,8 +1461,7 @@ class _ObservedStream:
                 self._end(**_clean_fields(self._fields()), error=exc)
             raise
         finally:
-            if token is not None:
-                _AFC_USAGE_STATE.reset(token)
+            _AFC_USAGE_STATE.reset(token)
         try:
             if _chunk_has_output(chunk):
                 self._handle.record_output_chunk(received_at * 1000)
@@ -1541,11 +1544,7 @@ class _ObservedAsyncStream:
         return self._advance(pull)
 
     async def _advance(self, pull: Callable[[], Awaitable[Any]]) -> Any:
-        token = (
-            _AFC_USAGE_STATE.set(self._afc_usage_state)
-            if self._afc_usage_state is not None
-            else None
-        )
+        token = _AFC_USAGE_STATE.set(self._afc_usage_state)
         try:
             chunk = await pull()
             received_at = time.perf_counter()
@@ -1558,8 +1557,7 @@ class _ObservedAsyncStream:
                 self._end(**_clean_fields(self._fields()), error=exc)
             raise
         finally:
-            if token is not None:
-                _AFC_USAGE_STATE.reset(token)
+            _AFC_USAGE_STATE.reset(token)
         try:
             if _chunk_has_output(chunk):
                 self._handle.record_output_chunk(received_at * 1000)
@@ -1584,7 +1582,7 @@ def _wrap_sync_collect_generate(
 ) -> Callable[..., Any]:
     @wraps(original)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
-        return _record_afc_usage(original(*args, **kwargs))
+        return _record_afc_usage(original(*args, **kwargs), _earlier_afc_usage())
 
     setattr(wrapper, _WRAPPED_ATTR, True)
     setattr(wrapper, _ORIGINAL_ATTR, original)
@@ -1596,8 +1594,9 @@ def _wrap_sync_collect_stream(
 ) -> Callable[..., Any]:
     @wraps(original)
     def wrapper(*args: Any, **kwargs: Any) -> Iterator[Any]:
+        earlier = _earlier_afc_usage()
         for chunk in original(*args, **kwargs):
-            yield _record_afc_usage(chunk)
+            yield _record_afc_usage(chunk, earlier)
 
     setattr(wrapper, _WRAPPED_ATTR, True)
     setattr(wrapper, _ORIGINAL_ATTR, original)
@@ -1609,7 +1608,7 @@ def _wrap_async_collect_generate(
 ) -> Callable[..., Any]:
     @wraps(original)
     async def wrapper(*args: Any, **kwargs: Any) -> Any:
-        return _record_afc_usage(await original(*args, **kwargs))
+        return _record_afc_usage(await original(*args, **kwargs), _earlier_afc_usage())
 
     setattr(wrapper, _WRAPPED_ATTR, True)
     setattr(wrapper, _ORIGINAL_ATTR, original)
@@ -1624,8 +1623,9 @@ def _wrap_async_collect_stream(
         inner = await original(*args, **kwargs)
 
         async def observed() -> AsyncIterator[Any]:
+            earlier = _earlier_afc_usage()
             async for chunk in inner:
-                yield _record_afc_usage(chunk)
+                yield _record_afc_usage(chunk, earlier)
 
         return observed()
 
@@ -1651,15 +1651,14 @@ def _wrap_sync_generate(
         report_error = _stream_span_reporter(handle)
         if afc_state is not None:
             afc_state["report_error"] = report_error
-        token = _AFC_USAGE_STATE.set(afc_state) if afc_state is not None else None
+        token = _AFC_USAGE_STATE.set(afc_state)
         try:
             result = original(*args, **kwargs)
         except BaseException as exc:
             end(error=exc)
             raise
         finally:
-            if token is not None:
-                _AFC_USAGE_STATE.reset(token)
+            _AFC_USAGE_STATE.reset(token)
         metadata_content = _capture_metadata_content(handle)
         fields = _safe_fields(
             lambda response: _generate_response_fields(response, metadata_content),
@@ -1742,15 +1741,14 @@ def _wrap_async_generate(
         report_error = _stream_span_reporter(handle)
         if afc_state is not None:
             afc_state["report_error"] = report_error
-        token = _AFC_USAGE_STATE.set(afc_state) if afc_state is not None else None
+        token = _AFC_USAGE_STATE.set(afc_state)
         try:
             result = await original(*args, **kwargs)
         except BaseException as exc:
             end(error=exc)
             raise
         finally:
-            if token is not None:
-                _AFC_USAGE_STATE.reset(token)
+            _AFC_USAGE_STATE.reset(token)
         metadata_content = _capture_metadata_content(handle)
         fields = _safe_fields(
             lambda response: _generate_response_fields(response, metadata_content),
