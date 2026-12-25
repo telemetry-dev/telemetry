@@ -925,7 +925,7 @@ function checkResult(result: ExperimentResult, runsPerItem: number): void {
   if (result.status !== "completed") {
     throw new ExperimentError(
       "experiment_failed",
-      `The experiment ${result.name} ${result.status}${result.error ? `: ${result.error}` : ""}. ${result.url}`,
+      `The experiment ${result.name} ${failedText(result)}. ${result.url}`,
       undefined,
       { result },
     );
@@ -943,6 +943,11 @@ function checkResult(result: ExperimentResult, runsPerItem: number): void {
     undefined,
     { result },
   );
+}
+
+/** The status and the error, without the final period of the error, which the caller adds. */
+function failedText(result: ExperimentResult): string {
+  return result.status + (result.error ? `: ${result.error.replace(/\.$/, "")}` : "");
 }
 
 /**
@@ -981,7 +986,7 @@ function underMark(score: ExperimentScore): string {
 function describe(result: ExperimentResult, runsPerItem: number): string {
   const outcome =
     result.status !== "completed"
-      ? `${result.status}${result.error ? `: ${result.error}` : ""}`
+      ? failedText(result)
       : result.checkStatus === null
         ? "completed"
         : `completed. The check ${result.checkStatus}`;

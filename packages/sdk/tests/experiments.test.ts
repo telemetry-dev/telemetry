@@ -1318,7 +1318,7 @@ test("in CI mode an experiment that fails rejects with its error", async () => {
 
   await expect(experiment(api)).rejects.toMatchObject({
     code: "experiment_failed",
-    message: `The experiment support-golden-v3 failed: 0 of 2 items ran. Each one failed.. ${URL_OF_EXPERIMENT}`,
+    message: `The experiment support-golden-v3 failed: 0 of 2 items ran. Each one failed. ${URL_OF_EXPERIMENT}`,
   });
 });
 

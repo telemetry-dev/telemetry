@@ -489,7 +489,8 @@ An experiment run sends these requests in this sequence:
 3. `POST /v1/experiments/{id}/items` with at most 100 item runs and at most 4 MiB of JSON. An item
    run has `itemId`, `runIndex`, `output` (a string as it is, other values as `JSON.stringify` JSON,
    `null` for no value and for a value that JSON cannot hold, such as an object that holds itself,
-   cut to 100,000 UTF-16 units), `traceId` (when the span records), `latencyMs`, and, for a task
+   cut to 100,000 UTF-16 units), `traceId` (when the span records), `latencyMs` (without the
+   export of the span), and, for a task
    that failed, `error` (`<name>: <message>`, cut to 4,000 UTF-16 units) or, for a task that
    succeeded, `scores`. Both SDKs send U+0000 and each lone surrogate of an output, an error, a
    score label, or a score reason as U+FFFD, and a cut never keeps half of a surrogate pair,
@@ -508,7 +509,9 @@ An experiment run sends these requests in this sequence:
    and sends each later error, such as a failure of step 4, to `onError` / `on_error`. The server
    then ends the experiment with the item runs that it has, or fails it when it has none. Python
    does the same after `KeyboardInterrupt` and cancellation, and then raises the interrupt or the
-   cancel, also when an error of the run came first; that error then goes to `on_error`.
+   cancel, also when an error of the run came first; that error then goes to `on_error`. A
+   cancellation during step 2 waits for the answer, and completes the experiment that it made. A
+   cancellation during step 5 stops the polls.
 4. `POST /v1/experiments/{id}/complete`, after `flush()`.
 5. `GET /v1/experiments/{id}`, after 1, 2, 4, and then each 5 seconds, until the `status` is
    `completed`, `failed`, or `stopped`, for 30 minutes at most (`timeout`).

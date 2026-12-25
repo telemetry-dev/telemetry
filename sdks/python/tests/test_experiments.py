@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 import threading
 import time
 from collections.abc import Generator
@@ -428,6 +429,39 @@ def test_a_trace_export_refused_with_401_for_the_key_of_the_run_stops_new_items(
         )
 
 
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_the_latency_of_an_item_leaves_out_the_export_of_its_span(
+    monkeypatch: pytest.MonkeyPatch, asynchronous: bool
+) -> None:
+    clock = FakeClock()
+    monkeypatch.setattr(experiments_module, "perf_counter", clock.monotonic)
+
+    def slow_ingest(request: ApiRequest) -> Reply | None:
+        if request.path.endswith("/v1/traces"):
+            clock.sleep(2)
+        return None
+
+    def task(item: ExperimentItem) -> str:
+        clock.sleep(0.5)
+        return "ok"
+
+    with fake_api(override=slow_ingest) as api:
+        telemetry_dev.init(
+            api_key="td_live_test",
+            base_url=api.url,
+            environment="experiment",
+            export_mode="immediate",
+            log_level="silent",
+            disable_atexit=True,
+        )
+        try:
+            run_both(api, asynchronous, concurrency=1, task=task)
+        finally:
+            telemetry_dev.shutdown()
+
+    assert [run["latencyMs"] for items in api.posts() for run in items] == [500, 500]
+
+
 def test_a_complete_that_fails_after_a_failed_run_goes_to_on_error(make: MakeClient) -> None:
     errors: list[BaseException] = []
     make(environment="experiment", on_error=errors.append)
@@ -463,6 +497,26 @@ def test_an_interrupted_run_posts_the_runs_that_finished_and_completes_the_exper
         f"POST /v1/experiments/{EXPERIMENT_ID}/items",
         f"POST /v1/experiments/{EXPERIMENT_ID}/complete",
     ]
+
+
+def test_a_sys_exit_in_a_task_stops_the_other_workers() -> None:
+    exiting = threading.Event()
+
+    def task(item: ExperimentItem) -> str:
+        if item.number == 2:
+            exiting.set()
+            sys.exit(1)
+        # Holds the other worker at item 1 until the exit.
+        exiting.wait(10)
+        time.sleep(0.05)
+        return "ok"
+
+    with fake_api(items=[dataset_item(n) for n in range(1, 21)]) as api:
+        with pytest.raises(SystemExit):
+            experiment(api, task=task, concurrency=2)
+
+    assert len([run for items in api.posts() for run in items]) < 19
+    assert api.routes()[-1] == f"POST /v1/experiments/{EXPERIMENT_ID}/complete"
 
 
 @pytest.mark.parametrize("page_fails", [False, True], ids=["cancel", "cancel after a failed page"])
@@ -578,6 +632,58 @@ def test_a_result_that_is_being_added_when_the_run_is_cancelled_is_still_posted(
             asyncio.run(run(api))
 
     assert [run["itemId"] for items in api.posts() for run in items] == [item_id(1)]
+
+
+@pytest.mark.parametrize(
+    ("route", "reply", "later", "codes"),
+    [
+        ("GET /v1/datasets/support-golden", None, [], []),
+        ("POST /v1/experiments", None, [f"POST /v1/experiments/{EXPERIMENT_ID}/complete"], []),
+        (
+            "POST /v1/experiments",
+            answer_with(422, {"error": {"code": "evaluator_not_found", "message": "gone"}}),
+            [],
+            ["evaluator_not_found"],
+        ),
+        (f"GET /v1/experiments/{EXPERIMENT_ID}", None, [], []),
+    ],
+    ids=["the dataset", "the create", "a create that fails", "the result"],
+)
+def test_a_cancel_during_a_request_sends_only_the_complete_of_an_experiment_it_made(
+    make: MakeClient, route: str, reply: Reply | None, later: list[str], codes: list[str]
+) -> None:
+    errors: list[BaseException] = []
+    make(environment="experiment", on_error=errors.append)
+    requested = threading.Event()
+    cancelled = threading.Event()
+
+    def hold(request: ApiRequest) -> Reply | None:
+        if request.route != route:
+            return None
+        requested.set()
+        cancelled.wait(10)
+        return reply
+
+    async def run(api: FakeApi) -> None:
+        running = asyncio.create_task(
+            run_experiment_async(
+                api_key="td_live_test", base_url=api.url, dataset="support-golden", task=answer
+            )
+        )
+        assert await asyncio.to_thread(requested.wait, 10)
+        # Each task, as asyncio.run does when it ends, and on Python 3.10 at Ctrl-C.
+        for task in asyncio.all_tasks() - {asyncio.current_task()}:
+            task.cancel()
+        cancelled.set()
+        await running
+
+    with fake_api(results=[result(status="running"), result()], override=hold) as api:
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(run(api))
+
+    # asyncio.run has waited for the threads, so no request comes after this.
+    assert api.routes()[api.routes().index(route) + 1 :] == later
+    assert [getattr(error, "code", None) for error in errors] == codes
 
 
 def test_a_post_that_fails_after_an_earlier_error_goes_to_on_error(make: MakeClient) -> None:
@@ -1320,7 +1426,7 @@ def test_a_result_without_check_status_is_an_invalid_response() -> None:
 
 
 def test_in_ci_mode_an_experiment_that_fails_raises_with_its_error(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setenv("CI", "1")
     with fake_api(
@@ -1331,8 +1437,12 @@ def test_in_ci_mode_an_experiment_that_fails_raises_with_its_error(
 
     assert caught.value.code == "experiment_failed"
     assert str(caught.value) == (
-        "The experiment support-golden-v3 failed: 0 of 2 items ran. Each one failed.. "
+        "The experiment support-golden-v3 failed: 0 of 2 items ran. Each one failed. "
         f"{EXPERIMENT_URL}"
+    )
+    assert capsys.readouterr().out.endswith(
+        "Experiment support-golden-v3 failed: 0 of 2 items ran. Each one failed. "
+        f"{EXPERIMENT_URL}\n"
     )
 
 
