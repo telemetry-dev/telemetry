@@ -3304,7 +3304,14 @@ def test_agent_retrieve_rag_flow_and_global_instrument(
         )["completion"]
     )  # type: ignore[attr-defined]
     client.retrieve(knowledgeBaseId="kb-1", retrievalQuery={"text": "q"})  # type: ignore[attr-defined]
-    client.retrieve_and_generate(input={"text": "q"})  # type: ignore[attr-defined]
+    client.retrieve_and_generate(  # type: ignore[attr-defined]
+        input={"text": "q"},
+        retrieveAndGenerateConfiguration={
+            "knowledgeBaseConfiguration": {
+                "modelArn": "arn:aws:bedrock:us-east-1::foundation-model/amazon.nova-lite-v1:0"
+            }
+        },
+    )
     list(client.retrieve_and_generate_stream(input={"text": "q"})["stream"])  # type: ignore[attr-defined]
     list(
         client.invoke_flow(flowIdentifier="flow-1", flowAliasIdentifier="alias", inputs=[])[
@@ -3322,6 +3329,7 @@ def test_agent_retrieve_rag_flow_and_global_instrument(
     assert spans[0].attributes["gen_ai.usage.total_tokens"] == 7
     assert spans[1].attributes["td.metadata.citation_count"] == "1"
     assert spans[1].attributes["gen_ai.provider.name"] == "amazon-bedrock"
+    assert spans[2].name == "retrieve_and_generate amazon.nova-lite-v1:0"
     assert spans[2].attributes["td.metadata.citation_count"] == "1"
     assert spans[3].attributes["td.metadata.citation_count"] == "1"
     assert spans[3].attributes["td.metadata.bedrock_session_id"] == "sess-stream"
