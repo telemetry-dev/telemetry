@@ -1,3 +1,4 @@
+import type { InvokeModelCommand } from "@aws-sdk/client-bedrock-runtime";
 import type { SpanFields } from "@telemetry-dev/sdk";
 
 import {
@@ -46,14 +47,42 @@ export function invokeModelRequestFields(input: JsonRecord): SpanFields {
   });
 }
 
+const RESPONSE_HEADERS = new WeakMap<object, JsonRecord>();
+
+/**
+ * Keeps the HTTP headers of the command's response for invokeModelResponseFields, because the AWS
+ * SDK leaves them out of `$metadata`. A client can reuse the middleware of one command for later
+ * ones, so the headers are kept by response.
+ */
+export function keepResponseHeaders(command: JsonValue): void {
+  (command as unknown as InvokeModelCommand).middlewareStack.add(
+    (next) => async (args) => {
+      const result = await next(args);
+
+      if (isRecord(result.output) && isRecord(result.response) && isRecord(result.response.headers))
+        RESPONSE_HEADERS.set(result.output, result.response.headers);
+
+      return result;
+    },
+    // A high priority puts it around the deserializer, which makes the output.
+    {
+      step: "deserialize",
+      priority: "high",
+      name: "telemetryDevResponseHeaders",
+      override: true,
+    },
+  );
+}
+
 export function invokeModelResponseFields(input: JsonRecord, output: JsonValue): SpanFields {
   const model = stringValue(input.modelId);
   // A JSON body that fails to decode lost its output, so it fails here; a body whose content type
   // is not JSON is not captured.
   const body = isRecord(output) ? parseBody(output.body, output.contentType, true) : undefined;
   const metadata = isRecord(output) ? output.$metadata : undefined;
+  const headers = isRecord(output) ? RESPONSE_HEADERS.get(output) : undefined;
 
-  return mergeFields(awsMetadataFields(metadata), nativeResponseFields(model, body, metadata));
+  return mergeFields(awsMetadataFields(metadata), nativeResponseFields(model, body, headers));
 }
 
 export function parseBody<TBody, TContentType>(
@@ -89,7 +118,7 @@ function nativeSamplingFields<T>(model: string | undefined, body: T): SpanFields
     return omitUndefined({
       temperature: numberValue(cfg.temperature),
       topP: numberValue(cfg.topP) ?? numberValue(cfg.top_p),
-      topK: numberValue(cfg.topK),
+      topK: numberValue(cfg.topK) ?? numberValue(cfg.top_k),
       maxTokens: numberValue(cfg.maxTokens) ?? numberValue(cfg.max_new_tokens),
       stopSequences: arrayValue<string>(cfg.stopSequences),
     });
@@ -123,9 +152,9 @@ function nativeSamplingFields<T>(model: string | undefined, body: T): SpanFields
 function nativeResponseFields(
   model: string | undefined,
   body: JsonValue,
-  metadata: JsonValue,
+  headers: JsonRecord | undefined,
 ): SpanFields {
-  if (!isRecord(body)) return headerUsageFields(metadata);
+  if (!isRecord(body)) return headerUsageFields(headers);
   const lower = model?.toLowerCase() ?? "";
 
   if (isEmbeddingModel(model)) {
@@ -135,7 +164,7 @@ function nativeResponseFields(
         outputType: "embedding",
         usage: omitUndefined({ inputTokens: numberValue(body.inputTextTokenCount) }),
       },
-      metadata,
+      headers,
     );
   }
 
@@ -175,7 +204,7 @@ function nativeResponseFields(
         finishReason: stringValue(body.stop_reason),
         ...claudeUsageFields(usage),
       },
-      metadata,
+      headers,
     );
   }
 
@@ -193,16 +222,13 @@ function nativeResponseFields(
   if (lower.includes("mistral")) {
     const first = Array.isArray(body.outputs) && isRecord(body.outputs[0]) ? body.outputs[0] : {};
 
-    return withHeaderUsage(
-      { output: body, finishReason: stringValue(first.stop_reason) },
-      metadata,
-    );
+    return withHeaderUsage({ output: body, finishReason: stringValue(first.stop_reason) }, headers);
   }
 
   if (lower.includes("cohere.command-r")) {
     return withHeaderUsage(
       { output: body, finishReason: stringValue(body.finish_reason) },
-      metadata,
+      headers,
     );
   }
 
@@ -212,11 +238,11 @@ function nativeResponseFields(
 
     return withHeaderUsage(
       { output: body, finishReason: stringValue(first.finish_reason) },
-      metadata,
+      headers,
     );
   }
 
-  return withHeaderUsage({ output: body }, metadata);
+  return withHeaderUsage({ output: body }, headers);
 }
 
 const CLAUDE_USAGE_KEYS = {
@@ -252,21 +278,13 @@ function claudeUsageFields(record: JsonRecord): SpanFields {
   };
 }
 
-function withHeaderUsage<T>(fields: SpanFields, metadata: T): SpanFields {
+function withHeaderUsage(fields: SpanFields, headers: JsonRecord | undefined): SpanFields {
   if (fields.usage && Object.keys(fields.usage).length > 0) return fields;
 
-  return mergeFields(fields, headerUsageFields(metadata));
+  return mergeFields(fields, headerUsageFields(headers));
 }
 
-function headerUsageFields<T>(metadata: T): SpanFields {
-  const headers = isRecord(metadata)
-    ? isRecord(metadata.httpHeaders)
-      ? metadata.httpHeaders
-      : isRecord(metadata.HTTPHeaders)
-        ? metadata.HTTPHeaders
-        : undefined
-    : undefined;
-
+function headerUsageFields(headers: JsonRecord | undefined): SpanFields {
   const usage = omitUndefined({
     inputTokens: headerNumber(headers?.["x-amzn-bedrock-input-token-count"]),
     outputTokens: headerNumber(headers?.["x-amzn-bedrock-output-token-count"]),
@@ -382,12 +400,18 @@ export class InvokeModelStreamState implements StreamState {
           ? parsed.generations[0]
           : undefined;
 
+      const messageStop = isRecord(parsed.messageStop) ? parsed.messageStop : undefined;
+      const meta = isRecord(parsed.meta) ? parsed.meta : undefined;
+      const billed = isRecord(meta?.billed_units) ? meta.billed_units : undefined;
+
       this.finishReason =
         stringValue(delta?.stop_reason) ??
         stringValue(parsed.stop_reason) ??
+        stringValue(parsed.finish_reason) ??
         stringValue(outputs?.stop_reason) ??
         stringValue(generation?.finish_reason) ??
         stringValue(parsed.completionReason) ??
+        stringValue(messageStop?.stopReason) ??
         this.finishReason;
       this.usage = omitUndefined({
         ...this.usage,
@@ -395,11 +419,15 @@ export class InvokeModelStreamState implements StreamState {
           numberValue(usage?.input_tokens) ??
           numberValue(metrics?.inputTokenCount) ??
           numberValue(parsed.inputTextTokenCount) ??
+          numberValue(parsed.prompt_token_count) ??
+          numberValue(billed?.input_tokens) ??
           this.usage?.inputTokens,
         outputTokens:
           numberValue(usage?.output_tokens) ??
           numberValue(metrics?.outputTokenCount) ??
           numberValue(parsed.totalOutputTextTokenCount) ??
+          numberValue(parsed.generation_token_count) ??
+          numberValue(billed?.output_tokens) ??
           this.usage?.outputTokens,
         cacheReadInputTokens:
           numberValue(usage?.cache_read_input_tokens) ?? this.usage?.cacheReadInputTokens,
@@ -552,9 +580,12 @@ function textFromProviderChunk<T>(value: T): string {
 function providerChunkHasOutput<T>(value: T): boolean {
   if (!isRecord(value)) return false;
   const delta = isRecord(value.delta) ? value.delta : undefined;
+  const novaDelta = isRecord(value.contentBlockDelta) ? value.contentBlockDelta.delta : undefined;
+  const novaTool = isRecord(novaDelta) ? novaDelta.toolUse : undefined;
 
   return (
     textFromProviderChunk(value).length > 0 ||
+    (isRecord(novaTool) && stringValue(novaTool.input) !== undefined) ||
     (typeof delta?.thinking === "string" && delta.thinking.length > 0) ||
     (typeof delta?.partial_json === "string" && delta.partial_json.length > 0)
   );

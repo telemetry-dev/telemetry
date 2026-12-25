@@ -28,6 +28,7 @@ import {
   invokeModelSpanName,
   InvokeModelStreamState,
   isEmbeddingModel,
+  keepResponseHeaders,
 } from "./invoke-model.ts";
 import {
   awsMetadataFields,
@@ -83,6 +84,7 @@ export const RUNTIME_HANDLERS = {
     spanName: invokeModelSpanName,
     spanType: (input) => (isEmbeddingModel(input.modelId) ? "embedding" : "generation"),
     requestFields: invokeModelRequestFields,
+    beforeSend: keepResponseHeaders,
     onResult(result, span, _t0, input) {
       endSpan(span, invokeModelResponseFields(input, result));
 

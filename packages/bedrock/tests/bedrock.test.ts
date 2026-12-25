@@ -993,7 +993,49 @@ test.each([0, undefined])("Claude final usage takes precedence over metrics: %s"
   expect(span.attributes["gen_ai.usage.output_tokens"]).toBe(count === 0 ? 7 : 16);
 });
 
-test("InvokeModel captures Nova native sampling fields", async () => {
+test("InvokeModel takes the token counts that a body lacks from the response headers", async () => {
+  const spans = setup();
+
+  const client = wrapBedrock(
+    new BedrockRuntimeClient({
+      region: "us-east-1",
+      credentials: { accessKeyId: "test", secretAccessKey: "test" },
+      cacheMiddleware: true,
+      requestHandler: jsonRequestHandler(
+        "invoke-1",
+        { text: "hi", finish_reason: "COMPLETE" },
+        { "x-amzn-bedrock-input-token-count": "9", "x-amzn-bedrock-output-token-count": "4" },
+      ),
+    }),
+  );
+
+  const command = () =>
+    new InvokeModelCommand({
+      modelId: "cohere.command-r-v1:0",
+      contentType: "application/json",
+      body: bytes({ message: "hello" }),
+    });
+
+  await client.send(command());
+  await client.send(command());
+
+  expect(
+    spans
+      .getFinishedSpans()
+      .map((span) => [
+        span.attributes["gen_ai.usage.input_tokens"],
+        span.attributes["gen_ai.usage.output_tokens"],
+      ]),
+  ).toEqual([
+    [9, 4],
+    [9, 4],
+  ]);
+});
+
+test.each([
+  { topP: 0.9, topK: 20, maxTokens: 500 },
+  { top_p: 0.9, top_k: 20, max_new_tokens: 500 },
+])("InvokeModel captures Nova native sampling fields: %o", async (sampling) => {
   const spans = setup();
   const client = wrapBedrock(new FakeClient([{ body: bytes({ output: { message: {} } }) }]));
 
@@ -1005,10 +1047,8 @@ test("InvokeModel captures Nova native sampling fields", async () => {
         messages: [],
         inferenceConfig: {
           temperature: 0.4,
-          topP: 0.9,
-          topK: 20,
-          maxTokens: 500,
           stopSequences: ["stop"],
+          ...sampling,
         },
       }),
     }),
@@ -1455,6 +1495,56 @@ test("InvokeModelWithResponseStream captures Titan token counts and Cohere gener
   expect(cohereSpan.attributes["gen_ai.response.finish_reasons"]).toEqual(["COMPLETE"]);
 });
 
+test.each([
+  {
+    name: "Cohere Command R",
+    modelId: "cohere.command-r-v1:0",
+    chunks: [
+      { text: "hi" },
+      {
+        finish_reason: "MAX_TOKENS",
+        meta: { billed_units: { input_tokens: 12, output_tokens: 2 } },
+      },
+    ],
+    finishReasons: ["MAX_TOKENS"],
+  },
+  {
+    name: "Llama without the final metrics",
+    modelId: "meta.llama3-8b-instruct-v1:0",
+    chunks: [
+      { generation: "h", prompt_token_count: 12, generation_token_count: 1 },
+      { generation: "i", prompt_token_count: null, generation_token_count: 2 },
+    ],
+    finishReasons: undefined,
+  },
+])(
+  "InvokeModelWithResponseStream reads the native finish reason and token counts: $name",
+  async ({ modelId, chunks, finishReasons }) => {
+    const spans = setup();
+
+    const client = wrapBedrock(
+      new FakeClient([
+        { body: streamOf(chunks.map((value) => ({ chunk: { bytes: bytes(value) } }))) },
+      ]),
+    );
+
+    const response = (await client.send(
+      new InvokeModelWithResponseStreamCommand({
+        modelId,
+        contentType: "application/json",
+        body: bytes({}),
+      }),
+    )) as { body: AsyncIterable<unknown> };
+
+    await collect(response.body);
+
+    const [span] = spans.getFinishedSpans();
+    expect(span.attributes["gen_ai.usage.input_tokens"]).toBe(12);
+    expect(span.attributes["gen_ai.usage.output_tokens"]).toBe(2);
+    expect(span.attributes["gen_ai.response.finish_reasons"]).toEqual(finishReasons);
+  },
+);
+
 test("InvokeModelWithResponseStream normalizes Nova contentBlockDelta chunks", async () => {
   const spans = setup();
 
@@ -1533,6 +1623,7 @@ test("InvokeModelWithResponseStream keeps streamed tool calls next to the text",
           chunk({
             contentBlockDelta: { contentBlockIndex: 1, delta: { toolUse: { input: '"4C"}' } } },
           }),
+          chunk({ messageStop: { stopReason: "tool_use" } }),
         ]),
       },
     ]),
@@ -1560,6 +1651,11 @@ test("InvokeModelWithResponseStream keeps streamed tool calls next to the text",
     { type: "text", content: "Booking" },
     { type: "tool_call", id: "t1", name: "book", arguments: { seat: "4C" } },
   ]);
+  expect(jsonAttr(nova, "gen_ai.output.messages")[0].finish_reason).toBe("tool_use");
+  expect(nova.attributes["gen_ai.response.finish_reasons"]).toEqual(["tool_use"]);
+  expect(Reflect.get(nova, Symbol.for("telemetry.dev.outputChunkHistogram"))).toMatchObject({
+    count: 2,
+  });
 });
 
 test("InvokeModelWithResponseStream records modeled stream errors with partial output", async () => {

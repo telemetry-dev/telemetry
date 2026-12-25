@@ -87,12 +87,20 @@ export class FakeClient {
 }
 
 /** A Smithy request handler that answers every request with one JSON body, so a real client runs its own send. */
-export function jsonRequestHandler(requestId: string, body: unknown) {
+export function jsonRequestHandler(
+  requestId: string,
+  body: unknown,
+  headers: Record<string, string> = {},
+) {
   return {
     handle: async () => ({
       response: new HttpResponse({
         statusCode: 200,
-        headers: { "content-type": "application/json", "x-amzn-requestid": requestId },
+        headers: {
+          "content-type": "application/json",
+          "x-amzn-requestid": requestId,
+          ...headers,
+        },
         body: new TextEncoder().encode(JSON.stringify(body)),
       }),
     }),

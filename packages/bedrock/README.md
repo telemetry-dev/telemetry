@@ -180,7 +180,7 @@ The following calls pass through unless a supported operation above is used:
 
 The integration finds a command by its class, so it also traces minified apps and subclasses of a command. If the app loads a different copy of the AWS SDK than this package, the integration finds a command only by its class name. Keep the class names when you minify such an app (for example, with `keepNames` in esbuild).
 
-Provider-native `InvokeModel` usage is best-effort. Anthropic Claude, Amazon Titan/Nova, Meta Llama, and Titan embeddings expose known token fields. Cohere and Mistral text models do not consistently include usage in the JSON body; spans still capture request/response bodies and finish reasons where present.
+Provider-native `InvokeModel` usage is best-effort. Anthropic Claude, Amazon Titan/Nova, Meta Llama, and Titan embeddings expose known token fields. Cohere and Mistral text models do not consistently include usage in the JSON body; for a non-streamed call, the counts then come from the Bedrock response headers. Spans still capture request/response bodies and finish reasons where present.
 
 ## License
 

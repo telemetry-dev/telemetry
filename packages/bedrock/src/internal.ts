@@ -40,6 +40,8 @@ export interface OpHandler {
   spanName(input: JsonRecord): string;
   spanType(input: JsonRecord): SpanType;
   requestFields(input: JsonRecord, options: BedrockInstrumentationOptions): SpanFields;
+  /** Called with the command before it is sent. */
+  beforeSend?(command: JsonValue): void;
   onResult(
     result: JsonValue,
     span: SpanHandle,
@@ -75,6 +77,7 @@ export function createInstrumentedSend(
     const spanType = safe(() => handler.spanType(input)) ?? "span";
     const spanName = safe(() => handler.spanName(input)) ?? name ?? "bedrock";
     const fields = safe(() => handler.requestFields(input, options)) ?? {};
+    safe(() => handler.beforeSend?.(rawCommand));
     const span = startRequestSpan(spanName, { type: spanType, ...fields });
     const reportError = createSpanErrorReporter(span);
     const callbackIndex = rawRest.findIndex((arg) => arg instanceof Function);
