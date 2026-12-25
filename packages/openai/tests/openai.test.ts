@@ -1064,6 +1064,62 @@ test("chat streams send the request unchanged by default", async () => {
   ]);
 });
 
+test("a stream request that resolves to a finished completion records it", async () => {
+  const spans = setupSpans();
+
+  const completion = {
+    id: "chatcmpl_finished",
+    model: "gpt-4o-2024-11-20",
+    choices: [
+      { index: 0, message: { role: "assistant", content: "Hello" }, finish_reason: "stop" },
+    ],
+  };
+
+  const client = wrapOpenAI({
+    chat: { completions: { create: async (_params: unknown) => completion } },
+    responses: { create() {} },
+    embeddings: { create() {} },
+  });
+
+  const result = await client.chat.completions.create({
+    model: "gpt-4o",
+    messages: [],
+    stream: true,
+  });
+
+  expect(result).toBe(completion);
+  const span = await exportedSpan(spans);
+  expect(span.attributes["gen_ai.response.id"]).toBe("chatcmpl_finished");
+  expect(jsonAttr(span, "gen_ai.output.messages")).toEqual([
+    { role: "assistant", content: "Hello" },
+  ]);
+});
+
+test("a stream request that resolves to a plain async iterable returns it and ends the span", async () => {
+  const spans = setupSpans();
+
+  const source = (async function* () {
+    yield "chunk";
+  })();
+
+  const client = wrapOpenAI({
+    chat: { completions: { create: async (_params: unknown) => source } },
+    responses: { create() {} },
+    embeddings: { create() {} },
+  });
+
+  const stream = await client.chat.completions.create({
+    model: "gpt-4o",
+    messages: [],
+    stream: true,
+  });
+
+  expect(stream).toBe(source);
+  expect(await collectStream(stream)).toEqual(["chunk"]);
+  const span = await exportedSpan(spans);
+  expect(span.attributes["gen_ai.request.model"]).toBe("gpt-4o");
+});
+
 test("chat streams bound retained content without changing events or usage", async () => {
   const spans = setupSpans();
   const states = observeChatChoiceStates();

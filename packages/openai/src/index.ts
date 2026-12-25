@@ -738,7 +738,9 @@ function mapRawResponse(response: Response): SpanFields {
 function finalizeParsedValue<T>(value: T, ctx: TracePromiseContext): T | Stream<JsonValue> {
   if (ctx.streaming) {
     try {
-      return wrapStream(value, ctx.operation, ctx.span, ctx.startedAt, ctx.injectedUsage);
+      const wrapped = wrapStream(value, ctx.operation, ctx.span, ctx.startedAt, ctx.injectedUsage);
+
+      if (wrapped !== value) return wrapped;
     } catch (cause) {
       reportSpanError(ctx.span, cause);
       ctx.end({ attributes: { "telemetry.dev.capture.truncated": true } });
