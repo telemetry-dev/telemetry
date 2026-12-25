@@ -1252,6 +1252,90 @@ describe("stale state across turns", () => {
     await telemetry.settle();
   });
 
+  test("sessionEnd without a conversation_id leaves the sole open turn of another session open", async () => {
+    const { spans, telemetry } = makeHarness();
+    telemetry.handle(event("beforeSubmitPrompt", { prompt: "a", session_id: "sess-1" }));
+    telemetry.handle({ hook_event_name: "sessionEnd", session_id: "sess-2", reason: "completed" });
+    expect(telemetry.open()).toBe(true);
+
+    telemetry.handle({ hook_event_name: "sessionEnd", session_id: "sess-1", reason: "aborted" });
+    await flush();
+
+    expect(telemetry.open()).toBe(false);
+    const agents = agentSpans(spans, "cursor");
+    expect(agents).toHaveLength(1);
+    expect(agents[0]!.attributes["gen_ai.response.finish_reasons"]).toEqual(["aborted"]);
+  });
+
+  test("a subagent resumed after its session ended claims the new Task call", async () => {
+    const { spans, telemetry } = makeHarness();
+
+    const runTask = (prompt: string): void => {
+      telemetry.handle(
+        event("preToolUse", {
+          tool_name: "Task",
+          tool_use_id: "task-call-1",
+          tool_input: { prompt, subagent_type: "explore" },
+        }),
+      );
+      telemetry.handle(
+        event("afterAgentThought", {
+          conversation_id: "sub-1",
+          generation_id: "sub-1",
+          text: "thinking",
+        }),
+      );
+    };
+
+    runTask("first task");
+    telemetry.handle(event("sessionEnd", { reason: "aborted" }));
+    runTask("second task");
+    telemetry.handle(
+      event("postToolUse", {
+        tool_name: "Task",
+        tool_use_id: "task-call-1",
+        tool_output: "second result",
+      }),
+    );
+    telemetry.handle(event("sessionEnd", { reason: "completed" }));
+    await flush();
+
+    expect(telemetry.open()).toBe(false);
+    const [first, second] = agentSpans(spans, "explore");
+    expect(first!.attributes["gen_ai.input.messages"]).toContain("first task");
+    expect(first!.attributes["gen_ai.response.finish_reasons"]).toEqual(["incomplete"]);
+    expect(second!.attributes["gen_ai.input.messages"]).toContain("second task");
+    expect(second!.attributes["gen_ai.output.messages"]).toContain("second result");
+    expect(second!.attributes["gen_ai.response.finish_reasons"]).toEqual(["completed"]);
+  });
+
+  test("a subagentStop after the end of its session opens no turn and adds no span", async () => {
+    const { spans, telemetry } = makeHarness();
+    telemetry.handle(event("beforeSubmitPrompt", { prompt: "root" }));
+    telemetry.handle(
+      event("subagentStart", {
+        subagent_id: "sub-1",
+        parent_conversation_id: "conv-1",
+        subagent_type: "explore",
+      }),
+    );
+    telemetry.handle(event("afterAgentResponse", { conversation_id: "sub-1", text: "found it" }));
+    telemetry.handle(event("stop", { status: "aborted" }));
+    telemetry.handle(event("sessionEnd", { reason: "aborted" }));
+    telemetry.handle(
+      event("subagentStop", {
+        subagent_type: "explore",
+        status: "aborted",
+        agent_transcript_path: "/tmp/cursor/sub-1/transcript.txt",
+      }),
+    );
+    await flush();
+
+    expect(telemetry.open()).toBe(false);
+    expect(agentSpans(spans, "cursor")).toHaveLength(1);
+    expect(agentSpans(spans, "explore")).toHaveLength(1);
+  });
+
   test("a nested subagent's stop in its parent's context ends the child, not the parent", async () => {
     const { spans, telemetry } = makeHarness();
     telemetry.handle(event("beforeSubmitPrompt", { prompt: "root" }));
