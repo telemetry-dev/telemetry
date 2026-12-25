@@ -73,7 +73,8 @@ Sync and async variants are covered:
 
 When `generate_videos(...)` returns a nonterminal operation, its span completes only after
 `operations.get(...)` on the same wrapped client observes that operation in a terminal state. A poll
-that raises leaves the span open, so a later poll can complete it. An operation polled by another
+that fails with a 4xx status other than 408 or 429 ends the span with that error. After any other
+failed poll, the span stays open, so a later poll can complete it. An operation polled by another
 client or process cannot complete the submission span. If the wrapped client closes,
 instrumentation is removed, or the bounded operation tracker evicts an uncompleted operation, the
 submission span ends with an error instead of remaining open.

@@ -638,6 +638,35 @@ def test_generate_videos_poll_exception_keeps_span_open_and_preserves_error(
     assert attrs(span)["google_genai.response.operation_done"] is True
 
 
+@pytest.mark.parametrize(("code", "ended"), [(403, True), (429, False)])
+@pytest.mark.parametrize("async_mode", [False, True], ids=["sync", "async"])
+def test_generate_videos_rejected_poll_ends_span(
+    memory: SimpleNamespace, async_mode: bool, code: int, ended: bool
+) -> None:
+    client, _transport = client_with_transport(
+        [{"name": "operations/video-rejected", "done": False}, errors.ClientError(code, {})]
+    )
+    wrapped = wrap_google_genai(client)
+
+    if async_mode:
+
+        async def run() -> None:
+            submitted = await wrapped.aio.models.generate_videos(model="veo-3.0", prompt="storm")
+            with pytest.raises(errors.ClientError):
+                await wrapped.aio.operations.get(submitted)
+
+        import asyncio
+
+        asyncio.run(run())
+    else:
+        submitted = wrapped.models.generate_videos(model="veo-3.0", prompt="storm")
+        with pytest.raises(errors.ClientError):
+            wrapped.operations.get(submitted)
+
+    spans = memory.span_exporter.get_finished_spans()
+    assert [attrs(span)["error.type"] for span in spans] == (["403"] if ended else [])
+
+
 @pytest.mark.parametrize("async_mode", [False, True], ids=["sync", "async"])
 def test_generate_videos_terminal_operation_error_ends_span(
     memory: SimpleNamespace, async_mode: bool

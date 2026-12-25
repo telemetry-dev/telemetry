@@ -21,7 +21,7 @@ from typing import Any, TypeVar, cast
 from weakref import WeakKeyDictionary
 
 import telemetry_dev
-from google.genai import _extra_utils
+from google.genai import _extra_utils, errors
 from google.genai.client import AsyncClient, Client
 from google.genai.models import AsyncModels, Models
 from google.genai.operations import AsyncOperations, Operations
@@ -62,6 +62,8 @@ _AFC_USAGE_STATE: contextvars.ContextVar[dict[str, Any] | None] = contextvars.Co
     "telemetry_dev_google_genai_afc_usage_state", default=None
 )
 _MAX_PENDING_VIDEO_OPERATIONS = 1024
+# The client errors in the retry list of the SDK. A later poll of the operation can succeed.
+_RETRYABLE_CLIENT_ERRORS = (408, 429)
 _MAX_CAPTURE_DEPTH = 32
 # The core applies max_attribute_length after the mask. More candidates than this are not kept.
 _STREAM_CAPTURE_MAX_ITEMS = 1000
@@ -2054,7 +2056,14 @@ def _wrap_sync_operation_get(
         def wrapper(*args: Any, **kwargs: Any) -> Any:
             resource = args[0] if args else None
             name, _done = _video_operation_state(_operation_arg(args, kwargs))
-            result = original(*args, **kwargs)
+            try:
+                result = original(*args, **kwargs)
+            except errors.ClientError as exc:
+                if name is not None and exc.code not in _RETRYABLE_CLIENT_ERRORS:
+                    end = tracker.take(resource, name)
+                    if end is not None:
+                        end(error=exc)
+                raise
             _result_name, result_done = _video_operation_state(result)
             if name is not None and result_done is True:
                 end = tracker.take(resource, name)
@@ -2083,7 +2092,14 @@ def _wrap_async_operation_get(
         async def wrapper(*args: Any, **kwargs: Any) -> Any:
             resource = args[0] if args else None
             name, _done = _video_operation_state(_operation_arg(args, kwargs))
-            result = await original(*args, **kwargs)
+            try:
+                result = await original(*args, **kwargs)
+            except errors.ClientError as exc:
+                if name is not None and exc.code not in _RETRYABLE_CLIENT_ERRORS:
+                    end = tracker.take(resource, name)
+                    if end is not None:
+                        end(error=exc)
+                raise
             _result_name, result_done = _video_operation_state(result)
             if name is not None and result_done is True:
                 end = tracker.take(resource, name)
