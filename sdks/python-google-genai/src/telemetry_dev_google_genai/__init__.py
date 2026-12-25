@@ -2050,13 +2050,7 @@ def _wrap_sync_operation_get(
         def wrapper(*args: Any, **kwargs: Any) -> Any:
             resource = args[0] if args else None
             name, _done = _video_operation_state(_operation_arg(args, kwargs))
-            try:
-                result = original(*args, **kwargs)
-            except BaseException as exc:
-                end = tracker.take(resource, name) if name else None
-                if end is not None:
-                    end(error=exc)
-                raise
+            result = original(*args, **kwargs)
             _result_name, result_done = _video_operation_state(result)
             if name is not None and result_done is True:
                 end = tracker.take(resource, name)
@@ -2085,13 +2079,7 @@ def _wrap_async_operation_get(
         async def wrapper(*args: Any, **kwargs: Any) -> Any:
             resource = args[0] if args else None
             name, _done = _video_operation_state(_operation_arg(args, kwargs))
-            try:
-                result = await original(*args, **kwargs)
-            except BaseException as exc:
-                end = tracker.take(resource, name) if name else None
-                if end is not None:
-                    end(error=exc)
-                raise
+            result = await original(*args, **kwargs)
             _result_name, result_done = _video_operation_state(result)
             if name is not None and result_done is True:
                 end = tracker.take(resource, name)

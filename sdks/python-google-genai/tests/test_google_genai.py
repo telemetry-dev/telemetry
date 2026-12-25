@@ -597,12 +597,16 @@ def test_global_video_tracker_releases_closed_client_identity() -> None:
 
 
 @pytest.mark.parametrize("async_mode", [False, True], ids=["sync", "async"])
-def test_generate_videos_poll_exception_ends_span_and_preserves_error(
+def test_generate_videos_poll_exception_keeps_span_open_and_preserves_error(
     memory: SimpleNamespace, async_mode: bool
 ) -> None:
     failure = RuntimeError("poll transport failed")
     client, _transport = client_with_transport(
-        [{"name": "operations/video-error", "done": False}, failure]
+        [
+            {"name": "operations/video-error", "done": False},
+            failure,
+            {"name": "operations/video-error", "done": True},
+        ]
     )
     wrapped = wrap_google_genai(client)
 
@@ -613,6 +617,8 @@ def test_generate_videos_poll_exception_ends_span_and_preserves_error(
             with pytest.raises(RuntimeError, match="poll transport failed") as caught:
                 await wrapped.aio.operations.get(submitted)
             assert caught.value is failure
+            assert memory.span_exporter.get_finished_spans() == ()
+            await wrapped.aio.operations.get(submitted)
 
         import asyncio
 
@@ -622,9 +628,12 @@ def test_generate_videos_poll_exception_ends_span_and_preserves_error(
         with pytest.raises(RuntimeError, match="poll transport failed") as caught:
             wrapped.operations.get(submitted)
         assert caught.value is failure
+        assert memory.span_exporter.get_finished_spans() == ()
+        wrapped.operations.get(submitted)
 
     span = only_span(memory)
-    assert span.status.status_code is StatusCode.ERROR
+    assert span.status.status_code is StatusCode.UNSET
+    assert attrs(span)["google_genai.response.operation_done"] is True
 
 
 @pytest.mark.parametrize("async_mode", [False, True], ids=["sync", "async"])

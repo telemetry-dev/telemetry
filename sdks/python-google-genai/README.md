@@ -72,10 +72,11 @@ Sync and async variants are covered:
 `client.chats.create(...).send_message(...)` and `send_message_stream(...)` are covered automatically because they call the wrapped `models` methods.
 
 When `generate_videos(...)` returns a nonterminal operation, its span completes only after
-`operations.get(...)` on the same wrapped client observes that operation in a terminal state. An
-operation polled by another client or process cannot complete the submission span. If the wrapped
-client closes, instrumentation is removed, or the bounded operation tracker evicts an uncompleted
-operation, the submission span ends with an error instead of remaining open.
+`operations.get(...)` on the same wrapped client observes that operation in a terminal state. A poll
+that raises leaves the span open, so a later poll can complete it. An operation polled by another
+client or process cannot complete the submission span. If the wrapped client closes,
+instrumentation is removed, or the bounded operation tracker evicts an uncompleted operation, the
+submission span ends with an error instead of remaining open.
 
 ## What gets captured
 
