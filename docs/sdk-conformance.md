@@ -513,6 +513,9 @@ An experiment run sends these requests in this sequence:
 5. `GET /v1/experiments/{id}`, after 1, 2, 4, and then each 5 seconds, until the `status` is
    `completed`, `failed`, or `stopped`, for 30 minutes at most (`timeout`).
 
+If an interrupt stops the flush before step 4, Python sends the request of step 4 and then raises the
+interrupt.
+
 Retries: the GET requests, the item posts, and the complete request try 3 times in all after a
 timeout, a network error, a 429, or a 5xx. The server skips an item run that it has. The POST that
 makes the experiment tries again only after a 429, which the rate limit answers before any work: the

@@ -31,6 +31,7 @@ from .fake_api import (
     EXPERIMENT_ID,
     EXPERIMENT_URL,
     ApiRequest,
+    Cut,
     Drop,
     FakeApi,
     Late,
@@ -733,6 +734,21 @@ def test_a_ctrl_c_during_the_final_posts_still_reports_each_error_and_completes(
     assert api.routes()[-1] == f"POST /v1/experiments/{EXPERIMENT_ID}/complete"
 
 
+def test_a_ctrl_c_during_the_flush_completes_the_experiment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def interrupted() -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(experiments_module, "flush", interrupted)
+
+    with fake_api() as api:
+        with pytest.raises(KeyboardInterrupt):
+            experiment(api)
+
+    assert api.routes()[-1] == f"POST /v1/experiments/{EXPERIMENT_ID}/complete"
+
+
 class UnreadableError(Exception):
     def __str__(self) -> str:
         raise RuntimeError("no message")
@@ -846,6 +862,38 @@ def test_a_request_after_a_timeout_or_a_network_error(
         return Drop() if failure == "network" else Late(1.0, answer_with(500, {}))
 
     with fake_api(override=fail_once) as api:
+        try:
+            experiment(api)
+            error = None
+        except ExperimentError as exc:
+            error = exc.code
+
+    assert error == code
+    assert api.routes().count(route) == sends
+
+
+@pytest.mark.parametrize("seconds", [0, 1.0], ids=["cut off", "stalled"])
+@pytest.mark.parametrize(
+    ("route", "sends", "code"),
+    [
+        (f"POST /v1/experiments/{EXPERIMENT_ID}/items", 2, None),
+        ("POST /v1/experiments", 1, "http_503"),
+    ],
+    ids=["item post", "create"],
+)
+def test_an_error_response_whose_body_does_not_arrive_counts_by_its_status(
+    monkeypatch: pytest.MonkeyPatch, route: str, sends: int, code: str | None, seconds: float
+) -> None:
+    monkeypatch.setattr(experiments_module, "_REQUEST_TIMEOUT_S", 0.2)
+    failures = [1]
+
+    def cut_once(request: ApiRequest) -> Cut | None:
+        if request.route != route or not failures:
+            return None
+        failures.pop()
+        return Cut(answer_with(503, {"error": {"code": "unavailable"}}), seconds)
+
+    with fake_api(override=cut_once) as api:
         try:
             experiment(api)
             error = None

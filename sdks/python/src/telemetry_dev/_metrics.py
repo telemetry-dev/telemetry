@@ -198,7 +198,7 @@ class GuardedOTLPMetricExporter(OTLPMetricExporter):
                 result = super().export(  # pyright: ignore[reportUnknownMemberType]
                     metrics_data, timeout_millis=timeout_millis, **kwargs
                 )
-            except BaseException as exc:
+            except Exception as exc:
                 self._td_failures.report("metric export failed", export_failure("metric", exc))
                 return MetricExportResult.FAILURE
             if result is MetricExportResult.FAILURE:

@@ -51,10 +51,12 @@ from ._export import (
     DEFAULT_MAX_QUEUE_BYTES,
     ExportFailures,
     ExportQueueBudget,
+    NoOpSpanExporter,
     ObservedExporter,
     ReportingLogExporter,
     ReportingSpanExporter,
     after_export,
+    keeping_context,
     otlp_session,
     resolve_byte_bound,
     shutdown_within,
@@ -250,7 +252,9 @@ class Client:
 
         # One capture answer for the span and log exporters, so that one probe serves both.
         capture = CapturePolicy()
-        if span_exporter is None:
+        if span_exporter is None and config.api_key is None:
+            span_exporter = NoOpSpanExporter()
+        elif span_exporter is None:
             endpoint = f"{config.base_url}/v1/traces"
             session = otlp_session(capture)
             span_exporter = ReportingSpanExporter(
@@ -349,6 +353,7 @@ class Client:
             keep_end=keep_end,
         )
 
+    @keeping_context()
     def flush(self, timeout_s: float = 10.0) -> FlushResult:
         """Export pending data and return whether telemetry reaches telemetry.dev. A flush that
         on_error calls during an export runs later on a new thread, and returns the state before
@@ -382,7 +387,7 @@ class Client:
                             "still be pending"
                         )
                         break
-            except BaseException as exc:
+            except Exception as exc:
                 self.report("flush failed", exc)
                 flush_error = exc
         # A failed export of an exporter override fails this flush only: no export of it says
@@ -418,16 +423,19 @@ class Client:
             self._shut_down_providers(timeout_s)
 
     def _shut_down_providers(self, timeout_s: float) -> None:
-        timeout_millis = int(timeout_s * 1000)
-        try:
-            if self._tracer_provider is not None:
-                self._tracer_provider.shutdown()
-            if self._logger_provider is not None:
-                self._logger_provider.shutdown()
-            if self._meter_provider is not None:
-                self._meter_provider.shutdown(timeout_millis=timeout_millis)
-        except BaseException as exc:
-            self.report("shutdown failed", exc)
+        meter = self._meter_provider
+        shutdowns: list[Callable[[], None]] = [
+            provider.shutdown
+            for provider in (self._tracer_provider, self._logger_provider)
+            if provider is not None
+        ]
+        if meter is not None:
+            shutdowns.append(lambda: meter.shutdown(timeout_millis=int(timeout_s * 1000)))
+        for shut_down in shutdowns:
+            try:
+                shut_down()
+            except Exception as exc:
+                self.report("shutdown failed", exc)
         failed_override = self._take_override_failure()
         if failed_override is not None:
             self.report("exporter override failed", failed_override)
@@ -524,7 +532,7 @@ def init(
         logger.warning("telemetry-dev: init() called again; replacing the previous client")
         try:
             previous.shutdown()
-        except BaseException as exc:
+        except Exception as exc:
             report_error(on_error, "failed to shut down the previous client", exc)
     return client
 
@@ -535,7 +543,7 @@ def get_client() -> Client | None:
 
 def flush(timeout_s: float = 10.0) -> FlushResult:
     """Force-flush pending traces, logs, and metrics (serverless-friendly), and return whether
-    telemetry reaches telemetry.dev. Never raises."""
+    telemetry reaches telemetry.dev. It raises only an interrupt, such as Ctrl-C, not a failure."""
     client = _client
     if client is None:
         return FlushResult(ok=False, reason=_shut_down_reason or "not_initialized")

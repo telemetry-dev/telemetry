@@ -18,6 +18,7 @@ from enum import Enum
 from typing import Any, TypeVar, cast
 
 import requests
+from opentelemetry import context as otel_context
 from opentelemetry.attributes import BoundedAttributes
 from opentelemetry.exporter.otlp.proto.common._log_encoder import encode_logs
 from opentelemetry.exporter.otlp.proto.common.trace_encoder import encode_spans
@@ -492,6 +493,18 @@ def exporting() -> Generator[None]:
         _export_state.depth -= 1
 
 
+@contextmanager
+def keeping_context() -> Generator[None]:
+    """Restores the current OpenTelemetry context after the block. The processors and the metric
+    reader of OpenTelemetry suppress instrumentation in the context during an export, and an
+    interrupt such as Ctrl-C passes them before they detach it."""
+    token = otel_context.attach(otel_context.get_current())
+    try:
+        yield
+    finally:
+        otel_context.detach(token)
+
+
 def _set_outcome(
     *,
     refused: requests.Response | None = None,
@@ -924,7 +937,7 @@ class ReportingSpanExporter(SpanExporter):
     def export(self, spans: Any) -> SpanExportResult:
         try:
             records = _follow_capture(list(spans), self._capture, self._probe, span_without_content)
-        except BaseException as exc:
+        except Exception as exc:
             self._failures.report("span export failed", export_failure("span", exc))
             return SpanExportResult.FAILURE
         with exporting():
@@ -939,7 +952,7 @@ class ReportingSpanExporter(SpanExporter):
                     label="span",
                     on_error=self._on_error,
                 )
-            except BaseException as exc:
+            except Exception as exc:
                 self._failures.report("span export failed", export_failure("span", exc))
                 return SpanExportResult.FAILURE
             if result is _Dropped.DROPPED:
@@ -956,6 +969,17 @@ class ReportingSpanExporter(SpanExporter):
 
     def shutdown(self) -> None:
         self._inner.shutdown()
+
+
+class NoOpSpanExporter(SpanExporter):
+    def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
+        return SpanExportResult.SUCCESS
+
+    def shutdown(self) -> None:
+        pass
+
+    def force_flush(self, timeout_millis: int = 30000) -> bool:
+        return True
 
 
 class ObservedExporter:
@@ -975,7 +999,7 @@ class ObservedExporter:
     def export(self, batch: Any) -> Any:
         try:
             result = self._inner.export(batch)
-        except BaseException as exc:
+        except Exception as exc:
             self._on_failure(exc)
             raise
         # By name: a log exporter written against OpenTelemetry's deprecated LogExporter returns
@@ -1019,7 +1043,7 @@ class ReportingLogExporter(LogRecordExporter):
     def export(self, batch: Any) -> LogRecordExportResult:
         try:
             records = _follow_capture(list(batch), self._capture, self._probe, _log_without_content)
-        except BaseException as exc:
+        except Exception as exc:
             self._failures.report("log export failed", export_failure("log", exc))
             return LogRecordExportResult.FAILURE
         with exporting():
@@ -1034,7 +1058,7 @@ class ReportingLogExporter(LogRecordExporter):
                     label="log",
                     on_error=self._on_error,
                 )
-            except BaseException as exc:
+            except Exception as exc:
                 self._failures.report("log export failed", export_failure("log", exc))
                 return LogRecordExportResult.FAILURE
             if result is _Dropped.DROPPED:

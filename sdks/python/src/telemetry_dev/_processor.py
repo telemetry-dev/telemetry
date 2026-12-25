@@ -20,6 +20,7 @@ from ._export import (
     ExportQueueBudget,
     _span_with_attributes,  # pyright: ignore[reportPrivateUsage]
     after_export,
+    keeping_context,
     resolve_byte_bound,
 )
 from ._metrics import MetricsRecorder
@@ -111,6 +112,7 @@ class StampingSpanProcessor(SpanProcessor):
             report_error(self._on_error, "failed to stamp propagated attributes", exc)
         self._inner.on_start(span, parent_context)
 
+    @keeping_context()
     def on_end(self, span: ReadableSpan) -> None:
         try:
             context = span.context

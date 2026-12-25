@@ -167,7 +167,12 @@ def _send(
             body: bytes = response.read()
     except urllib.error.HTTPError as exc:
         with exc:
-            code, message = _code_and_message(exc.code, exc.read())
+            try:
+                body = exc.read()
+            except (OSError, http.client.HTTPException):
+                # The body stalled or was cut off. The status still says whether to try again.
+                body = b""
+            code, message = _code_and_message(exc.code, body)
             return _Failure(
                 error_type(code, message, exc.code),
                 code,

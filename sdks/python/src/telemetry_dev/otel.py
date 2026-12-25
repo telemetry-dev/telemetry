@@ -7,7 +7,7 @@ opentelemetry-distro, ...) to ship its spans to telemetry.dev without calling
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 
 from opentelemetry.context import Context
 from opentelemetry.exporter.otlp.proto.http import Compression
@@ -19,7 +19,7 @@ from opentelemetry.sdk.metrics.export import (
 )
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor
-from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
+from opentelemetry.sdk.trace.export import SpanExporter
 
 from ._capture import DEFAULT_MAX_STREAM_BYTES
 from ._capture_policy import CapturePolicy, capture_probe
@@ -27,8 +27,10 @@ from ._config import SDK_VERSION, report_error, resolve_config, warn_missing_api
 from ._export import (
     DEFAULT_MAX_QUEUE_BYTES,
     ExportFailures,
+    NoOpSpanExporter,
     ReportingSpanExporter,
     after_export,
+    keeping_context,
     otlp_session,
     resolve_byte_bound,
 )
@@ -41,17 +43,6 @@ __all__ = ["ExportMode", "TelemetrySpanProcessor", "create_telemetry_span_export
 _EXPORTER_TIMEOUT_S = 10.0
 _BATCHED_METRIC_INTERVAL_MILLIS = 60_000
 _DORMANT_METRIC_INTERVAL_MILLIS = 2**31 - 1
-
-
-class _NoOpSpanExporter(SpanExporter):
-    def export(self, spans: Sequence[ReadableSpan]) -> SpanExportResult:
-        return SpanExportResult.SUCCESS
-
-    def shutdown(self) -> None:
-        pass
-
-    def force_flush(self, timeout_millis: int = 30000) -> bool:
-        return True
 
 
 def _otlp_span_exporter(
@@ -102,7 +93,7 @@ def create_telemetry_span_exporter(
     requests, and a span over the limit has its longest string attributes cut.
     """
     exporter = _otlp_span_exporter(api_key, base_url, timeout, ExportFailures(None))
-    return _NoOpSpanExporter() if exporter is None else exporter
+    return NoOpSpanExporter() if exporter is None else exporter
 
 
 class TelemetrySpanProcessor(SpanProcessor):
@@ -221,14 +212,15 @@ class TelemetrySpanProcessor(SpanProcessor):
         if self._inner is not None:
             try:
                 self._inner.shutdown()
-            except BaseException as exc:
+            except Exception as exc:
                 report_error(self._on_error, "span processor shutdown failed", exc)
         if self._meter_provider is not None:
             try:
                 self._meter_provider.shutdown(timeout_millis=30_000)
-            except BaseException as exc:
+            except Exception as exc:
                 report_error(self._on_error, "metric provider shutdown failed", exc)
 
+    @keeping_context()
     def force_flush(self, timeout_millis: int = 30000) -> bool:
         if after_export((self, "flush"), lambda: self.force_flush(timeout_millis)):
             return False
@@ -236,13 +228,13 @@ class TelemetrySpanProcessor(SpanProcessor):
         if self._inner is not None:
             try:
                 ok = self._inner.force_flush(timeout_millis)
-            except BaseException as exc:
+            except Exception as exc:
                 report_error(self._on_error, "span processor force_flush failed", exc)
                 ok = False
         if self._meter_provider is not None:
             try:
                 ok = self._meter_provider.force_flush(timeout_millis=timeout_millis) and ok
-            except BaseException as exc:
+            except Exception as exc:
                 report_error(self._on_error, "metric provider force_flush failed", exc)
                 ok = False
         return ok

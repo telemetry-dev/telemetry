@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import functools
 import inspect
-from collections.abc import Callable, Mapping
+from collections.abc import AsyncGenerator, Callable, Generator, Mapping
 from typing import Any, TypeVar, overload
 
 from ._client import get_client
@@ -82,38 +82,46 @@ def observe(
         if inspect.isasyncgenfunction(fn):
 
             @functools.wraps(fn)
-            async def async_gen_wrapper(*args: Any, **kwargs: Any) -> Any:
-                client = get_client()
-                if client is None or not client.enabled:
-                    async for item in fn(*args, **kwargs):
-                        yield item
-                    return
+            async def async_gen_wrapper(*args: Any, **kwargs: Any) -> AsyncGenerator[Any, Any]:
+                # Without an enabled client, the handle does nothing.
                 handle = open_span(args, kwargs)
                 try:
-                    async for item in fn(*args, **kwargs):
-                        yield item
+                    # What `yield from` does, which an async generator cannot use.
+                    gen: AsyncGenerator[Any, Any] = fn(*args, **kwargs)
+                    item = await gen.__anext__()
+                    while True:
+                        try:
+                            sent = yield item
+                        except GeneratorExit:
+                            await gen.aclose()
+                            raise
+                        except BaseException as exc:
+                            item = await gen.athrow(exc)
+                        else:
+                            item = await gen.asend(sent)
+                except StopAsyncIteration:
+                    handle.end()
                 except GeneratorExit:
                     handle.end()
                     raise
                 except BaseException as exc:
                     handle.end(error=exc)
                     raise
-                else:
-                    handle.end()
 
             return async_gen_wrapper  # type: ignore[return-value]
 
         if inspect.isgeneratorfunction(fn):
 
             @functools.wraps(fn)
-            def gen_wrapper(*args: Any, **kwargs: Any) -> Any:
+            def gen_wrapper(*args: Any, **kwargs: Any) -> Generator[Any, Any, Any]:
                 client = get_client()
                 if client is None or not client.enabled:
-                    yield from fn(*args, **kwargs)
-                    return
+                    gen: Generator[Any, Any, Any] = fn(*args, **kwargs)
+                    return (yield from gen)
                 handle = open_span(args, kwargs)
                 try:
-                    yield from fn(*args, **kwargs)
+                    gen = fn(*args, **kwargs)
+                    result = yield from gen
                 except GeneratorExit:
                     handle.end()
                     raise
@@ -121,7 +129,10 @@ def observe(
                     handle.end(error=exc)
                     raise
                 else:
+                    if result is not None:
+                        handle.update(output=result)
                     handle.end()
+                    return result
 
             return gen_wrapper  # type: ignore[return-value]
 

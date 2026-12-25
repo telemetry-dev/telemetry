@@ -69,6 +69,7 @@ from ._serialize import (
     json_dumps,
     serialize_content,
     utf16_length,
+    well_formed,
 )
 
 
@@ -441,7 +442,7 @@ def _tool_definitions(
 def _apply_fields(client: Client, span: Span, state: _SpanState, fields: dict[str, Any]) -> None:
     name = fields.get("name")
     if name is not None:
-        span.update_name(name)
+        span.update_name(well_formed(name))
     attrs = _fields_to_attributes(client, state, fields)
     if state.prompt_from_scope:
         attrs = _without_prompt(attrs)
@@ -841,6 +842,7 @@ def start_span(
     if client is None or not client.enabled or client.tracer is None:
         return _noop_handle()
     try:
+        name = well_formed(name)
         operation = SPAN_TYPE_TO_OPERATION.get(type)
         if operation is None:
             logger.debug("telemetry-dev: unknown span type %r; using 'span'", type)
