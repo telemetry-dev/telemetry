@@ -345,6 +345,31 @@ test("a failed tool call records ERROR status and an exception event", async () 
   ).not.toContain("private");
 });
 
+test("a tool error that cannot be converted to a string still ends its span", async () => {
+  const { spanBatches, metrics, overrides } = makeCapture();
+
+  const integ = telemetryDev(
+    { apiKey: "td_live_test", environment: "test", serviceName: "svc" },
+    overrides,
+  );
+
+  integ.onStart?.({ model, prompt: "use tools" });
+  integ.onToolCallFinish?.({
+    toolCall: { toolCallId: "a", toolName: "t1", input: {} },
+    durationMs: 10,
+    success: false,
+    error: Object.create(null),
+  });
+  await integ.onFinish?.({ text: "done", finishReason: "stop" });
+
+  const spans = spanBatches[0]!;
+  const tool = byOperation(spans, "execute_tool")[0]!;
+  expect(tool.status.code).toBe(SpanStatusCode.ERROR);
+  expect(event(tool, "exception")?.attributes?.["exception.message"]).toBe("Tool execution failed");
+  expect(byOperation(spans, "invoke_agent")).toHaveLength(1);
+  expect(metrics).toHaveLength(1);
+});
+
 test("the mask rewrites every exported payload", async () => {
   const { spanBatches, overrides } = makeCapture();
   const keys = new Set<string>();

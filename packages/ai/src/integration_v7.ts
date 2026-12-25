@@ -2,7 +2,6 @@ import {
   type Attributes,
   type Context,
   context as otelContext,
-  ROOT_CONTEXT,
   type Span,
   SpanKind,
   SpanStatusCode,
@@ -419,7 +418,7 @@ interface CallState {
   samplingAttributes: Attributes;
   steps: Map<number, StepState>;
   currentStepNumber: number | null;
-  toolStarts: Map<string, Date>;
+  toolStarts: Map<string, { toolCall: V7ToolCall; startedAt: Date }>;
   // Tool spans opened by the executeTool wrapper, keyed by toolCallId; consumed at
   // onToolExecutionEnd (or closed by closeOpenChildSpans on failure/abort).
   toolSpans: Map<string, { span: Span; startedAt: Date }>;
@@ -488,6 +487,17 @@ function createV7Hooks(
     state.userId = next.userId;
     state.restMetadata = next.restMetadata;
   };
+
+  const toolCallAttributes = (state: CallState, toolCall: V7ToolCall): Attributes =>
+    omitUndefined({
+      "gen_ai.operation.name": "execute_tool",
+      "gen_ai.tool.name": toolCall.toolName,
+      "gen_ai.tool.call.id": toolCall.toolCallId,
+      ...conversationAttributes(state),
+      "gen_ai.tool.call.arguments": state.recordInputs
+        ? maskedAttr("gen_ai.tool.call.arguments", toolCall.input)
+        : undefined,
+    });
 
   // Base identity attributes for the root span; shared by the onEnd/onError/onAbort exits so a
   // failed or aborted call is attributed (provider/model/user/session/metadata) like a completed
@@ -1118,7 +1128,10 @@ function createV7Hooks(
       state.evaluationSpan = undefined;
     }
 
-    for (const tool of state.toolSpans.values()) {
+    for (const [toolCallId, tool] of state.toolSpans) {
+      const start = state.toolStarts.get(toolCallId);
+
+      if (start) tool.span.setAttributes(toolCallAttributes(state, start.toolCall));
       close(tool.span);
       state.hasToolSpan = true;
     }
@@ -1127,9 +1140,10 @@ function createV7Hooks(
   };
 
   const finishCall = async (state: CallState, callId: string) => {
+    // Before the flush, which rejects when the export fails and onError throws.
+    calls.delete(callId);
     recordQueuedMetrics(state);
     await emitter.flush([state.rootSpan, ...state.childSpans]);
-    calls.delete(callId);
   };
 
   const integration: TelemetryDevIntegration = {
@@ -1193,7 +1207,7 @@ function createV7Hooks(
         const state: CallState = {
           opKind,
           rootSpan,
-          rootCtx: trace.setSpan(ROOT_CONTEXT, rootSpan),
+          rootCtx: trace.setSpan(otelContext.active(), rootSpan),
           rootStartedAt: startedAt,
           provider: providerLabel(e.provider),
           model: e.modelId,
@@ -1462,7 +1476,10 @@ function createV7Hooks(
 
         if (!state) return;
         const e = event as V7ToolExecutionStartEvent;
-        state.toolStarts.set(e.toolCall.toolCallId, new Date());
+        state.toolStarts.set(e.toolCall.toolCallId, {
+          toolCall: e.toolCall,
+          startedAt: new Date(),
+        });
       } catch (err) {
         reportTelemetryError(onError, err);
       }
@@ -1478,7 +1495,7 @@ function createV7Hooks(
 
       if (state) {
         try {
-          const startedAt = state.toolStarts.get(toolCallId) ?? new Date();
+          const startedAt = state.toolStarts.get(toolCallId)?.startedAt ?? new Date();
 
           const parentCtx =
             (state.currentStepNumber != null
@@ -1511,13 +1528,7 @@ function createV7Hooks(
         const success = e.toolOutput.type === "tool-result";
 
         const attributes = omitUndefined({
-          "gen_ai.operation.name": "execute_tool",
-          "gen_ai.tool.name": e.toolCall.toolName,
-          "gen_ai.tool.call.id": e.toolCall.toolCallId,
-          ...conversationAttributes(state),
-          "gen_ai.tool.call.arguments": state.recordInputs
-            ? maskedAttr("gen_ai.tool.call.arguments", e.toolCall.input)
-            : undefined,
+          ...toolCallAttributes(state, e.toolCall),
           "gen_ai.tool.call.result":
             success && state.recordOutputs && "output" in e.toolOutput
               ? maskedAttr("gen_ai.tool.call.result", e.toolOutput.output)
@@ -1533,7 +1544,7 @@ function createV7Hooks(
           span.setAttributes(attributes);
         } else {
           const started =
-            state.toolStarts.get(e.toolCall.toolCallId) ??
+            state.toolStarts.get(e.toolCall.toolCallId)?.startedAt ??
             new Date(endedAt.getTime() - e.toolExecutionMs);
 
           const startedAt = started.getTime() <= endedAt.getTime() ? started : state.rootStartedAt;
@@ -1811,7 +1822,7 @@ function createV7Hooks(
         calls.set(e.callId, {
           opKind: "evaluate",
           rootSpan,
-          rootCtx: trace.setSpan(ROOT_CONTEXT, rootSpan),
+          rootCtx: trace.setSpan(otelContext.active(), rootSpan),
           rootStartedAt: startedAt,
           provider: providerLabel(e.provider),
           model: e.modelId,
