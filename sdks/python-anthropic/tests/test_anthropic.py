@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import gc
 import importlib
 import importlib.util
@@ -13,7 +14,7 @@ import time
 import tracemalloc
 import types
 from collections.abc import AsyncIterator, Callable, Coroutine, Iterator, Mapping, Sequence
-from io import StringIO
+from io import BytesIO, StringIO
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
@@ -169,6 +170,30 @@ def failing_async_sse_response(events: Sequence[Mapping[str, Any]], message: str
         stream=FailingAsyncByteStream(named_sse_body(events), message),
         headers={"Content-Type": "text/event-stream"},
     )
+
+
+class ConnectionByteStream(httpx.SyncByteStream, httpx.AsyncByteStream):
+    """Sends one event per read and, like a connection, cannot be read after it is closed."""
+
+    def __init__(self, events: Sequence[Mapping[str, Any]]) -> None:
+        self._events = events
+        self._closed = False
+
+    def __iter__(self) -> Iterator[bytes]:
+        for event in self._events:
+            if self._closed:
+                raise httpx.ReadError("connection closed")
+            yield named_sse_body([event])
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for chunk in self:
+            yield chunk
+
+    def close(self) -> None:
+        self._closed = True
+
+    async def aclose(self) -> None:
+        self._closed = True
 
 
 def sync_client(handler: SyncHandler) -> Anthropic:
@@ -721,6 +746,26 @@ def test_create_normalizes_nested_iterable_content_before_capture(
     assert json.loads(str(a["gen_ai.input.messages"])) == expected
 
 
+def test_create_leaves_a_base64_file_for_the_sdk_to_read(memory: SimpleNamespace) -> None:
+    requests: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request_json(request))
+        return json_response(message_payload())
+
+    client = wrapped_sync_client(handler)
+    source = {"type": "base64", "media_type": "image/png", "data": BytesIO(b"\x89PNG\r\n\x1a\n")}
+    client.messages.create(
+        model="claude-sonnet-4-6",
+        max_tokens=64,
+        messages=[{"role": "user", "content": [{"type": "image", "source": source}]}],
+    )
+
+    assert requests[0]["messages"][0]["content"][0]["source"]["data"] == "iVBORw0KGgo="
+    (message,) = json.loads(str(attrs(only_span(memory))["gen_ai.input.messages"]))
+    assert message["content"][0]["source"]["data"].startswith("<_io.BytesIO")
+
+
 def test_tool_use_response_output_is_preserved(memory: SimpleNamespace) -> None:
     tool_use = {
         "type": "tool_use",
@@ -1247,6 +1292,57 @@ def test_stream_close_ends_partial_span_once(memory: SimpleNamespace) -> None:
     ]
     assert "gen_ai.response.finish_reasons" not in a
     assert a["telemetry.dev.capture.truncated"] is True
+
+
+@pytest.mark.parametrize("async_mode", [False, True])
+async def test_stream_loop_break_ends_the_span_and_leaves_the_stream_readable(
+    memory: SimpleNamespace, async_mode: bool
+) -> None:
+    response = httpx.Response(
+        200,
+        stream=ConnectionByteStream(stream_events()),
+        headers={"Content-Type": "text/event-stream"},
+    )
+    if async_mode:
+
+        async def handler(_request: httpx.Request) -> httpx.Response:
+            return response
+
+        client = wrapped_async_client(handler)
+        stream = await client.messages.create(
+            model="claude-sonnet-4-6", max_tokens=64, messages=MESSAGES, stream=True
+        )
+        async for event in stream:
+            if event.type == "content_block_delta":
+                break
+        # The event loop closes the iterator that the broken loop dropped.
+        await asyncio.sleep(0.01)
+        a = attrs(only_span(memory))
+        rest = [event async for event in stream]
+        await client.close()
+    else:
+        client = wrapped_sync_client(lambda _request: response)
+        stream = client.messages.create(
+            model="claude-sonnet-4-6", max_tokens=64, messages=MESSAGES, stream=True
+        )
+        for event in stream:
+            if event.type == "content_block_delta":
+                break
+        a = attrs(only_span(memory))
+        rest = list(stream)
+
+    assert json.loads(str(a["gen_ai.output.messages"])) == [
+        {"role": "assistant", "content": [{"type": "text", "text": "Hello"}]}
+    ]
+    assert a["telemetry.dev.capture.truncated"] is True
+    assert [event.type for event in rest] == [
+        "content_block_delta",
+        "content_block_stop",
+        "message_delta",
+        "message_stop",
+    ]
+    assert response.is_closed
+    only_span(memory)
 
 
 def test_masked_stream_close_omits_partial_output(make: Any) -> None:
