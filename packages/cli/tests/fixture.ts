@@ -377,6 +377,7 @@ const ofKind = (kind: unknown, paged: boolean, window: unknown) => {
     (finding) =>
       (kind === undefined || finding.kind === kind) &&
       (serverState.possibleIssues || ["alert", "check"].includes(finding.kind)) &&
+      (serverState.runFailures || finding.kind !== "run_failure") &&
       (!serverState.onlyPossibleIssues || !["alert", "check"].includes(finding.kind)),
   );
 
@@ -395,6 +396,9 @@ const ofKind = (kind: unknown, paged: boolean, window: unknown) => {
       ...(serverState.possibleIssues && {
         reported_failures: counted("reported_failure", all.counts.reported_failures),
         policy_breaks: counted("policy_break", all.counts.policy_breaks),
+        ...(serverState.runFailures && {
+          run_failures: counted("run_failure", all.counts.run_failures),
+        }),
       }),
     },
     findings: paged ? listed.slice(0, 1) : listed,
@@ -403,7 +407,14 @@ const ofKind = (kind: unknown, paged: boolean, window: unknown) => {
 };
 
 export const findings = () => ({
-  counts: { alerts: 1, open_alerts: 1, checks: 1, reported_failures: 1, policy_breaks: 1 },
+  counts: {
+    alerts: 1,
+    open_alerts: 1,
+    checks: 1,
+    reported_failures: 1,
+    run_failures: 1,
+    policy_breaks: 1,
+  },
   findings: [
     {
       kind: "reported_failure",
@@ -418,6 +429,23 @@ export const findings = () => ({
       trace_id: PARALLEL_TRACE_ID,
       span_id: null,
       next_message_url: `https://telemetry.dev/o/org_1/p/proj_1/traces/${QUIET_TRACE_ID}`,
+      occurrences: null,
+      breaks: null,
+    },
+    {
+      kind: "run_failure",
+      id: "c".repeat(64),
+      at: minutesAgo(6),
+      status: "open",
+      resolved_at: null,
+      source: "run_failure",
+      title: "Backend timeout",
+      summary: "The billing_lookup tool timed out at turn 2.",
+      url: `https://telemetry.dev/o/org_1/p/proj_1/traces/${QUIET_TRACE_ID}?span=r1`,
+      trace_id: QUIET_TRACE_ID,
+      span_id: "r1",
+      next_message_url: null,
+      occurrences: serverState.runFailureOccurrences,
       breaks: null,
     },
     {
@@ -433,6 +461,7 @@ export const findings = () => ({
       trace_id: QUIET_TRACE_ID,
       span_id: "b1",
       next_message_url: null,
+      occurrences: null,
       breaks: [{ call: "cancel_order", rule_source: "instructions" }],
     },
     {
@@ -766,9 +795,12 @@ const server = () => {
             (!serverState.possibleIssues &&
               args.kind !== undefined &&
               args.kind !== "alert" &&
-              args.kind !== "check")
+              args.kind !== "check") ||
+            (!serverState.runFailures && args.kind === "run_failure")
           ? new ToolFailure(
-              'Input validation error: Invalid arguments for tool list_findings: kind: Expected "alert" | "check"',
+              serverState.possibleIssues
+                ? 'Input validation error: Invalid arguments for tool list_findings: kind: Expected "alert" | "check" | "reported_failure" | "policy_break"'
+                : 'Input validation error: Invalid arguments for tool list_findings: kind: Expected "alert" | "check"',
               undefined,
             )
           : ofKind(args.kind, args.limit === 1, window);
@@ -822,6 +854,10 @@ export const serverState = {
   findings: true,
   /** list_findings lists possible issues; false acts as a server from before them. */
   possibleIssues: true,
+  /** list_findings lists run_failure; false acts as a server from before run failures. */
+  runFailures: true,
+  /** Occurrences reported on the fixture run_failure row. */
+  runFailureOccurrences: 3,
   /** list_findings finds possible issues and no alert or failed check. */
   onlyPossibleIssues: false,
   /** list_findings refuses every call with the kind validation error, to test refusals of kinds that aren't possible ones. */

@@ -247,9 +247,9 @@ const COMMANDS: Readonly<Record<string, Command>> = {
       until,
       kind: {
         type: "string",
-        value: "alert|check|reported_failure|policy_break",
+        value: "kind",
         description:
-          "Only one kind; naming reported_failure or policy_break also makes them set exit code 3",
+          "alert, check, reported_failure, run_failure, or policy_break; naming a possible issue kind also makes it set exit code 3",
       },
       limit,
       cursor,

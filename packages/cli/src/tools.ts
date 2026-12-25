@@ -165,14 +165,18 @@ export type UsageSummary = {
 export type Finding = {
   /**
    * An alert, a failed check, or a possible issue of the Issues page: a run whose user said in the
-   * next message that the agent's work failed (`reported_failure`), or a run that made a call its
+   * next message that the agent's work failed (`reported_failure`), a confirmed agent failure
+   * grouped across one or more runs (`run_failure`), or a legacy run that made a call its
    * instructions or the user ruled out (`policy_break`). A model judges possible issues.
    */
-  kind: "alert" | "check" | "reported_failure" | "policy_break";
+  kind: "alert" | "check" | "reported_failure" | "run_failure" | "policy_break";
   id: string;
-  /** When the alert opened, the check failed, the user said the next message, or the run started. */
+  /** When the alert opened, the check failed, the user said the next message, or the latest matching run started. */
   at: string;
-  /** A possible issue's status is a member's mark: `fixed` when it was right, `not_a_problem` when not. */
+  /**
+   * A possible issue's status is a member's mark: `fixed` when it was right, `not_a_problem` when
+   * not; a `run_failure` marked `fixed` is `open` again when a newer run fails the same way.
+   */
   status: "open" | "resolved" | "failed" | "fixed" | "not_a_problem";
   resolved_at: string | null;
   /** The alert rule's kind, or the evaluator's name; the kind of a possible issue. */
@@ -183,8 +187,10 @@ export type Finding = {
   url: string;
   trace_id: string | null;
   span_id: string | null;
-  /** A reported failure's next message. Absent from servers from before possible issues. */
+  /** The next message for a reported failure, or for a run failure with a follow-up. Absent from servers from before possible issues. */
   next_message_url?: string | null;
+  /** Runs that hit a grouped `run_failure` in the window. Absent from servers from before run failures. */
+  occurrences?: number | null;
   /** A policy break's ruled-out calls. Absent from servers from before possible issues. */
   breaks?: Record<string, string | null>[] | null;
 };
@@ -198,7 +204,13 @@ export type FindingPage = {
     /** Absent from servers from before possible issues. */
     reported_failures?: number;
     policy_breaks?: number;
+    /** Absent from servers from before run failures. */
+    run_failures?: number;
   };
+  /** Members' marks on possible issues over the recent review window. Absent from older servers. */
+  possible_reviews?: { days: number; reviewed: number; right: number };
+  /** False when the sign-in cannot read captured prompt or output text. Absent from older servers. */
+  text_included?: boolean;
   findings: Finding[];
   next_cursor: string | null;
 };

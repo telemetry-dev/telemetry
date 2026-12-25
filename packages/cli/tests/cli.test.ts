@@ -95,6 +95,8 @@ beforeEach(async () => {
     empty: false,
     findings: true,
     possibleIssues: true,
+    runFailures: true,
+    runFailureOccurrences: 3,
     onlyPossibleIssues: false,
     refuseKind: false,
   });
@@ -1828,9 +1830,12 @@ test("findings lists what went wrong since a time and exits 3, or 0 when nothing
   const human = await run("findings", "--since", "2026-11-06T14:00:00Z");
   expect(human.code).toBe(3);
   expect(human.stdout).toMatch(
-    /^4 findings from .* · 1 alert \(1 open\) · 1 failed check · 2 possible issues, judged by a model, which don't set exit code 3\n/,
+    /^5 findings from .* · 1 alert \(1 open\) · 1 failed check · 3 possible issues, judged by a model, which don't set exit code 3\n/,
   );
   expect(human.stdout).toContain("reported_failure  not_a_problem");
+  expect(human.stdout).toContain(
+    "Backend timeout (3 runs): The billing_lookup tool timed out at turn 2.",
+  );
   expect(human.stdout).toContain(
     "lookup_order fails more often: lookup_order failed on 40% of calls.",
   );
@@ -1882,6 +1887,40 @@ test("findings lists possible issues without failing a run on them unless --kind
   );
   expect(calls.at(-1)?.args).toMatchObject({ kind: "reported_failure" });
 
+  const runFailures = await run("findings", "--kind", "run_failure");
+  expect(runFailures.code).toBe(3);
+  expect(runFailures.stdout).toMatch(/^1 finding from [^·]* · 1 run failure\n/);
+  expect(runFailures.stdout).toContain("run_failure");
+  expect(runFailures.stdout).toContain(
+    "Backend timeout (3 runs): The billing_lookup tool timed out at turn 2.",
+  );
+  expect(runFailures.stderr).toContain(
+    `Inspect the run of the newest possible issue: telemetry trace ${QUIET_TRACE_ID}`,
+  );
+  expect(calls.at(-1)?.args).toMatchObject({ kind: "run_failure" });
+
+  const runFailuresJson = await run("findings", "--kind", "run_failure", "--json");
+  expect(runFailuresJson.code).toBe(3);
+  expect(JSON.parse(runFailuresJson.stdout)).toMatchObject({
+    counts: { run_failures: 1 },
+    findings: [{ kind: "run_failure", occurrences: 3 }],
+  });
+
+  // A single-run failure omits the run count suffix, and an empty window exits 0.
+  serverState.runFailureOccurrences = 1;
+  const singleRun = await run("findings", "--kind", "run_failure");
+  expect(singleRun.code).toBe(3);
+  expect(singleRun.stdout).toContain(
+    "Backend timeout: The billing_lookup tool timed out at turn 2.",
+  );
+  expect(singleRun.stdout).not.toContain("(1 run");
+  serverState.runFailureOccurrences = 3;
+
+  serverState.empty = true;
+  const emptyRunFailures = await run("findings", "--kind", "run_failure");
+  expect(emptyRunFailures.code).toBe(0);
+  serverState.empty = false;
+
   const breaks = await run("findings", "--kind", "policy_break");
   expect(breaks.code).toBe(3);
   expect(breaks.stdout).toMatch(/^1 finding from [^·]* · 1 policy break\n/);
@@ -1891,13 +1930,28 @@ test("findings lists possible issues without failing a run on them unless --kind
   const unnamed = await run("findings");
   expect(unnamed.code).toBe(0);
   expect(unnamed.stdout).toMatch(
-    /^2 findings from .* · 2 possible issues, judged by a model, which don't set exit code 3\n/,
+    /^3 findings from .* · 3 possible issues, judged by a model, which don't set exit code 3\n/,
   );
   serverState.onlyPossibleIssues = false;
 
   // The newest failed check stays the suggestion when a possible issue is newer.
   const all = await run("findings");
   expect(all.stderr).toContain(`Inspect the newest failed check: telemetry trace ${TRACE_ID}`);
+});
+
+test("findings against a deployment from before run failures counts what it lists", async () => {
+  await signIn(PROJECTS[0]);
+  serverState.runFailures = false;
+
+  const human = await run("findings");
+  expect(human.code).toBe(3);
+  expect(human.stdout).toMatch(
+    /^4 findings from .* · 1 alert \(1 open\) · 1 failed check · 2 possible issues, judged by a model, which don't set exit code 3\n/,
+  );
+
+  const refused = await run("findings", "--kind", "run_failure", "--json");
+  expect(refused).toMatchObject({ code: 1, stdout: "" });
+  expect(JSON.parse(refused.stderr).error).toMatchObject({ code: "server_unsupported" });
 });
 
 test("findings against a deployment from before possible issues counts what it lists", async () => {
