@@ -21,6 +21,7 @@ import {
 import { resolveConfig, type ResolvedConfig, type TelemetryDevOptions } from "./config.ts";
 import {
   contentAttr,
+  errorDetail,
   providerLabel,
   reportTelemetryError,
   readId,
@@ -31,7 +32,6 @@ import {
   type JsonValue,
   type ToolDefinition,
   toolDefinitionsAttr,
-  unknownErrorMessage,
 } from "./shared.ts";
 
 // Structural shapes of the ai@6 telemetry events the hooks read. Declared locally because the
@@ -515,10 +515,7 @@ function createV6Hooks(config: ResolvedConfig, emitter: GenerationEmitter) {
 
         if (!e.success) {
           const message =
-            maskedAttr(
-              "exception.message",
-              e.error instanceof Error ? e.error.message : unknownErrorMessage(e.error),
-            ) ?? "Tool execution failed";
+            maskedAttr("exception.message", errorDetail(e.error)) ?? "Tool execution failed";
 
           const errorType = errorTypeOf(e.error, "tool_error");
           span.setStatus({ code: SpanStatusCode.ERROR });

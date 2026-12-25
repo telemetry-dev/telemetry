@@ -4287,6 +4287,52 @@ test("a caller that suppresses tracing sends no spans", async () => {
   }
 });
 
+test.each([
+  [
+    "aborts",
+    (integ: V7Integration, callId: string) => integ.onAbort?.({ callId }),
+    SpanStatusCode.UNSET,
+  ],
+  [
+    "fails",
+    (integ: V7Integration, callId: string) => integ.onError?.({ callId, error: new Error("boom") }),
+    SpanStatusCode.ERROR,
+  ],
+])("a tool that still runs when the call %s keeps its attributes", async (_case, end, status) => {
+  const { spanBatches, overrides } = makeCapture();
+  const integ = telemetryDev(baseOptions, overrides);
+  const callId = "call-running-tool";
+
+  integ.onStart?.({
+    callId,
+    operationId: "ai.streamText",
+    provider: "openai",
+    modelId: "gpt-4o",
+    runtimeContext: { sessionId: "s-running-tool" },
+  });
+  integ.onStepStart?.({ callId, stepNumber: 0 });
+  integ.onToolExecutionStart?.({
+    callId,
+    toolCall: { toolCallId: "t-running", toolName: "lookup", input: { q: "x" } },
+  });
+  void integ.executeTool?.({
+    callId,
+    toolCallId: "t-running",
+    execute: () => new Promise(() => {}),
+  });
+  await end(integ, callId);
+
+  const tool = spanBatches[0]!.find((s) => s.name === "execute_tool")!;
+  expect(tool.status.code).toBe(status);
+  expect(tool.attributes).toMatchObject({
+    "gen_ai.operation.name": "execute_tool",
+    "gen_ai.tool.name": "lookup",
+    "gen_ai.tool.call.id": "t-running",
+    "gen_ai.tool.call.arguments": '{"q":"x"}',
+    "gen_ai.conversation.id": "s-running-tool",
+  });
+});
+
 test("a call ends once when its export fails and onError throws", async () => {
   const sendSpans = vi.fn(async () => {
     throw new Error("export failed");
