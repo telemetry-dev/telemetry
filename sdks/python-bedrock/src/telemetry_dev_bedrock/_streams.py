@@ -484,11 +484,16 @@ class InvokeModelStreamState(StreamState):
                     }
                 )
             )
-        if isinstance(parsed, dict) and isinstance(parsed.get("delta"), dict):
-            delta = parsed["delta"]
+        if isinstance(parsed, dict):
+            delta = _dict(parsed.get("delta"))
+            nova_delta = _dict(_dict(parsed.get("contentBlockDelta")).get("delta"))
             if any(
                 isinstance(value, str) and bool(value)
-                for value in (delta.get("thinking"), delta.get("partial_json"))
+                for value in (
+                    delta.get("thinking"),
+                    delta.get("partial_json"),
+                    _dict(nova_delta.get("toolUse")).get("input"),
+                )
             ):
                 return True
         return bool(_text_from_provider_chunk(parsed))

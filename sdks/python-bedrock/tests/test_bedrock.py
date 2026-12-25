@@ -917,6 +917,8 @@ def test_chunk_timing_includes_reasoning_and_tool_arguments_not_usage(
             {"delta": {"signature": "signature"}},
             {"delta": {"partial_json": '{"city":'}},
             {"delta": {"partial_json": ""}},
+            {"contentBlockDelta": {"delta": {"toolUse": {"input": '{"city":'}}}},
+            {"contentBlockDelta": {"delta": {"toolUse": {"input": ""}}}},
         ]
     ]
     client = _client("bedrock-runtime")
@@ -928,7 +930,7 @@ def test_chunk_timing_includes_reasoning_and_tool_arguments_not_usage(
         body=_body({"messages": [], "max_tokens": 10}),
     )
     assert list(response["body"]) == events
-    assert len(calls) == 2
+    assert len(calls) == 3
 
 
 def test_invoke_model_stream_bounds_content_but_keeps_terminal_metadata(
@@ -1813,37 +1815,42 @@ def test_invoke_model_nova_sampling_fields(
 ) -> None:
     client = _client("bedrock-runtime")
     raw = _body({"output": {"message": {}}})
+    samplings = [
+        {"topP": 0.9, "topK": 20, "maxTokens": 500},
+        {"top_p": 0.9, "top_k": 20, "max_new_tokens": 500},
+    ]
     _stub_api_call(
         client,
-        [{"body": StreamingBody(io.BytesIO(raw), len(raw))}],
+        [{"body": StreamingBody(io.BytesIO(raw), len(raw))} for _ in samplings],
         monkeypatch,
     )
     wrap_bedrock(client)
 
-    response = client.invoke_model(  # type: ignore[attr-defined]
-        modelId="amazon.nova-pro-v1:0",
-        contentType="application/json",
-        body=_body(
-            {
-                "messages": [],
-                "inferenceConfig": {
-                    "temperature": 0.4,
-                    "topP": 0.9,
-                    "topK": 20,
-                    "maxTokens": 500,
-                    "stopSequences": ["stop"],
-                },
-            }
-        ),
-    )
-    response["body"].read()
+    for sampling in samplings:
+        response = client.invoke_model(  # type: ignore[attr-defined]
+            modelId="amazon.nova-pro-v1:0",
+            contentType="application/json",
+            body=_body(
+                {
+                    "messages": [],
+                    "inferenceConfig": {
+                        "temperature": 0.4,
+                        "stopSequences": ["stop"],
+                        **sampling,
+                    },
+                }
+            ),
+        )
+        response["body"].read()
 
-    span = memory.span_exporter.get_finished_spans()[0]
-    assert span.attributes["gen_ai.request.temperature"] == 0.4
-    assert span.attributes["gen_ai.request.top_p"] == 0.9
-    assert span.attributes["gen_ai.request.top_k"] == 20
-    assert span.attributes["gen_ai.request.max_tokens"] == 500
-    assert span.attributes["gen_ai.request.stop_sequences"] == ("stop",)
+    spans = memory.span_exporter.get_finished_spans()
+    assert len(spans) == 2
+    for span in spans:
+        assert span.attributes["gen_ai.request.temperature"] == 0.4
+        assert span.attributes["gen_ai.request.top_p"] == 0.9
+        assert span.attributes["gen_ai.request.top_k"] == 20
+        assert span.attributes["gen_ai.request.max_tokens"] == 500
+        assert span.attributes["gen_ai.request.stop_sequences"] == ("stop",)
 
 
 def test_invoke_model_stream_titan_counts_finish_and_unrewindable_body(
