@@ -821,8 +821,12 @@ test("streaming aggregates chunks, preserves passthrough, and records time to fi
   ]);
 });
 
-test("streaming automatic function calls keep tool turns out of final output", async () => {
-  const spans = setupSpans();
+test.each([
+  { captureInput: true, captureOutput: true },
+  { captureInput: false, captureOutput: true },
+  { captureInput: false, captureOutput: false },
+])("streaming automatic function calls keep tool turns out of final output %j", async (capture) => {
+  const spans = setupSpans(capture);
   const requestContents = [{ role: "user", parts: [{ text: "Weather?" }] }];
 
   const expectedInput = [
@@ -900,10 +904,17 @@ test("streaming automatic function calls keep tool turns out of final output", a
 
   const span = await exportedSpan(spans);
   expect(requestContents).toEqual([{ role: "user", parts: [{ text: "Weather?" }] }]);
-  expect(messagesAttr(span, "gen_ai.input.messages")).toEqual(expectedInput);
-  expect(messagesAttr(span, "gen_ai.output.messages")).toEqual([
-    { role: "model", parts: [{ text: "Sunny." }] },
-  ]);
+
+  if (capture.captureInput)
+    expect(messagesAttr(span, "gen_ai.input.messages")).toEqual(expectedInput);
+  else expect(span.attributes["gen_ai.input.messages"]).toBeUndefined();
+
+  if (capture.captureOutput)
+    expect(messagesAttr(span, "gen_ai.output.messages")).toEqual([
+      { role: "model", parts: [{ text: "Sunny." }] },
+    ]);
+  else expect(span.attributes["gen_ai.output.messages"]).toBeUndefined();
+
   expect(span.attributes["google_genai.automatic_function_calling"]).toBe(true);
   expect(span.attributes["gen_ai.response.id"]).toBe("afc_2");
   expect(span.attributes["gen_ai.usage.input_tokens"]).toBe(14);

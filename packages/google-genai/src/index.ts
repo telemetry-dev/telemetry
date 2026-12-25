@@ -1441,8 +1441,6 @@ class StreamAggregator {
   }
 
   private ensureAfcHistory(): unknown[] {
-    this.automaticFunctionCalling = true;
-
     if (!captureEnabled("input")) return [];
 
     if (!this.afcHistory) {
@@ -1588,13 +1586,14 @@ class StreamAggregator {
 
     for (const candidate of candidates) {
       const candidateRecord = asRecord(candidate) ?? {};
-      const content = capturesContent ? asRecord(candidateRecord.content) : undefined;
+      const content = asRecord(candidateRecord.content);
 
       if (content && hasFunctionResponse(content)) {
+        this.automaticFunctionCalling = true;
         let capture: ReturnType<typeof boundedTelemetryCapture> | undefined;
 
         try {
-          capture = boundedTelemetryCapture(copyContent(content));
+          if (captureEnabled("input")) capture = boundedTelemetryCapture(copyContent(content));
         } catch (cause) {
           this.loseAfcHistory(cause);
         }
@@ -1605,7 +1604,7 @@ class StreamAggregator {
         const appended =
           capturedContent !== undefined && this.appendAfcHistory(copyContent(capturedContent));
 
-        if (capture?.truncated && captureEnabled("input")) {
+        if (capture?.truncated) {
           this.afcCaptureTruncated = true;
 
           if (appended) this.afcInputIncomplete = true;
@@ -1638,7 +1637,7 @@ class StreamAggregator {
         this.candidates.set(index, state);
       }
 
-      if (content) {
+      if (capturesContent && content) {
         const roleCapture = boundedTelemetryCaptureDetails(content.role);
 
         if (roleCapture.truncated) this.outputCaptureTruncated = true;
