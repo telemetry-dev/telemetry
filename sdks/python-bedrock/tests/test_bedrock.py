@@ -221,6 +221,7 @@ def test_converse_happy_path(memory: SimpleNamespace, monkeypatch: pytest.Monkey
                             "source": {"s3Location": {"uri": "s3://bucket/key"}},
                         }
                     },
+                    {"guardContent": {"image": {"format": "png", "source": {"bytes": b"123"}}}},
                 ],
             }
         ],
@@ -303,6 +304,7 @@ def test_converse_happy_path(memory: SimpleNamespace, monkeypatch: pytest.Monkey
                     "modality": "document",
                     "mime_type": "txt",
                 },
+                {"type": "blob", "modality": "image", "mime_type": "image/png"},
             ],
         }
     ]
@@ -2007,7 +2009,13 @@ def test_embeddings_apply_guardrail_and_error(
     )
     embedding_response["body"].read()
     client.apply_guardrail(  # type: ignore[attr-defined]
-        guardrailIdentifier="gr-1", guardrailVersion="1", source="INPUT", content=[]
+        guardrailIdentifier="gr-1",
+        guardrailVersion="1",
+        source="INPUT",
+        content=[
+            {"text": {"text": "bad"}},
+            {"image": {"format": "png", "source": {"bytes": b"123"}}},
+        ],
     )
     with pytest.raises(ClientError):
         client.converse(modelId="m", messages=[])  # type: ignore[attr-defined]
@@ -2017,6 +2025,10 @@ def test_embeddings_apply_guardrail_and_error(
     assert embedding.attributes["gen_ai.output.type"] == "embedding"
     assert embedding.attributes["gen_ai.usage.input_tokens"] == 6
     assert guardrail.name == "apply_guardrail gr-1"
+    assert _json_attr(guardrail, "gen_ai.input.messages")["content"] == [
+        {"text": {"text": "bad"}},
+        {"type": "blob", "modality": "image", "mime_type": "image/png"},
+    ]
     assert guardrail.attributes["td.metadata.guardrail_action"] == "GUARDRAIL_INTERVENED"
     assert guardrail.attributes["gen_ai.response.id"] == "guardrail-1"
     assert guardrail.attributes["aws.http.status_code"] == 200

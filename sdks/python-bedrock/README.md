@@ -134,7 +134,7 @@ Converse messages follow the OpenTelemetry GenAI non-normative LLM-call examples
 - `toolUse` becomes `{ "type": "tool_call", "id", "name", "arguments" }`
 - `toolResult` becomes `{ "type": "tool_call_response", "id", "response" }`
 - reasoning text becomes `{ "type": "reasoning", "content" }`
-- image/document/video/audio bytes become blob parts without byte content
+- image/document/video/audio bytes become blob parts without byte content, also in `guardContent` blocks and in `ApplyGuardrail` content
 - S3/URI sources become `{ "type": "uri", "uri", "modality" }`
 
 InvokeModel captures provider-native JSON bodies verbatim. A body whose content type is not JSON is not captured, and that is not a failure. A JSON-typed or untyped body that is not UTF-8 or not valid JSON records no output, sets `telemetry.dev.capture.truncated`, and is reported to `on_error` (see below); a blank body records no output and is not a failure.
