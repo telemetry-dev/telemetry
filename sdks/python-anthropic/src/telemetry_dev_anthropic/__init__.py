@@ -530,19 +530,6 @@ def _clean_fields(fields: Mapping[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in fields.items() if value is not None}
 
 
-def _end_once(handle: telemetry_dev.SpanHandle) -> Callable[..., None]:
-    ended = False
-
-    def end(**fields: Any) -> None:
-        nonlocal ended
-        if ended:
-            return
-        ended = True
-        handle.end(**_clean_fields(fields))
-
-    return end
-
-
 def _stream_budget() -> telemetry_dev.CaptureBudget:
     # Older cores have no for_stream and bound each budget at 64 KiB on its own.
     for_stream = getattr(telemetry_dev.CaptureBudget, "for_stream", None)
@@ -1525,23 +1512,20 @@ def _stream_span_reporter(
     return report
 
 
-def _end_mapped_response(
-    handle: telemetry_dev.SpanHandle, end: Callable[..., None], response: Any
-) -> None:
+def _end_mapped_response(handle: telemetry_dev.SpanHandle, response: Any) -> None:
     try:
         fields = _messages_response(response)
     except Exception as exc:
         _stream_span_reporter(handle)(exc)
-        end(attributes={"telemetry.dev.capture.truncated": True})
+        handle.end(attributes={"telemetry.dev.capture.truncated": True})
         return
-    end(**fields)
+    handle.end(**_clean_fields(fields))
 
 
 class _InstrumentedStream:
     def __init__(self, inner: Any, handle: telemetry_dev.SpanHandle, started_at: float) -> None:
         self._inner = inner
         self._handle = handle
-        self._end = _end_once(handle)
         self._started_at = started_at
         self._mask_output_when_incomplete = handle.capture_masked
         self._state = _StreamState(handle.capture_output)
@@ -1567,7 +1551,7 @@ class _InstrumentedStream:
             )
             if error is not None:
                 fields["error"] = error
-            self._end(**fields)
+            self._handle.end(**_clean_fields(fields))
         finally:
             _release_budget(self._state.budget)
 
@@ -1632,7 +1616,6 @@ class _InstrumentedAsyncStream:
     def __init__(self, inner: Any, handle: telemetry_dev.SpanHandle, started_at: float) -> None:
         self._inner = inner
         self._handle = handle
-        self._end = _end_once(handle)
         self._started_at = started_at
         self._mask_output_when_incomplete = handle.capture_masked
         self._state = _StreamState(handle.capture_output)
@@ -1658,7 +1641,7 @@ class _InstrumentedAsyncStream:
             )
             if error is not None:
                 fields["error"] = error
-            self._end(**fields)
+            self._handle.end(**_clean_fields(fields))
         finally:
             _release_budget(self._state.budget)
 
@@ -1741,12 +1724,11 @@ class _InstrumentedMessageStreamManager:
             provider=self._provider,
             **_clean_fields(_add_prompt(self._fields, self._messages)),
         )
-        end = _end_once(handle)
         started_at = time.perf_counter()
         try:
             message_stream = self._inner.__enter__()
         except BaseException as exc:
-            end(error=exc)
+            handle.end(error=exc)
             raise
         raw_stream = getattr(message_stream, "_raw_stream", None)
         proxy = _InstrumentedStream(raw_stream, handle, started_at)
@@ -1785,12 +1767,11 @@ class _InstrumentedAsyncMessageStreamManager:
             provider=self._provider,
             **_clean_fields(_add_prompt(self._fields, self._messages)),
         )
-        end = _end_once(handle)
         started_at = time.perf_counter()
         try:
             message_stream = await self._inner.__aenter__()
         except BaseException as exc:
-            end(error=exc)
+            handle.end(error=exc)
             raise
         raw_stream = getattr(message_stream, "_raw_stream", None)
         proxy = _InstrumentedAsyncStream(raw_stream, handle, started_at)
@@ -1817,11 +1798,11 @@ class _InstrumentedAsyncMessageStreamManager:
 
 def _start_span(
     params: Mapping[str, Any], messages: object, provider: str
-) -> tuple[telemetry_dev.SpanHandle, Callable[..., None], float]:
+) -> tuple[telemetry_dev.SpanHandle, float]:
     name, fields = _messages_request(params)
     fields = _add_prompt(fields, messages)
     handle = telemetry_dev.start_span(name, provider=provider, **_clean_fields(fields))
-    return handle, _end_once(handle), time.perf_counter()
+    return handle, time.perf_counter()
 
 
 def _wrap_sync(original: Callable[..., Any], provider: ProviderResolver) -> Callable[..., Any]:
@@ -1832,17 +1813,17 @@ def _wrap_sync(original: Callable[..., Any], provider: ProviderResolver) -> Call
         if _raw_response_requested(call_kwargs):
             return original(*args, **call_kwargs)
         streaming = call_kwargs.get("stream") is True
-        handle, end, started_at = _start_span(
+        handle, started_at = _start_span(
             call_kwargs, _sent_params(kwargs).get("messages"), provider(resource)
         )
         try:
             result = original(*args, **call_kwargs)
         except BaseException as exc:
-            end(error=exc)
+            handle.end(error=exc)
             raise
         if streaming:
             return _InstrumentedStream(result, handle, started_at)
-        _end_mapped_response(handle, end, result)
+        _end_mapped_response(handle, result)
         return result
 
     setattr(wrapper, _WRAPPED_ATTR, True)
@@ -1858,17 +1839,17 @@ def _wrap_async(original: Callable[..., Any], provider: ProviderResolver) -> Cal
         if _raw_response_requested(call_kwargs):
             return await original(*args, **call_kwargs)
         streaming = call_kwargs.get("stream") is True
-        handle, end, started_at = _start_span(
+        handle, started_at = _start_span(
             call_kwargs, _sent_params(kwargs).get("messages"), provider(resource)
         )
         try:
             result = await original(*args, **call_kwargs)
         except BaseException as exc:
-            end(error=exc)
+            handle.end(error=exc)
             raise
         if streaming:
             return _InstrumentedAsyncStream(result, handle, started_at)
-        _end_mapped_response(handle, end, result)
+        _end_mapped_response(handle, result)
         return result
 
     setattr(wrapper, _WRAPPED_ATTR, True)
