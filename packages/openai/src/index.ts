@@ -10,7 +10,7 @@ import {
 } from "@telemetry-dev/sdk";
 import * as telemetrySdk from "@telemetry-dev/sdk";
 import OpenAI from "openai";
-import { Stream } from "openai/core/streaming";
+import type { Stream } from "openai/core/streaming";
 import { Speech } from "openai/resources/audio/speech";
 import { Transcriptions } from "openai/resources/audio/transcriptions";
 import { Translations } from "openai/resources/audio/translations";
@@ -54,14 +54,29 @@ type JsonValue =
 
 type JsonRecord = { [key: string]: JsonValue | undefined };
 
-type WrappedFunction = ((...args: never[]) => JsonValue | Promise<JsonValue>) & {
+type Method = (...args: never[]) => JsonValue | Promise<JsonValue>;
+
+type WrappedFunction = Method & {
   [WRAPPED]?: true;
-  [ORIGINAL]?: (...args: never[]) => JsonValue | Promise<JsonValue>;
+  [ORIGINAL]?: Method;
 };
 
 type ProviderResolver = <T>(resource: T) => string;
 
+type MethodWrapper = (original: Method, provider: ProviderResolver) => WrappedFunction;
+
 type Operation = "chat" | "responses" | "embeddings" | "images" | "transcriptions";
+
+type TracedResource =
+  | "completions"
+  | "responses"
+  | "embeddings"
+  | "images"
+  | "speech"
+  | "transcriptions"
+  | "translations"
+  | "videos"
+  | "batches";
 
 interface OpenAIClient {
   chat: { completions: object };
@@ -679,10 +694,7 @@ function isWrapped<T>(fn: T): fn is T & WrappedFunction {
   return fn instanceof Function && (fn as T & WrappedFunction)[WRAPPED] === true;
 }
 
-function markWrapped<T extends WrappedFunction>(
-  fn: T,
-  original: (...args: never[]) => JsonValue | Promise<JsonValue>,
-): T {
+function markWrapped<T extends WrappedFunction>(fn: T, original: Method): T {
   Object.defineProperty(fn, WRAPPED, { value: true });
   Object.defineProperty(fn, ORIGINAL, { value: original });
 
@@ -762,11 +774,9 @@ function rejectMissing(method: string): Promise<never> {
 }
 
 function makeTracedPromise<T>(
-  inner: InnerAPIPromise<T>,
+  source: InnerAPIPromise<T>,
   ctx: TracePromiseContext,
 ): TracedResult<T> {
-  const source = inner;
-
   const handleError = <TError>(cause: TError): never => {
     ctx.end({ error: asError(cause) });
     throw cause;
@@ -827,14 +837,7 @@ function makeTracedPromise<T>(
 
       if (property === "_thenUnwrap") {
         return <U>(transform: (data: T, ...args: never[]) => U): TracedResult<U> => {
-          if (!target._thenUnwrap) {
-            const missing = makeTracedPromise<U>(
-              Promise.reject(new TypeError("wrapped result has no _thenUnwrap")),
-              ctx,
-            );
-
-            return missing;
-          }
+          if (!target._thenUnwrap) return makeTracedPromise<U>(rejectMissing("_thenUnwrap"), ctx);
 
           return makeTracedPromise(target._thenUnwrap(transform), ctx);
         };
@@ -1737,13 +1740,13 @@ function isSyntheticUsageChunk<T>(chunk: T): boolean {
   return !!c?.usage && (asArray(c.choices)?.length ?? 0) === 0;
 }
 
-function createObservedChatStream(
+function observeChatStream(
   source: Stream<JsonValue>,
   span: SpanHandle,
   startedAt: number,
   end: (fields?: SpanFields) => void,
   hideSyntheticUsage: boolean,
-): Stream<JsonValue> {
+): () => AsyncIterator<JsonValue> {
   const capturePolicy = span.capturePolicy ?? LEGACY_CAPTURE_POLICY;
   const captureOutput = capturePolicy.output;
   const maskOutputWhenIncomplete = capturePolicy.mask;
@@ -1866,7 +1869,7 @@ function createObservedChatStream(
     }
   }
 
-  return new Stream(() => iterator(), source.controller);
+  return iterator;
 }
 
 function markResponsesCaptureIncomplete(fields: SpanFields, maskOutput: boolean): void {
@@ -1878,12 +1881,12 @@ function markResponsesCaptureIncomplete(fields: SpanFields, maskOutput: boolean)
   if (maskOutput) delete fields.output;
 }
 
-function createObservedResponsesStream(
+function observeResponsesStream(
   source: Stream<JsonValue>,
   span: SpanHandle,
   startedAt: number,
   end: (fields?: SpanFields) => void,
-): Stream<JsonValue> {
+): () => AsyncIterator<JsonValue> {
   const capturePolicy = span.capturePolicy ?? LEGACY_CAPTURE_POLICY;
   const maskOutputWhenIncomplete = capturePolicy.mask;
   const reportError = createSpanErrorReporter(span);
@@ -1987,7 +1990,7 @@ function createObservedResponsesStream(
     }
   }
 
-  return new Stream(() => iterator(), source.controller);
+  return iterator;
 }
 
 function responseEventHasOutput(event: JsonRecord): boolean {
@@ -2047,13 +2050,13 @@ function boundedTranscriptText(value: string, maxContentLength: number) {
   return { value, serializedLength, truncated: false };
 }
 
-function createObservedMediaStream(
+function observeMediaStream(
   source: Stream<JsonValue>,
   operation: "images" | "transcriptions",
   span: SpanHandle,
   startedAt: number,
   end: (fields?: SpanFields) => void,
-): Stream<JsonValue> {
+): () => AsyncIterator<JsonValue> {
   const capturePolicy = span.capturePolicy ?? LEGACY_CAPTURE_POLICY;
   const captureOutput = capturePolicy.output;
   const maskOutputWhenIncomplete = capturePolicy.mask;
@@ -2190,7 +2193,7 @@ function createObservedMediaStream(
     }
   }
 
-  return new Stream(() => iterator(), source.controller);
+  return iterator;
 }
 
 function wrapStream<T>(
@@ -2213,22 +2216,20 @@ function wrapStream<T>(
 
   const end = endOnce(span);
   const source = value as Stream<JsonValue>;
-  let observed: Stream<JsonValue>;
+  let iterator: () => AsyncIterator<JsonValue>;
 
   if (operation === "chat") {
-    observed = createObservedChatStream(source, span, startedAt, end, injectedUsage);
+    iterator = observeChatStream(source, span, startedAt, end, injectedUsage);
   } else if (operation === "images" || operation === "transcriptions") {
-    observed = createObservedMediaStream(source, operation, span, startedAt, end);
+    iterator = observeMediaStream(source, operation, span, startedAt, end);
   } else {
-    observed = createObservedResponsesStream(source, span, startedAt, end);
+    iterator = observeResponsesStream(source, span, startedAt, end);
   }
 
   const StreamConstructor = source.constructor as new (
     iterator: () => AsyncIterator<JsonValue>,
     controller: AbortController,
   ) => Stream<JsonValue>;
-
-  const iterator = () => observed[Symbol.asyncIterator]();
 
   return new StreamConstructor(iterator, source.controller);
 }
@@ -2247,104 +2248,54 @@ function withChatUsageInjection(body: JsonRecord) {
   };
 }
 
-function wrapCreate<Fn extends (...args: never[]) => JsonValue | Promise<JsonValue>>(
-  original: Fn,
+function traced(
   operation: Operation,
-  mapRequest: (body: JsonRecord) => RequestMapping,
+  mapRequest: (body: JsonRecord, args: JsonValue[]) => RequestMapping,
   mapResponse: <R>(response: R) => SpanFields,
-  provider: ProviderResolver,
-  injectUsage: boolean,
-): Fn {
-  if (isWrapped(original)) return original;
+  injectUsage = false,
+): MethodWrapper {
+  return (original, provider) => {
+    if (isWrapped(original)) return original;
 
-  const wrapped = function <This>(this: This, ...args: JsonValue[]) {
-    const originalBody = asRecord(args[0]) ?? {};
-    const streaming = originalBody.stream === true;
+    const wrapped = function <This>(this: This, ...args: JsonValue[]) {
+      const originalBody = asRecord(args[0]) ?? {};
+      const streaming = originalBody.stream === true;
 
-    const { body, injected } =
-      operation === "chat" && streaming && injectUsage
-        ? withChatUsageInjection(originalBody)
-        : { body: originalBody, injected: false };
+      const { body, injected } =
+        streaming && injectUsage
+          ? withChatUsageInjection(originalBody)
+          : { body: originalBody, injected: false };
 
-    const callArgs = body === originalBody ? args : [body, ...args.slice(1)];
-    const request = mapRequest(body);
-    const span = startRequestSpan(request.name, { ...request.fields, provider: provider(this) });
-    const end = endOnce(span);
-    const startedAt = performance.now();
+      const callArgs = body === originalBody ? args : [body, ...args.slice(1)];
+      const request = mapRequest(body, args);
+      const span = startRequestSpan(request.name, { ...request.fields, provider: provider(this) });
+      const end = endOnce(span);
+      const startedAt = performance.now();
 
-    try {
-      const result = original.apply(this, callArgs as never[]);
-      const promise = result instanceof Promise ? result : Promise.resolve(result);
+      try {
+        const result = original.apply(this, callArgs as never[]);
+        const promise = result instanceof Promise ? result : Promise.resolve(result);
 
-      return makeTracedPromise(promise, {
-        end,
-        span,
-        startedAt,
-        streaming,
-        operation,
-        injectedUsage: injected,
-        mapResponse,
-      });
-    } catch (cause) {
-      end({ error: asError(cause) });
-      throw cause;
-    }
-  };
+        return makeTracedPromise(promise, {
+          end,
+          span,
+          startedAt,
+          streaming,
+          operation,
+          injectedUsage: injected,
+          mapResponse,
+        });
+      } catch (cause) {
+        end({ error: asError(cause) });
+        throw cause;
+      }
+    };
 
-  const marked = markWrapped(wrapped as WrappedFunction, original);
-
-  return marked as Fn;
-}
-
-function wrapLifecycleMethod<Fn extends (...args: never[]) => JsonValue | Promise<JsonValue>>(
-  original: Fn,
-  request: (args: JsonValue[]) => RequestMapping,
-  response: <R>(value: R) => SpanFields,
-  provider: ProviderResolver,
-): Fn {
-  if (isWrapped(original)) return original;
-
-  const wrapped = function <This>(this: This, ...args: JsonValue[]) {
-    const mapping = request(args);
-    const span = startRequestSpan(mapping.name, { ...mapping.fields, provider: provider(this) });
-    const end = endOnce(span);
-
-    try {
-      const result = original.apply(this, args as never[]);
-      const promise = result instanceof Promise ? result : Promise.resolve(result);
-
-      return makeTracedPromise(promise, {
-        end,
-        span,
-        startedAt: performance.now(),
-        streaming: false,
-        operation: "responses",
-        injectedUsage: false,
-        mapResponse: response,
-      });
-    } catch (cause) {
-      end({ error: asError(cause) });
-      throw cause;
-    }
-  };
-
-  return markWrapped(wrapped as WrappedFunction, original) as Fn;
-}
-
-function responseRetrieveRequest<T>(responseId: T): RequestMapping {
-  return {
-    name: "chat unknown",
-    fields: {
-      type: "generation",
-      responseId: readString(responseId),
-    },
+    return markWrapped(wrapped as WrappedFunction, original);
   };
 }
 
-function wrapResponseRetrieve<Fn extends (...args: never[]) => JsonValue | Promise<JsonValue>>(
-  original: Fn,
-  provider: ProviderResolver,
-): Fn {
+function wrapResponseRetrieve(original: Method, provider: ProviderResolver): WrappedFunction {
   if (isWrapped(original)) return original;
 
   const wrapped = function <This>(this: This, ...args: JsonValue[]) {
@@ -2356,8 +2307,12 @@ function wrapResponseRetrieve<Fn extends (...args: never[]) => JsonValue | Promi
       return original.apply(this, args as never[]);
     }
 
-    const request = responseRetrieveRequest(args[0]);
-    const span = startSpan(request.name, { ...request.fields, provider: provider(this) });
+    const span = startSpan("chat unknown", {
+      type: "generation",
+      responseId: readString(args[0]),
+      provider: provider(this),
+    });
+
     const end = endOnce(span);
     const startedAt = performance.now();
 
@@ -2380,17 +2335,83 @@ function wrapResponseRetrieve<Fn extends (...args: never[]) => JsonValue | Promi
     }
   };
 
-  return markWrapped(wrapped as WrappedFunction, original) as Fn;
+  return markWrapped(wrapped as WrappedFunction, original);
 }
 
-function patchInstanceMethod<T extends JsonRecord>(
-  target: T,
-  key: keyof T,
-  operation: Operation,
-  request: (body: JsonRecord) => RequestMapping,
-  response: <R>(value: R) => SpanFields,
-  injectUsage: boolean,
-): void {
+function tracedMethods(injectUsage: boolean): Array<[TracedResource, string, MethodWrapper]> {
+  return [
+    ["completions", "create", traced("chat", chatRequest, chatResponse, injectUsage)],
+    ["responses", "create", traced("responses", responsesRequest, responsesResponse)],
+    ["responses", "retrieve", wrapResponseRetrieve],
+    ["embeddings", "create", traced("embeddings", embeddingsRequest, embeddingsResponse)],
+    ["images", "generate", traced("images", imageRequest, imageResponse)],
+    ["images", "edit", traced("images", imageRequest, imageResponse)],
+    ["images", "createVariation", traced("images", imageRequest, imageResponse)],
+    [
+      "speech",
+      "create",
+      traced(
+        "responses",
+        (body) => audioRequest(body, "speech", "speech"),
+        () => ({}),
+      ),
+    ],
+    [
+      "transcriptions",
+      "create",
+      traced(
+        "transcriptions",
+        (body) => audioRequest(body, "transcription", "text"),
+        transcriptionResponse,
+      ),
+    ],
+    [
+      "translations",
+      "create",
+      traced(
+        "responses",
+        (body) => audioRequest(body, "translation", "text"),
+        transcriptionResponse,
+      ),
+    ],
+    ["videos", "create", traced("responses", videoCreateRequest, videoResponse)],
+    [
+      "videos",
+      "retrieve",
+      traced(
+        "responses",
+        (_body, args) => generationRequest({}, "video", "video", { video_id: args[0] }),
+        videoResponse,
+      ),
+    ],
+    [
+      "batches",
+      "create",
+      traced("responses", (body) => batchRequest(body, "create"), batchResponse),
+    ],
+    [
+      "batches",
+      "retrieve",
+      traced(
+        "responses",
+        (_body, args) => batchRequest({ batch_id: args[0] }, "retrieve"),
+        batchResponse,
+      ),
+    ],
+    [
+      "batches",
+      "cancel",
+      traced(
+        "responses",
+        (_body, args) => batchRequest({ batch_id: args[0] }, "cancel"),
+        batchResponse,
+      ),
+    ],
+  ];
+}
+
+function patchInstance(resource: object, key: string, wrap: MethodWrapper): void {
+  const target = resource as Record<string, WrappedFunction | undefined>;
   const current = target[key];
 
   // An own wrapper means this instance is already instrumented. A wrapper
@@ -2401,108 +2422,16 @@ function patchInstanceMethod<T extends JsonRecord>(
   const original = isWrapped(current) ? current[ORIGINAL] : current;
 
   if (!(original instanceof Function)) return;
-  const bound: (...args: never[]) => JsonValue | Promise<JsonValue> = original.bind(target);
-
-  const wrapped = wrapCreate(
-    bound,
-    operation,
-    request,
-    response,
-    () => providerForResource(target),
-    injectUsage,
-  );
-
-  Object.assign(target, { [key]: wrapped });
+  target[key] = wrap(original.bind(target), () => providerForResource(target));
 }
 
-function patchResponseRetrieveInstance(target: JsonRecord & { retrieve?: WrappedFunction }): void {
-  const current = target["retrieve"];
-
-  if (isWrapped(current) && Object.prototype.hasOwnProperty.call(target, "retrieve")) return;
-  const original = isWrapped(current) ? current[ORIGINAL] : current;
-
-  if (!(original instanceof Function)) return;
-  target["retrieve"] = wrapResponseRetrieve(
-    original.bind(target) as (...args: never[]) => JsonValue,
-    () => providerForResource(target),
-  );
-}
-
-function patchLifecycleInstance(
-  target: JsonRecord,
-  key: string,
-  request: (args: JsonValue[]) => RequestMapping,
-  response: <R>(value: R) => SpanFields,
-): void {
-  const current = target[key];
-
-  if (isWrapped(current) && Object.prototype.hasOwnProperty.call(target, key)) return;
-  const original = isWrapped(current) ? current[ORIGINAL] : current;
-
-  if (!(original instanceof Function)) return;
-  Object.assign(target, {
-    [key]: wrapLifecycleMethod(original.bind(target) as WrappedFunction, request, response, () =>
-      providerForResource(target),
-    ),
-  });
-}
-
-function patchResponseRetrievePrototype(): () => void {
-  const rawPrototype: unknown = Responses.prototype;
-  const prototype = rawPrototype as JsonRecord & { retrieve?: WrappedFunction };
-  const original = prototype.retrieve;
-
-  if (!(original instanceof Function)) return () => {};
-
-  const wrapped = wrapResponseRetrieve(original, providerForResource);
-  prototype.retrieve = wrapped;
-
-  return () => {
-    if (prototype.retrieve === wrapped) prototype.retrieve = original;
-  };
-}
-
-function patchPrototype(
-  klass: { prototype: object },
-  key: string,
-  operation: Operation,
-  request: (body: JsonRecord) => RequestMapping,
-  response: <R>(value: R) => SpanFields,
-  injectUsage: boolean,
-): () => void {
-  const prototype = klass.prototype as JsonRecord & { [key: string]: WrappedFunction | undefined };
-  const original = prototype[key];
-
-  if (!(original instanceof Function)) return () => {};
-
-  const wrapped = wrapCreate(
-    original,
-    operation,
-    request,
-    response,
-    providerForResource,
-    injectUsage,
-  );
-
-  prototype[key] = wrapped;
-
-  return () => {
-    if (prototype[key] === wrapped) prototype[key] = original;
-  };
-}
-
-function patchLifecyclePrototype(
-  klass: { prototype: object },
-  key: string,
-  request: (args: JsonValue[]) => RequestMapping,
-  response: <R>(value: R) => SpanFields,
-): () => void {
+function patchClass(klass: { prototype: object }, key: string, wrap: MethodWrapper): () => void {
   const prototype = klass.prototype as Record<string, WrappedFunction | undefined>;
   const original = prototype[key];
 
   if (!(original instanceof Function)) return () => {};
 
-  const wrapped = wrapLifecycleMethod(original, request, response, providerForResource);
+  const wrapped = wrap(original, providerForResource);
   prototype[key] = wrapped;
 
   return () => {
@@ -3545,122 +3474,21 @@ export function wrapOpenAI<T extends OpenAIClient>(
   options?: InstrumentOpenAIOptions,
 ): T {
   if (wrappedClients.has(client)) return client;
-  const injectUsage = options?.injectStreamUsage === true;
-  const rawCompletions: unknown = client.chat.completions;
-  const completions = rawCompletions as JsonRecord & { create?: WrappedFunction };
-  const rawResponses: unknown = client.responses;
 
-  const responses = rawResponses as JsonRecord & {
-    create?: WrappedFunction;
-    retrieve?: WrappedFunction;
+  const resources: Record<TracedResource, object> = {
+    completions: client.chat.completions,
+    responses: client.responses,
+    embeddings: client.embeddings,
+    images: client.images ?? {},
+    speech: client.audio?.speech ?? {},
+    transcriptions: client.audio?.transcriptions ?? {},
+    translations: client.audio?.translations ?? {},
+    videos: client.videos ?? {},
+    batches: client.batches ?? {},
   };
 
-  const rawEmbeddings: unknown = client.embeddings;
-  const embeddings = rawEmbeddings as JsonRecord & { create?: WrappedFunction };
-  patchInstanceMethod(completions, "create", "chat", chatRequest, chatResponse, injectUsage);
-  patchInstanceMethod(
-    responses,
-    "create",
-    "responses",
-    responsesRequest,
-    responsesResponse,
-    injectUsage,
-  );
-  patchResponseRetrieveInstance(responses);
-  patchInstanceMethod(
-    embeddings,
-    "create",
-    "embeddings",
-    embeddingsRequest,
-    embeddingsResponse,
-    injectUsage,
-  );
-  const images = asRecord(client.images);
-
-  if (images) {
-    for (const key of ["generate", "edit", "createVariation"] as const) {
-      patchInstanceMethod(images, key, "images", imageRequest, imageResponse, injectUsage);
-    }
-  }
-
-  const audio = client.audio;
-  const speech = asRecord(audio?.speech);
-  const transcriptions = asRecord(audio?.transcriptions);
-  const translations = asRecord(audio?.translations);
-
-  if (speech) {
-    patchInstanceMethod(
-      speech,
-      "create",
-      "responses",
-      (body) => audioRequest(body, "speech", "speech"),
-      () => ({}),
-      injectUsage,
-    );
-  }
-
-  if (transcriptions) {
-    patchInstanceMethod(
-      transcriptions,
-      "create",
-      "transcriptions",
-      (body) => audioRequest(body, "transcription", "text"),
-      transcriptionResponse,
-      injectUsage,
-    );
-  }
-
-  if (translations) {
-    patchInstanceMethod(
-      translations,
-      "create",
-      "responses",
-      (body) => audioRequest(body, "translation", "text"),
-      transcriptionResponse,
-      injectUsage,
-    );
-  }
-
-  const videos = asRecord(client.videos);
-
-  if (videos) {
-    patchInstanceMethod(
-      videos,
-      "create",
-      "responses",
-      videoCreateRequest,
-      videoResponse,
-      injectUsage,
-    );
-    patchLifecycleInstance(
-      videos,
-      "retrieve",
-      (args) => generationRequest({ model: undefined }, "video", "video", { video_id: args[0] }),
-      videoResponse,
-    );
-  }
-
-  const batches = asRecord(client.batches);
-
-  if (batches) {
-    patchInstanceMethod(
-      batches,
-      "create",
-      "responses",
-      (body) => batchRequest(body, "create"),
-      batchResponse,
-      injectUsage,
-    );
-
-    for (const key of ["retrieve", "cancel"] as const) {
-      patchLifecycleInstance(
-        batches,
-        key,
-        (args) => batchRequest({ batch_id: args[0] }, key),
-        batchResponse,
-      );
-    }
-  }
+  for (const [resource, key, wrap] of tracedMethods(options?.injectStreamUsage === true))
+    patchInstance(resources[resource], key, wrap);
 
   wrappedClients.add(client);
 
@@ -3669,97 +3497,22 @@ export function wrapOpenAI<T extends OpenAIClient>(
 
 export function instrumentOpenAI(options?: InstrumentOpenAIOptions): void {
   if (installed) return;
-  const injectUsage = options?.injectStreamUsage === true;
-  const videos = (OpenAI as { Videos?: unknown }).Videos;
 
-  const videoClass = typeof videos === "function" ? videos : undefined;
+  const classes: Record<TracedResource, { prototype: object }> = {
+    completions: Completions,
+    responses: Responses,
+    embeddings: Embeddings,
+    images: Images,
+    speech: Speech,
+    transcriptions: Transcriptions,
+    translations: Translations,
+    videos: (OpenAI as { Videos?: { prototype: object } }).Videos ?? { prototype: {} },
+    batches: Batches,
+  };
 
-  restorePatches = [
-    patchPrototype(Completions, "create", "chat", chatRequest, chatResponse, injectUsage),
-    patchPrototype(
-      Responses,
-      "create",
-      "responses",
-      responsesRequest,
-      responsesResponse,
-      injectUsage,
-    ),
-    patchResponseRetrievePrototype(),
-    patchPrototype(
-      Embeddings,
-      "create",
-      "embeddings",
-      embeddingsRequest,
-      embeddingsResponse,
-      injectUsage,
-    ),
-    patchPrototype(Images, "generate", "images", imageRequest, imageResponse, injectUsage),
-    patchPrototype(Images, "edit", "images", imageRequest, imageResponse, injectUsage),
-    patchPrototype(Images, "createVariation", "images", imageRequest, imageResponse, injectUsage),
-    patchPrototype(
-      Speech,
-      "create",
-      "responses",
-      (body) => audioRequest(body, "speech", "speech"),
-      () => ({}),
-      injectUsage,
-    ),
-    patchPrototype(
-      Transcriptions,
-      "create",
-      "transcriptions",
-      (body) => audioRequest(body, "transcription", "text"),
-      transcriptionResponse,
-      injectUsage,
-    ),
-    patchPrototype(
-      Translations,
-      "create",
-      "responses",
-      (body) => audioRequest(body, "translation", "text"),
-      transcriptionResponse,
-      injectUsage,
-    ),
-    ...(videoClass
-      ? [
-          patchPrototype(
-            videoClass,
-            "create",
-            "responses",
-            videoCreateRequest,
-            videoResponse,
-            injectUsage,
-          ),
-          patchLifecyclePrototype(
-            videoClass,
-            "retrieve",
-            (args) =>
-              generationRequest({ model: undefined }, "video", "video", { video_id: args[0] }),
-            videoResponse,
-          ),
-        ]
-      : []),
-    patchPrototype(
-      Batches,
-      "create",
-      "responses",
-      (body) => batchRequest(body, "create"),
-      batchResponse,
-      injectUsage,
-    ),
-    patchLifecyclePrototype(
-      Batches,
-      "retrieve",
-      (args) => batchRequest({ batch_id: args[0] }, "retrieve"),
-      batchResponse,
-    ),
-    patchLifecyclePrototype(
-      Batches,
-      "cancel",
-      (args) => batchRequest({ batch_id: args[0] }, "cancel"),
-      batchResponse,
-    ),
-  ];
+  restorePatches = tracedMethods(options?.injectStreamUsage === true).map(([resource, key, wrap]) =>
+    patchClass(classes[resource], key, wrap),
+  );
   installed = true;
 }
 
