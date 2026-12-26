@@ -1171,6 +1171,40 @@ test("Retrieve and RetrieveAndGenerate capture outputs and citations", async () 
   expect(jsonAttr(rag, "gen_ai.output.messages")[0].parts[0].content).toBe("answer");
 });
 
+test("Retrieve records an image query and an image result without the image bytes", async () => {
+  const spans = setup();
+  const byteContent = "data:image/png;base64,iVBORw0KGgo=";
+  const location = { type: "S3", s3Location: { uri: "s3://docs/chart.png" } };
+  const response = {
+    retrievalResults: [
+      { content: { type: "IMAGE", byteContent }, location },
+      { content: { type: "TEXT", text: "doc" } },
+    ],
+  };
+  const client = wrapBedrockAgents(new FakeClient([response]));
+
+  const returned = await client.send(
+    new RetrieveCommand({
+      knowledgeBaseId: "kb-1",
+      retrievalQuery: {
+        type: "IMAGE",
+        image: { format: "png", inlineContent: new Uint8Array([137, 80]) },
+      },
+    }),
+  );
+
+  const [span] = spans.getFinishedSpans();
+  expect(jsonAttr(span, "gen_ai.input.messages")).toEqual({
+    type: "IMAGE",
+    image: { format: "png" },
+  });
+  expect(jsonAttr(span, "gen_ai.output.messages")).toEqual([
+    { content: { type: "IMAGE" }, location },
+    { content: { type: "TEXT", text: "doc" } },
+  ]);
+  expect(returned).toMatchObject({ retrievalResults: [{ content: { byteContent } }, {}] });
+});
+
 test("RetrieveAndGenerateStream and InvokeFlow finish from streams", async () => {
   const spans = setup();
 

@@ -258,27 +258,35 @@ def _agent_response(_params: dict[str, Any], response: dict[str, Any]) -> dict[s
     )
 
 
+def _without_image_bytes(record: Any, field: str, bytes_key: str) -> Any:
+    """``record`` without the image bytes that its ``field`` has under ``bytes_key``."""
+    holder = record.get(field) if isinstance(record, dict) else None
+    if not isinstance(holder, dict) or bytes_key not in holder:
+        return record
+    return {**record, field: {key: value for key, value in holder.items() if key != bytes_key}}
+
+
 def _retrieve_request(params: dict[str, Any]) -> dict[str, Any]:
     return clean(
         {
             "provider": PROVIDER,
-            "input": params.get("retrievalQuery"),
+            "input": _without_image_bytes(params.get("retrievalQuery"), "image", "inlineContent"),
             "metadata": clean({"knowledge_base_id": params.get("knowledgeBaseId")}) or None,
         }
     )
 
 
 def _retrieve_response(_params: dict[str, Any], response: dict[str, Any]) -> dict[str, Any]:
-    results = (
-        response.get("retrievalResults")
-        if isinstance(response.get("retrievalResults"), list)
-        else []
-    )
+    results = response.get("retrievalResults")
+    if not isinstance(results, list):
+        results = []
     return merge_fields(
         metadata_fields(response),
         clean(
             {
-                "output": results,
+                "output": [
+                    _without_image_bytes(result, "content", "byteContent") for result in results
+                ],
                 "metadata": clean(
                     {
                         "citation_count": len(results),
