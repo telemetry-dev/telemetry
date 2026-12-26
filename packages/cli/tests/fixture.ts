@@ -575,8 +575,6 @@ class ToolFailure {
 const SERVER_ERROR = "telemetry.dev could not complete this request. Try again shortly.";
 
 const DURATION = /^([1-9]\d{0,4})([mhd])$/;
-// telemetry.dev's pattern; it also refuses offsets past ±15:59.
-const INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
 const UNIT_MS = { m: 60_000, h: 3_600_000, d: 86_400_000 } as const;
 
 /**
@@ -586,31 +584,20 @@ const UNIT_MS = { m: 60_000, h: 3_600_000, d: 86_400_000 } as const;
  */
 const resolveWindow = (args: Record<string, unknown>, defaultMs: number | null) => {
   const now = Date.now();
-  const at = (value: unknown) => {
+  const at = (value: string | undefined) => {
     if (value === undefined) return undefined;
-
-    if (typeof value !== "string") return Number.NaN;
 
     const duration = DURATION.exec(value);
 
     if (duration) return now - Number(duration[1]) * UNIT_MS[duration[2] as "m" | "h" | "d"];
 
-    return INSTANT.test(value) ? Date.parse(value) : Number.NaN;
+    return Date.parse(value);
   };
-  const since = at(args.since);
-  const until = at(args.until) ?? now;
+  const since = at(args.since as string | undefined);
+  const until = at(args.until as string | undefined) ?? now;
   const windowed = args.since !== undefined || args.until !== undefined;
 
   // telemetry.dev's messages.
-  for (const name of ["since", "until"] as const) {
-    if (Number.isNaN(name === "since" ? since : until)) {
-      return new ToolFailure(
-        `${name} must be an RFC 3339 time with Z or an offset, such as 2026-10-30T14:00:00Z or 2026-10-30T16:00:00+02:00, or a duration before now, such as 30m, 2h, or 7d. Got ${JSON.stringify(args[name])}.`,
-        "invalid_arguments",
-      );
-    }
-  }
-
   const range = args.range_hours !== undefined ? "range_hours" : "range_days";
 
   if (windowed && args[range] !== undefined) {
@@ -634,13 +621,6 @@ const resolveWindow = (args: Record<string, unknown>, defaultMs: number | null) 
   }
 
   const start = since ?? (defaultMs === null ? retained : end - defaultMs);
-
-  if (start > now) {
-    return new ToolFailure(
-      `since ${iso(start)} is in the future. Use an earlier time, or a duration before now such as 2h.`,
-      "invalid_arguments",
-    );
-  }
 
   if (start >= end) {
     return new ToolFailure(
