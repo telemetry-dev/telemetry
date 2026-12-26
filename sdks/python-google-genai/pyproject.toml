@@ -45,6 +45,7 @@ build-backend = "uv_build"
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+pythonpath = ["../python/tests/shared"]
 
 [tool.ruff]
 line-length = 100
@@ -55,5 +56,6 @@ select = ["E", "F", "I", "UP", "B", "RUF"]
 
 [tool.pyright]
 include = ["src", "tests"]
+extraPaths = ["src", "../python/tests/shared"]
 typeCheckingMode = "strict"
 pythonVersion = "3.10"

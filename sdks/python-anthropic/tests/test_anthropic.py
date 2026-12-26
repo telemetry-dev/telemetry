@@ -6,7 +6,6 @@ import importlib.util
 import json
 import os
 import random
-import signal
 import sys
 import threading
 import time
@@ -30,6 +29,7 @@ from anthropic.resources.messages import AsyncMessages, Messages
 from anthropic.types import MessageParam, TextBlock
 from anthropic.types.beta import BetaMessageParam
 from conftest import STREAM_LIMIT
+from lock_checks import check_buffer_locked_at_a_fork, check_lock_held_at_a_fork
 from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.trace import StatusCode
 from pydantic import BaseModel, ConfigDict, Field
@@ -55,6 +55,8 @@ AsyncHandler = Callable[[httpx.Request], Coroutine[Any, Any, httpx.Response]]
 
 MESSAGES: list[MessageParam] = [{"role": "user", "content": "Say hi"}]
 BETA_MESSAGES: list[BetaMessageParam] = [{"role": "user", "content": "Say hi"}]
+
+implementation: Any = telemetry_dev_anthropic
 
 
 def only_span(env: SimpleNamespace) -> ReadableSpan:
@@ -2202,45 +2204,8 @@ def test_a_signal_handler_inside_a_delta_buffer_write_keeps_each_delta_once(
 def test_a_delta_buffer_locked_by_another_thread_at_a_fork_works_in_the_child(
     read_first: bool,
 ) -> None:
-    buffer = telemetry_dev_anthropic._DeltaBuffer()  # pyright: ignore[reportPrivateUsage]
-    buffer.write("ab")
-    locked = threading.Event()
-    release = threading.Event()
-
-    def hold_lock() -> None:
-        with buffer._lock:  # pyright: ignore[reportPrivateUsage]
-            locked.set()
-            release.wait()
-
-    holder = threading.Thread(target=hold_lock)
-    holder.start()
-    try:
-        assert locked.wait(10)
-        pid = os.fork()
-        if pid == 0:
-            # The thread that holds the lock does not run in the child, so it never releases it.
-            code = 1
-            try:
-                if read_first:
-                    buffer.getvalue()
-                buffer.write("cd")
-                code = 0 if buffer.getvalue() == "abcd" else 1
-            finally:
-                os._exit(code)
-    finally:
-        release.set()
-        holder.join()
-
-    deadline = time.monotonic() + 10
-    waited, status = os.waitpid(pid, os.WNOHANG)
-    while waited == 0 and time.monotonic() < deadline:
-        time.sleep(0.05)
-        waited, status = os.waitpid(pid, os.WNOHANG)
-    if waited == 0:
-        os.kill(pid, signal.SIGKILL)
-        os.waitpid(pid, 0)
-    assert waited == pid, "the child waited on the lock it copied held"
-    assert os.waitstatus_to_exitcode(status) == 0
+    buffer = implementation._DeltaBuffer()
+    check_buffer_locked_at_a_fork(buffer, read_first)
 
 
 def test_streams_in_flight_share_the_stream_bound_and_the_stream_that_passes_it_is_cut(
@@ -4576,37 +4541,5 @@ def test_stream_keeps_message_start_one_hour_split_when_an_iteration_leaves_it_o
 def test_a_forked_child_does_not_wait_for_an_install_lock_that_a_thread_of_the_parent_held() -> (
     None
 ):
-    held, release = threading.Event(), threading.Event()
-
-    def hold() -> None:
-        # A private name: the test must hold the real install lock across the fork.
-        with telemetry_dev_anthropic._install_lock:  # pyright: ignore[reportPrivateUsage]
-            held.set()
-            release.wait()
-
-    holder = threading.Thread(target=hold, daemon=True)
-    holder.start()
-    try:
-        assert held.wait(10)
-        pid = os.fork()
-        if pid == 0:
-            code = 1
-            try:
-                # The holder thread does not exist here, so this must not wait for it.
-                uninstrument_anthropic()
-                code = 0
-            finally:
-                # The child must not return into pytest.
-                os._exit(code)
-    finally:
-        release.set()
-    holder.join(10)
-    # A child that waits for the lock fails the test instead of hanging the suite.
-    deadline = time.monotonic() + 10
-    while (waited := os.waitpid(pid, os.WNOHANG)) == (0, 0):
-        if time.monotonic() > deadline:
-            os.kill(pid, signal.SIGKILL)
-            os.waitpid(pid, 0)
-            pytest.fail("The forked process did not end in 10 s")
-        time.sleep(0.01)
-    assert os.waitstatus_to_exitcode(waited[1]) == 0
+    lock = implementation._install_lock
+    check_lock_held_at_a_fork(lock, uninstrument_anthropic)
