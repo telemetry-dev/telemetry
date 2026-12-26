@@ -7,6 +7,7 @@ import os
 import re
 import threading
 import time
+from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from functools import wraps
 from inspect import Parameter
@@ -22,6 +23,7 @@ __version__ = "0.2.10"
 
 RequestMapper = Callable[[tuple[Any, ...], Mapping[str, Any]], tuple[str, dict[str, Any]]]
 ResponseMapper = Callable[[Any], dict[str, Any]]
+_StartedSpan = tuple[telemetry_dev.SpanHandle, Callable[..., None], float, str | None]
 _T = TypeVar("_T")
 
 _WRAPPED_ATTR = "_telemetry_dev_litellm_wrapped"
@@ -148,18 +150,6 @@ def _reserve_bytes(budget: telemetry_dev.CaptureBudget, total: int) -> bool:
     return True
 
 
-def _adopt_budget(
-    stream: telemetry_dev.CaptureBudget, measured: telemetry_dev.CaptureBudget
-) -> bool:
-    """Takes the counts of a budget that measured a replacement into the stream's own budget,
-    which holds the bytes in the stream budget. Returns False, and takes nothing, when another
-    stream took the room after the measure."""
-    if not _reserve_bytes(stream, measured.bytes_used):
-        return False
-    stream.items_used = measured.items_used
-    return True
-
-
 def _mark_capture_incomplete(fields: dict[str, Any], mask_output: bool) -> None:
     attributes = fields.get("attributes")
     fields["attributes"] = {
@@ -178,17 +168,11 @@ def _bounded_responses_native(
     active_budget = budget or telemetry_dev.CaptureBudget()
     ancestors: set[int] = set()
 
-    def reserve(byte_count: int, item_count: int = 1) -> None:
-        if (
-            active_budget.bytes_used + byte_count > active_budget.max_bytes
-            or active_budget.items_used + item_count > active_budget.max_items
-        ):
+    def reserve(byte_count: int) -> None:
+        total = active_budget.bytes_used + byte_count
+        if total > active_budget.max_bytes or not _reserve_bytes(active_budget, total):
             active_budget.truncated = True
             raise _CaptureLimit
-        if not _reserve_bytes(active_budget, active_budget.bytes_used + byte_count):
-            active_budget.truncated = True
-            raise _CaptureLimit
-        active_budget.items_used += item_count
 
     def convert(item: Any, item_type: str | None, depth: int) -> Any:
         if depth > 32:
@@ -323,12 +307,6 @@ def _arg(args: tuple[Any, ...], kwargs: Mapping[str, Any], name: str, index: int
     return None
 
 
-def _stream_enabled(args: tuple[Any, ...], kwargs: Mapping[str, Any], index: int | None) -> bool:
-    if kwargs.get("stream") is True:
-        return True
-    return index is not None and len(args) > index and args[index] is True
-
-
 def _bound_kwargs(
     original: Callable[..., Any], args: tuple[Any, ...], kwargs: Mapping[str, Any]
 ) -> Mapping[str, Any]:
@@ -339,28 +317,9 @@ def _bound_kwargs(
         return kwargs
     mapped: dict[str, Any] = dict(kwargs)
     for name, value in bound.arguments.items():
-        parameter = signature.parameters.get(name)
-        if parameter is None:
-            continue
-        if parameter.kind is Parameter.VAR_KEYWORD and isinstance(value, Mapping):
-            mapped.update(cast(Mapping[str, Any], value))
-        elif parameter.kind is not Parameter.VAR_POSITIONAL:
+        if signature.parameters[name].kind not in (Parameter.VAR_KEYWORD, Parameter.VAR_POSITIONAL):
             mapped[name] = value
     return mapped
-
-
-def _stream_index(original: Callable[..., Any]) -> int | None:
-    try:
-        signature = inspect.signature(original)
-    except (TypeError, ValueError):
-        return None
-    positional_index = 0
-    for parameter in signature.parameters.values():
-        if parameter.kind in (Parameter.POSITIONAL_ONLY, Parameter.POSITIONAL_OR_KEYWORD):
-            if parameter.name == "stream":
-                return positional_index
-            positional_index += 1
-    return None
 
 
 def _resolve_provider(model_value: Any, kwargs: Mapping[str, Any]) -> tuple[str | None, str | None]:
@@ -760,38 +719,11 @@ def _embedding_response(response: Any) -> dict[str, Any]:
 
 
 def _rerank_response(response: Any) -> dict[str, Any]:
-    meta = _field(response, "meta")
-    billed_units = _field(meta, "billed_units")
-    tokens = _field(meta, "tokens")
-    raw_results = _field(response, "results")
-    results, capture_budget = _bounded_responses_native(raw_results)
-    input_tokens = _number(_field(tokens, "input_tokens"))
-    output_tokens = _number(_field(tokens, "output_tokens"))
-    total_tokens = _number(_field(billed_units, "total_tokens"))
-    if total_tokens is None and (input_tokens is not None or output_tokens is not None):
-        total_tokens = (input_tokens or 0) + (output_tokens or 0)
-    return {
-        "response_id": _string(_field(response, "id")),
-        "output": results,
-        "usage": _usage(
-            {
-                "input_tokens": input_tokens,
-                "output_tokens": output_tokens,
-                "total_tokens": total_tokens,
-            }
-        ),
-        "cost_usd": _cost_from(response),
-        "provider": _provider_name(_field(_hidden_params(response), "custom_llm_provider")),
-        "attributes": {"telemetry.dev.capture.truncated": True}
-        if capture_budget.truncated
-        else None,
-        "metadata": _clean_fields(
-            {
-                "result_count": _sequence_length(raw_results),
-                "search_units": _number(_field(billed_units, "search_units")),
-            }
-        ),
-    }
+    results, budget = _bounded_responses_native(_field(response, "results"))
+    fields = {**_rerank_response_without_output(response), "output": results}
+    if budget.truncated:
+        _mark_capture_incomplete(fields, False)
+    return fields
 
 
 def _provider_failure(message: str, code: str | None, kind: str) -> Exception:
@@ -812,24 +744,11 @@ def _response_error(response: Any) -> Exception | None:
 
 
 def _responses_response(response: Any) -> dict[str, Any]:
-    status = _string(_field(response, "status"))
-    output, output_budget = _bounded_responses_native(_field(response, "output"))
-    return {
-        "response_model": _string(_field(response, "model")),
-        "response_id": _string(_field(response, "id")),
-        "output": output,
-        "usage": _responses_usage(_field(response, "usage")),
-        "cost_usd": _cost_from(response),
-        "provider": _provider_name(_field(_hidden_params(response), "custom_llm_provider")),
-        "finish_reason": status,
-        "attributes": {
-            **({"gen_ai.response.status": status} if status is not None else {}),
-            **({"telemetry.dev.capture.truncated": True} if output_budget.truncated else {}),
-            **_hosted_container(response),
-        }
-        or None,
-        "error": _response_error(response),
-    }
+    output, budget = _bounded_responses_native(_field(response, "output"))
+    fields = {**_responses_response_without_output(response), "output": output}
+    if budget.truncated:
+        _mark_capture_incomplete(fields, False)
+    return fields
 
 
 def _hosted_container(response: Any) -> dict[str, str]:
@@ -909,7 +828,7 @@ def _end_once(handle: telemetry_dev.SpanHandle) -> Callable[..., None]:
 
 def _safe_start_span(
     op: str, mapper: RequestMapper, args: tuple[Any, ...], kwargs: Mapping[str, Any]
-) -> tuple[telemetry_dev.SpanHandle, Callable[..., None], float, str | None]:
+) -> _StartedSpan:
     fallback_type = "embedding" if op == "embeddings" else "generation"
     try:
         name, fields = mapper(args, kwargs)
@@ -950,36 +869,47 @@ def _run_sync_awaitable(value: Any) -> None:
         task.add_done_callback(_PENDING_CLOSE_TASKS.discard)
 
 
-class _InstrumentedStream:
+def _close(target: Any) -> None:
+    close = getattr(target, "close", None)
+    if not callable(close):
+        close = getattr(target, "aclose", None)
+    if callable(close):
+        _run_sync_awaitable(close())
+
+
+async def _aclose(target: Any) -> None:
+    close = getattr(target, "aclose", None)
+    if not callable(close):
+        close = getattr(target, "close", None)
+    if callable(close):
+        await _maybe_await(close())
+
+
+class _StreamBase(ABC):
     def __init__(
         self,
         inner: Any,
         handle: telemetry_dev.SpanHandle,
-        messages: Any,
         started_at: float,
         request_provider: str | None,
     ) -> None:
         self._inner = inner
         self._handle = handle
         self._end = _end_once(handle)
-        self._messages = messages
         self._started_at = started_at
         self._request_provider = request_provider
-        self._chunks: list[Any] = []
         self._saw_first = False
         self._finished = False
         self._completed = False
         self._mask_output_when_incomplete = handle.capture_masked
         self._budget = _stream_capture_budget()
-        self._response_id: str | None = None
-        self._response_model: str | None = None
-        self._usage: dict[str, int | float] | None = None
-        self._saw_output = False
-        self._finish_reasons: dict[int, str] = {}
-        self._choice_indices: set[int] = set()
-        self._finish_reasons_truncated = False
         self._reported = False
-        self._output_recorded = False
+
+    @abstractmethod
+    def _record_guarded(self, item: Any, received_at: float, /) -> None: ...
+
+    @abstractmethod
+    def _finish(self, *, error: BaseException | None = None) -> None: ...
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
@@ -989,7 +919,7 @@ class _InstrumentedStream:
 
     def __next__(self) -> Any:
         try:
-            chunk = next(self._inner)
+            item = next(self._inner)
             received_at = time.perf_counter()
         except StopIteration:
             self._completed = True
@@ -1002,15 +932,15 @@ class _InstrumentedStream:
             except BaseException:
                 pass
             raise
-        self._record_guarded(chunk, received_at)
-        return chunk
+        self._record_guarded(item, received_at)
+        return item
 
     def __aiter__(self) -> AsyncIterator[Any]:
         return self
 
     async def __anext__(self) -> Any:
         try:
-            chunk = await self._inner.__anext__()
+            item = await self._inner.__anext__()
             received_at = time.perf_counter()
         except StopAsyncIteration:
             self._completed = True
@@ -1023,10 +953,10 @@ class _InstrumentedStream:
             except BaseException:
                 pass
             raise
-        self._record_guarded(chunk, received_at)
-        return chunk
+        self._record_guarded(item, received_at)
+        return item
 
-    def __enter__(self) -> _InstrumentedStream:
+    def __enter__(self) -> _StreamBase:
         enter = getattr(self._inner, "__enter__", None)
         if callable(enter):
             enter()
@@ -1041,7 +971,7 @@ class _InstrumentedStream:
             return bool(exit_method(exc_type, exc, tb))
         return False
 
-    async def __aenter__(self) -> _InstrumentedStream:
+    async def __aenter__(self) -> _StreamBase:
         enter = getattr(self._inner, "__aenter__", None)
         if callable(enter):
             await _maybe_await(enter())
@@ -1056,8 +986,16 @@ class _InstrumentedStream:
             return bool(await _maybe_await(exit_method(exc_type, exc, tb)))
         return False
 
+    def close(self) -> None:
+        self._finish()
+        _close(self._inner)
+
+    async def aclose(self) -> None:
+        self._finish()
+        await _aclose(self._inner)
+
     def _report(self, exc: Exception) -> None:
-        # A stream reports only its first failure; a broken mapper fails on every chunk.
+        # A stream reports only its first failure; a broken mapper fails on every chunk or event.
         if self._reported:
             return
         self._reported = True
@@ -1065,6 +1003,28 @@ class _InstrumentedStream:
             self._handle.report_error(exc)
         except Exception:
             pass
+
+
+class _InstrumentedStream(_StreamBase):
+    def __init__(
+        self,
+        inner: Any,
+        handle: telemetry_dev.SpanHandle,
+        messages: Any,
+        started_at: float,
+        request_provider: str | None,
+    ) -> None:
+        super().__init__(inner, handle, started_at, request_provider)
+        self._messages = messages
+        self._chunks: list[Any] = []
+        self._response_id: str | None = None
+        self._response_model: str | None = None
+        self._usage: dict[str, int | float] | None = None
+        self._saw_output = False
+        self._finish_reasons: dict[int, str] = {}
+        self._choice_indices: set[int] = set()
+        self._finish_reasons_truncated = False
+        self._output_recorded = False
 
     def _record_guarded(self, chunk: Any, received_at: float) -> None:
         self._output_recorded = False
@@ -1162,7 +1122,7 @@ class _InstrumentedStream:
             if finish_reason is not None:
                 self._finish_reasons[key] = finish_reason[:_FINISH_REASON_MAX_LENGTH]
 
-    def _finish(self, error: BaseException | None = None) -> None:
+    def _finish(self, *, error: BaseException | None = None) -> None:
         if self._finished:
             return
         self._finished = True
@@ -1228,26 +1188,6 @@ class _InstrumentedStream:
             self._end(**fields)
         finally:
             _release_budget(self._budget)
-
-    def close(self) -> None:
-        self._finish()
-        close = getattr(self._inner, "close", None)
-        if callable(close):
-            _run_sync_awaitable(close())
-            return
-        aclose = getattr(self._inner, "aclose", None)
-        if callable(aclose):
-            _run_sync_awaitable(aclose())
-
-    async def aclose(self) -> None:
-        self._finish()
-        aclose = getattr(self._inner, "aclose", None)
-        if callable(aclose):
-            await _maybe_await(aclose())
-            return
-        close = getattr(self._inner, "close", None)
-        if callable(close):
-            await _maybe_await(close())
 
 
 # On Python 3.10 and 3.11, StringIO keeps up to 100,000 written strings in a list before it
@@ -1321,7 +1261,7 @@ class _DeltaBuffer:
             raise
 
 
-class _InstrumentedResponsesStream:
+class _InstrumentedResponsesStream(_StreamBase):
     def __init__(
         self,
         inner: Any,
@@ -1329,15 +1269,9 @@ class _InstrumentedResponsesStream:
         started_at: float,
         request_provider: str | None,
     ) -> None:
-        self._inner = inner
-        self._handle = handle
-        self._end = _end_once(handle)
-        self._started_at = started_at
-        self._request_provider = request_provider
+        super().__init__(inner, handle, started_at, request_provider)
         client = telemetry_dev.get_client()
         self._capture_output = client is not None and client.capture_output
-        self._saw_first = False
-        self._finished = False
         self._partial_content: dict[object, dict[object, dict[str, Any]]] = {}
         self._partial_calls: dict[object, dict[str, Any]] = {}
         self._completed_items: dict[object, Any] = {}
@@ -1347,79 +1281,9 @@ class _InstrumentedResponsesStream:
         self._retained_item_count = 0
         self._truncated_key_count = 0
         self._truncation_overflow = False
-        self._mask_output_when_incomplete = handle.capture_masked
-        self._budget = _stream_capture_budget()
-        self._charges: dict[object, tuple[int, int]] = {}
+        self._charges: dict[object, int] = {}
         self._annotation_charge_keys: dict[object, dict[int, object]] = {}
-        self._reported = False
         self._record_failed = False
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._inner, name)
-
-    def __iter__(self) -> Iterator[Any]:
-        return self
-
-    def __next__(self) -> Any:
-        try:
-            event = next(self._inner)
-            received_at = time.perf_counter()
-        except StopIteration:
-            self.close()
-            raise
-        except BaseException as exc:
-            self._finish(error=exc)
-            try:
-                self.close()
-            except BaseException:
-                pass
-            raise
-        self._record_guarded(event, received_at)
-        return event
-
-    def __aiter__(self) -> AsyncIterator[Any]:
-        return self
-
-    async def __anext__(self) -> Any:
-        try:
-            event = await self._inner.__anext__()
-            received_at = time.perf_counter()
-        except StopAsyncIteration:
-            await self.aclose()
-            raise
-        except BaseException as exc:
-            self._finish(error=exc)
-            try:
-                await self.aclose()
-            except BaseException:
-                pass
-            raise
-        self._record_guarded(event, received_at)
-        return event
-
-    def __enter__(self) -> _InstrumentedResponsesStream:
-        enter = getattr(self._inner, "__enter__", None)
-        if callable(enter):
-            enter()
-        return self
-
-    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
-        self.close()
-        exit_method = getattr(self._inner, "__exit__", None)
-        return bool(exit_method(exc_type, exc, tb)) if callable(exit_method) else False
-
-    async def __aenter__(self) -> _InstrumentedResponsesStream:
-        enter = getattr(self._inner, "__aenter__", None)
-        if callable(enter):
-            await _maybe_await(enter())
-        return self
-
-    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
-        await self.aclose()
-        exit_method = getattr(self._inner, "__aexit__", None)
-        if callable(exit_method):
-            return bool(await _maybe_await(exit_method(exc_type, exc, tb)))
-        return False
 
     def _item_key(self, event: Any) -> object:
         index = _number(_field(event, "output_index"))
@@ -1502,22 +1366,18 @@ class _InstrumentedResponsesStream:
             self._retained_item_count += 1
         self._completed_items[key] = value
 
-    def _pop_completed_item(self, key: object) -> Any:
-        if key not in self._completed_items:
-            return None
-        self._retained_item_count -= 1
-        return self._completed_items.pop(key)
+    def _pop_completed_item(self, key: object) -> None:
+        if self._completed_items.pop(key, None) is not None:
+            self._retained_item_count -= 1
 
     def _set_partial_call(self, key: object, value: dict[str, Any]) -> None:
         if key not in self._partial_calls:
             self._retained_item_count += 1
         self._partial_calls[key] = value
 
-    def _pop_partial_call(self, key: object) -> dict[str, Any] | None:
-        if key not in self._partial_calls:
-            return None
-        self._retained_item_count -= 1
-        return self._partial_calls.pop(key)
+    def _pop_partial_call(self, key: object) -> None:
+        if self._partial_calls.pop(key, None) is not None:
+            self._retained_item_count -= 1
 
     def _set_partial_content(
         self, item_key: object, content_key: object, value: dict[str, Any]
@@ -1527,28 +1387,8 @@ class _InstrumentedResponsesStream:
             self._retained_item_count += 1
         content[content_key] = value
 
-    def _pop_partial_content(self, item_key: object) -> dict[object, dict[str, Any]]:
-        content = self._partial_content.pop(item_key, {})
-        self._retained_item_count -= len(content)
-        return content
-
-    def _replace_charge(self, keys: list[object], value: Any, replacement_key: object) -> bool:
-        removed_bytes = sum(self._charges.get(key, (0, 0))[0] for key in keys)
-        removed_items = sum(self._charges.get(key, (0, 0))[1] for key in keys)
-        budget = telemetry_dev.CaptureBudget(self._budget.max_bytes, self._budget.max_items)
-        budget.bytes_used = max(0, self._budget.bytes_used - removed_bytes)
-        budget.items_used = max(0, self._budget.items_used - removed_items)
-        before = (budget.bytes_used, budget.items_used)
-        if not budget.accept(value) or not _adopt_budget(self._budget, budget):
-            return False
-        for key in keys:
-            self._charges.pop(key, None)
-        self._charges[replacement_key] = (
-            budget.bytes_used - before[0],
-            budget.items_used - before[1],
-        )
-        self._budget.truncated = bool(self._truncated_items) or self._truncation_overflow
-        return True
+    def _pop_partial_content(self, item_key: object) -> None:
+        self._retained_item_count -= len(self._partial_content.pop(item_key, {}))
 
     def _charge_keys(self, key: object) -> list[object]:
         return [key, *self._annotation_charge_keys.get(key, {}).values()]
@@ -1556,29 +1396,28 @@ class _InstrumentedResponsesStream:
     def _clear_annotation_charges(self, key: object) -> None:
         self._annotation_charge_keys.pop(key, None)
 
-    def _replace_raw_charge(
-        self,
-        keys: list[object],
-        value: Any,
-        replacement_key: object,
-    ) -> tuple[bool, Any | None]:
-        removed_bytes = sum(self._charges.get(key, (0, 0))[0] for key in keys)
-        removed_items = sum(self._charges.get(key, (0, 0))[1] for key in keys)
-        budget = telemetry_dev.CaptureBudget(self._budget.max_bytes, self._budget.max_items)
-        budget.bytes_used = max(0, self._budget.bytes_used - removed_bytes)
-        budget.items_used = max(0, self._budget.items_used - removed_items)
-        before = (budget.bytes_used, budget.items_used)
-        converted, budget = _bounded_responses_native(value, budget=budget)
-        if converted is None or budget.truncated or not _adopt_budget(self._budget, budget):
-            return False, None
+    def _replace_charge(
+        self, keys: list[object], value: Any, replacement_key: object
+    ) -> Any | None:
+        """Charges a plain copy of ``value`` in place of ``keys`` and returns the copy, or None,
+        with the charges unchanged, when it does not fit."""
+        budget = telemetry_dev.CaptureBudget(self._budget.max_bytes)
+        removed = sum(self._charges.get(key, 0) for key in keys)
+        budget.bytes_used = max(0, self._budget.bytes_used - removed)
+        before = budget.bytes_used
+        converted, _ = _bounded_responses_native(value, budget=budget)
+        # _reserve_bytes fails when another stream took the room after the measure.
+        if (
+            converted is None
+            or budget.truncated
+            or not _reserve_bytes(self._budget, budget.bytes_used)
+        ):
+            return None
         for key in keys:
             self._charges.pop(key, None)
-        self._charges[replacement_key] = (
-            budget.bytes_used - before[0],
-            budget.items_used - before[1],
-        )
+        self._charges[replacement_key] = budget.bytes_used - before
         self._budget.truncated = bool(self._truncated_items) or self._truncation_overflow
-        return True, converted
+        return converted
 
     def _append_delta(self, storage_key: object, target: dict[str, Any], delta: str) -> bool:
         remaining_bytes = self._budget.max_bytes - self._budget.bytes_used
@@ -1588,16 +1427,11 @@ class _InstrumentedResponsesStream:
             return False
         if storage_key not in self._charges:
             candidate = self._materialize_partial({**target, "_fragments": StringIO(delta)})
-            return self._replace_charge([], candidate, storage_key)
-        if self._budget.items_used >= self._budget.max_items:
-            self._budget.truncated = True
-            return False
+            return self._replace_charge([], candidate, storage_key) is not None
         if not _reserve_bytes(self._budget, self._budget.bytes_used + delta_bytes):
             self._budget.truncated = True
             return False
-        self._budget.items_used += 1
-        charged_bytes, charged_items = self._charges[storage_key]
-        self._charges[storage_key] = (charged_bytes + delta_bytes, charged_items + 1)
+        self._charges[storage_key] += delta_bytes
         return True
 
     @staticmethod
@@ -1645,6 +1479,7 @@ class _InstrumentedResponsesStream:
             self._truncated_items.remove(item_key)
             self._retained_item_count -= 1
         self._truncated_key_count -= len(self._truncated_item_keys.pop(item_key, ()))
+        self._budget.truncated = bool(self._truncated_items) or self._truncation_overflow
 
     def _resolve_content_truncated(self, item_key: object, content_key: object) -> None:
         keys = self._truncated_item_keys.get(item_key)
@@ -1655,16 +1490,6 @@ class _InstrumentedResponsesStream:
             self._truncated_key_count -= 1
         if not keys and not self._truncation_overflow:
             self._resolve_truncated(item_key)
-
-    def _report(self, exc: Exception) -> None:
-        # A stream reports only its first failure; a broken mapper fails on every event.
-        if self._reported:
-            return
-        self._reported = True
-        try:
-            self._handle.report_error(exc)
-        except Exception:
-            pass
 
     def _record_guarded(self, event: Any, received_at: float) -> None:
         try:
@@ -1714,8 +1539,8 @@ class _InstrumentedResponsesStream:
             payload = _field(event, "item") or _field(event, "part")
             if payload is not None:
                 if event_type == "response.output_item.added":
-                    accepted, converted = self._replace_raw_charge([], payload, item_key)
-                    if accepted:
+                    converted = self._replace_charge([], payload, item_key)
+                    if converted is not None:
                         self._set_completed_item(item_key, converted)
                         self._remember_item_index(event, item_key)
                     else:
@@ -1727,11 +1552,9 @@ class _InstrumentedResponsesStream:
                         else self._content_key(event)
                     )
                     storage_key = (item_key, content_id)
-                    accepted, converted = self._replace_raw_charge([], payload, storage_key)
-                    if accepted:
-                        self._set_partial_content(
-                            item_key, content_id, cast(dict[str, Any], converted)
-                        )
+                    converted = self._replace_charge([], payload, storage_key)
+                    if converted is not None:
+                        self._set_partial_content(item_key, content_id, converted)
                         self._remember_item_index(event, item_key)
                     else:
                         self._mark_truncated(storage_key)
@@ -1869,11 +1692,12 @@ class _InstrumentedResponsesStream:
                         annotations[position] = annotation
                     else:
                         annotations.append(annotation)
-                    if self._replace_charge(
+                    charged = self._replace_charge(
                         [previous_charge_key] if previous_charge_key is not None else [],
                         annotation,
                         annotation_charge_key,
-                    ):
+                    )
+                    if charged is not None:
                         charge_keys[position] = annotation_charge_key
                         target["annotations"] = annotations
                     else:
@@ -1884,88 +1708,37 @@ class _InstrumentedResponsesStream:
             item = _field(event, "item") or _field(event, "part")
             if item is not None:
                 item_key = self._item_key(event)
-                old_truncated = self._truncated_items.copy()
-                old_truncated_keys = {
-                    key: values.copy() for key, values in self._truncated_item_keys.items()
-                }
-                old_retained_item_count = self._retained_item_count
-                old_truncated_key_count = self._truncated_key_count
-                old_overflow = self._truncation_overflow
-                old_index = self._item_indexes.get(item_key)
                 if event_type == "response.output_item.done":
-                    old_completed = self._completed_items.get(item_key)
-                    old_call = self._pop_partial_call(item_key)
-                    old_content = self._pop_partial_content(item_key)
-                    content_charge_keys = [
-                        charge_key
-                        for key in old_content
-                        for charge_key in self._charge_keys((item_key, key))
+                    replaced_keys = [
+                        item_key,
+                        *((item_key, key) for key in self._partial_content.get(item_key, {})),
                     ]
-                    charge_keys = [*self._charge_keys(item_key), *content_charge_keys]
-                    accepted, converted = self._replace_raw_charge(charge_keys, item, item_key)
-                    if accepted:
-                        self._clear_annotation_charges(item_key)
-                        for key in old_content:
-                            self._clear_annotation_charges((item_key, key))
+                    charge_keys = [
+                        charge_key for key in replaced_keys for charge_key in self._charge_keys(key)
+                    ]
+                    converted = self._replace_charge(charge_keys, item, item_key)
+                    if converted is not None:
+                        self._pop_partial_call(item_key)
+                        self._pop_partial_content(item_key)
+                        for key in replaced_keys:
+                            self._clear_annotation_charges(key)
                         self._set_completed_item(item_key, converted)
                         self._remember_item_index(event, item_key)
-                    self._resolve_truncated(item_key)
-                    self._budget.truncated = (
-                        bool(self._truncated_items) or self._truncation_overflow
-                    )
-                    if not accepted:
-                        if old_completed is None:
-                            self._pop_completed_item(item_key)
-                        else:
-                            self._set_completed_item(item_key, old_completed)
-                        if old_call is not None:
-                            self._partial_calls[item_key] = old_call
-                        if old_content:
-                            self._partial_content[item_key] = old_content
-                        self._truncated_items = old_truncated
-                        self._truncated_item_keys = old_truncated_keys
-                        self._retained_item_count = old_retained_item_count
-                        self._truncated_key_count = old_truncated_key_count
-                        self._truncation_overflow = old_overflow
-                        if old_index is None:
-                            self._item_indexes.pop(item_key, None)
-                        else:
-                            self._item_indexes[item_key] = old_index
+                        self._resolve_truncated(item_key)
+                    else:
                         self._mark_truncated(item_key)
                 else:
-                    content_key = (item_key, self._content_key(event))
                     content_id = self._content_key(event)
-                    item_content = self._partial_content.setdefault(item_key, {})
-                    old_content = item_content.get(content_id)
-                    accepted, converted = self._replace_raw_charge(
+                    content_key = (item_key, content_id)
+                    converted = self._replace_charge(
                         self._charge_keys(content_key), item, content_key
                     )
-                    if accepted:
+                    if converted is not None:
                         self._clear_annotation_charges(content_key)
-                        self._set_partial_content(
-                            item_key, content_id, cast(dict[str, Any], converted)
-                        )
+                        self._set_partial_content(item_key, content_id, converted)
                         self._remember_item_index(event, item_key)
                         self._resolve_content_truncated(item_key, content_key)
-                    self._budget.truncated = (
-                        bool(self._truncated_items) or self._truncation_overflow
-                    )
-                    if not accepted:
-                        if old_content is None:
-                            item_content.pop(content_id, None)
-                            if not item_content:
-                                self._partial_content.pop(item_key, None)
-                        else:
-                            item_content[content_id] = old_content
-                        self._truncated_items = old_truncated
-                        self._truncated_item_keys = old_truncated_keys
-                        self._retained_item_count = old_retained_item_count
-                        self._truncated_key_count = old_truncated_key_count
-                        self._truncation_overflow = old_overflow
-                        if old_index is None:
-                            self._item_indexes.pop(item_key, None)
-                        else:
-                            self._item_indexes[item_key] = old_index
+                    else:
                         self._mark_truncated(content_key)
         if event_type in {"response.completed", "response.incomplete", "response.failed"}:
             self._finish(response=response)
@@ -1981,7 +1754,7 @@ class _InstrumentedResponsesStream:
                 message = f"{message} ({code})"
             self._finish(error=_provider_failure(message, code, "response.error"))
 
-    def _finish(self, response: Any = None, error: BaseException | None = None) -> None:
+    def _finish(self, *, response: Any = None, error: BaseException | None = None) -> None:
         if self._finished:
             return
         self._finished = True
@@ -2004,9 +1777,7 @@ class _InstrumentedResponsesStream:
             try:
                 terminal_output, terminal_budget = _bounded_responses_native(
                     _field(response, "output"),
-                    budget=telemetry_dev.CaptureBudget(
-                        self._budget.max_bytes, self._budget.max_items
-                    ),
+                    budget=telemetry_dev.CaptureBudget(self._budget.max_bytes),
                 )
                 # An empty terminal output does not replace output recorded from the deltas, or
                 # lost with an event, so it is read as no terminal output. A lost event leaves the
@@ -2018,7 +1789,7 @@ class _InstrumentedResponsesStream:
                     terminal_output is not None
                     and replaces_recorded
                     and not terminal_budget.truncated
-                    and _adopt_budget(self._budget, terminal_budget)
+                    and _reserve_bytes(self._budget, terminal_budget.bytes_used)
                 ):
                     fields["output"] = terminal_output
                     self._budget.truncated = False
@@ -2065,59 +1836,27 @@ class _InstrumentedResponsesStream:
 
     def close(self) -> None:
         self._finish()
-        first_error: BaseException | None = None
-        close = getattr(self._inner, "close", None)
         try:
-            if callable(close):
-                _run_sync_awaitable(close())
-            else:
-                aclose = getattr(self._inner, "aclose", None)
-                if callable(aclose):
-                    _run_sync_awaitable(aclose())
-        except BaseException as exc:
-            first_error = exc
-        response = _field(self._inner, "response")
-        close = getattr(response, "close", None)
-        try:
-            if callable(close):
-                _run_sync_awaitable(close())
-            else:
-                aclose = getattr(response, "aclose", None)
-                if callable(aclose):
-                    _run_sync_awaitable(aclose())
-        except BaseException as exc:
-            if first_error is None:
-                first_error = exc
-        if first_error is not None:
-            raise first_error
+            _close(self._inner)
+        except BaseException:
+            try:
+                _close(_field(self._inner, "response"))
+            except BaseException:
+                pass
+            raise
+        _close(_field(self._inner, "response"))
 
     async def aclose(self) -> None:
         self._finish()
-        first_error: BaseException | None = None
-        aclose = getattr(self._inner, "aclose", None)
         try:
-            if callable(aclose):
-                await _maybe_await(aclose())
-            else:
-                close = getattr(self._inner, "close", None)
-                if callable(close):
-                    await _maybe_await(close())
-        except BaseException as exc:
-            first_error = exc
-        response = _field(self._inner, "response")
-        aclose = getattr(response, "aclose", None)
-        try:
-            if callable(aclose):
-                await _maybe_await(aclose())
-            else:
-                close = getattr(response, "close", None)
-                if callable(close):
-                    await _maybe_await(close())
-        except BaseException as exc:
-            if first_error is None:
-                first_error = exc
-        if first_error is not None:
-            raise first_error
+            await _aclose(self._inner)
+        except BaseException:
+            try:
+                await _aclose(_field(self._inner, "response"))
+            except BaseException:
+                pass
+            raise
+        await _aclose(_field(self._inner, "response"))
 
 
 def _wrap_sync(
@@ -2125,14 +1864,12 @@ def _wrap_sync(
     op: str,
     request_mapper: RequestMapper,
     response_mapper: ResponseMapper,
-    stream_index: int | None = None,
 ) -> Callable[..., Any]:
     @wraps(original)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
         mapped_kwargs = _bound_kwargs(original, args, kwargs)
-        handle, end, started_at, request_provider = _safe_start_span(
-            op, request_mapper, args, mapped_kwargs
-        )
+        started = _safe_start_span(op, request_mapper, args, mapped_kwargs)
+        handle, end, _started_at, request_provider = started
         try:
             with trace.use_span(
                 handle.span,
@@ -2147,46 +1884,7 @@ def _wrap_sync(
                 provider=None if request_provider is not None else _provider_from_error(exc),
             )
             raise
-        if op == "responses" and _stream_enabled(args, mapped_kwargs, stream_index):
-            return _InstrumentedResponsesStream(result, handle, started_at, request_provider)
-        if op == "chat" and _stream_enabled(args, mapped_kwargs, stream_index):
-            return _InstrumentedStream(
-                result,
-                handle,
-                messages=_arg(args, mapped_kwargs, "messages", 1),
-                started_at=started_at,
-                request_provider=request_provider,
-            )
-        client = telemetry_dev.get_client()
-        active_mapper = response_mapper
-        if client is None or not client.capture_output:
-            if op == "responses":
-                active_mapper = _responses_response_without_output
-            elif op == "rerank":
-                active_mapper = _rerank_response_without_output
-        try:
-            fields = active_mapper(result)
-        except Exception as exc:
-            # The output and response fields are lost; the call is failed only if the response
-            # says so.
-            try:
-                handle.report_error(exc)
-            except Exception:
-                pass
-            fields: dict[str, Any] = {"attributes": {_CAPTURE_TRUNCATED_ATTRIBUTE: True}}
-            if op == "responses":
-                try:
-                    fields["error"] = _response_error(result)
-                except Exception:
-                    pass
-        except BaseException as exc:
-            end(
-                error=exc,
-                provider=None if request_provider is not None else _provider_from_error(exc),
-            )
-            raise
-        end(**fields)
-        return result
+        return _record_result(result, op, response_mapper, started, args, mapped_kwargs)
 
     setattr(wrapper, _WRAPPED_ATTR, True)
     setattr(wrapper, _ORIGINAL_ATTR, original)
@@ -2198,14 +1896,12 @@ def _wrap_async(
     op: str,
     request_mapper: RequestMapper,
     response_mapper: ResponseMapper,
-    stream_index: int | None = None,
 ) -> Callable[..., Any]:
     @wraps(original)
     async def wrapper(*args: Any, **kwargs: Any) -> Any:
         mapped_kwargs = _bound_kwargs(original, args, kwargs)
-        handle, end, started_at, request_provider = _safe_start_span(
-            op, request_mapper, args, mapped_kwargs
-        )
+        started = _safe_start_span(op, request_mapper, args, mapped_kwargs)
+        handle, end, _started_at, request_provider = started
         try:
             with trace.use_span(
                 handle.span,
@@ -2220,50 +1916,64 @@ def _wrap_async(
                 provider=None if request_provider is not None else _provider_from_error(exc),
             )
             raise
-        if op == "responses" and _stream_enabled(args, mapped_kwargs, stream_index):
-            return _InstrumentedResponsesStream(result, handle, started_at, request_provider)
-        if op == "chat" and _stream_enabled(args, mapped_kwargs, stream_index):
-            return _InstrumentedStream(
-                result,
-                handle,
-                messages=_arg(args, mapped_kwargs, "messages", 1),
-                started_at=started_at,
-                request_provider=request_provider,
-            )
-        client = telemetry_dev.get_client()
-        active_mapper = response_mapper
-        if client is None or not client.capture_output:
-            if op == "responses":
-                active_mapper = _responses_response_without_output
-            elif op == "rerank":
-                active_mapper = _rerank_response_without_output
-        try:
-            fields = active_mapper(result)
-        except Exception as exc:
-            # The output and response fields are lost; the call is failed only if the response
-            # says so.
-            try:
-                handle.report_error(exc)
-            except Exception:
-                pass
-            fields: dict[str, Any] = {"attributes": {_CAPTURE_TRUNCATED_ATTRIBUTE: True}}
-            if op == "responses":
-                try:
-                    fields["error"] = _response_error(result)
-                except Exception:
-                    pass
-        except BaseException as exc:
-            end(
-                error=exc,
-                provider=None if request_provider is not None else _provider_from_error(exc),
-            )
-            raise
-        end(**fields)
-        return result
+        return _record_result(result, op, response_mapper, started, args, mapped_kwargs)
 
     setattr(wrapper, _WRAPPED_ATTR, True)
     setattr(wrapper, _ORIGINAL_ATTR, original)
     return wrapper
+
+
+def _record_result(
+    result: Any,
+    op: str,
+    response_mapper: ResponseMapper,
+    started: _StartedSpan,
+    args: tuple[Any, ...],
+    kwargs: Mapping[str, Any],
+) -> Any:
+    """Ends the span with the mapped result and returns the result. A stream comes back in a
+    proxy that ends the span."""
+    handle, end, started_at, request_provider = started
+    if kwargs.get("stream") is True:
+        if op == "responses":
+            return _InstrumentedResponsesStream(result, handle, started_at, request_provider)
+        if op == "chat":
+            return _InstrumentedStream(
+                result,
+                handle,
+                messages=_arg(args, kwargs, "messages", 1),
+                started_at=started_at,
+                request_provider=request_provider,
+            )
+    client = telemetry_dev.get_client()
+    if client is None or not client.capture_output:
+        if op == "responses":
+            response_mapper = _responses_response_without_output
+        elif op == "rerank":
+            response_mapper = _rerank_response_without_output
+    try:
+        fields = response_mapper(result)
+    except Exception as exc:
+        # The output and response fields are lost; the call is failed only if the response
+        # says so.
+        try:
+            handle.report_error(exc)
+        except Exception:
+            pass
+        fields: dict[str, Any] = {"attributes": {_CAPTURE_TRUNCATED_ATTRIBUTE: True}}
+        if op == "responses":
+            try:
+                fields["error"] = _response_error(result)
+            except Exception:
+                pass
+    except BaseException as exc:
+        end(
+            error=exc,
+            provider=None if request_provider is not None else _provider_from_error(exc),
+        )
+        raise
+    end(**fields)
+    return result
 
 
 def _wrapper_for(name: str, original: Callable[..., Any]) -> Callable[..., Any]:
@@ -2283,10 +1993,9 @@ def _wrapper_for(name: str, original: Callable[..., Any]) -> Callable[..., Any]:
         mapper = _rerank_request
         response_mapper = _rerank_response
         op = "rerank"
-    stream_index = _stream_index(original)
     if name in {"acompletion", "aembedding", "arerank", "aresponses"}:
-        return _wrap_async(original, op, mapper, response_mapper, stream_index=stream_index)
-    return _wrap_sync(original, op, mapper, response_mapper, stream_index=stream_index)
+        return _wrap_async(original, op, mapper, response_mapper)
+    return _wrap_sync(original, op, mapper, response_mapper)
 
 
 def _dropin(name: str, *args: Any, **kwargs: Any) -> Any:
@@ -2334,6 +2043,18 @@ async def aresponses(*args: Any, **kwargs: Any) -> Any:
     return await _dropin("aresponses", *args, **kwargs)
 
 
+_WRAPPED_NAMES = (
+    "completion",
+    "acompletion",
+    "embedding",
+    "aembedding",
+    "rerank",
+    "arerank",
+    "responses",
+    "aresponses",
+)
+
+
 def _patch_litellm_function(name: str) -> None:
     current = getattr(litellm, name)
     if getattr(current, _WRAPPED_ATTR, False):
@@ -2347,16 +2068,7 @@ def instrument_litellm() -> None:
     with _install_lock:
         if _installed:
             return
-        for name in (
-            "completion",
-            "acompletion",
-            "embedding",
-            "aembedding",
-            "rerank",
-            "arerank",
-            "responses",
-            "aresponses",
-        ):
+        for name in _WRAPPED_NAMES:
             if hasattr(litellm, name):
                 _patch_litellm_function(name)
         _installed = True
@@ -2384,16 +2096,7 @@ def _patch_router_method(router: object, name: str) -> None:
 def wrap_router(router: _T) -> _T:
     if getattr(router, _ROUTER_WRAPPED_ATTR, False):
         return router
-    for name in (
-        "completion",
-        "acompletion",
-        "embedding",
-        "aembedding",
-        "rerank",
-        "arerank",
-        "responses",
-        "aresponses",
-    ):
+    for name in _WRAPPED_NAMES:
         if hasattr(router, name):
             _patch_router_method(cast(object, router), name)
     setattr(router, _ROUTER_WRAPPED_ATTR, True)

@@ -1618,7 +1618,7 @@ _FIELDS = _failing(telemetry_dev_litellm, "_responses_response_without_output")
         # The terminal output fails to map; the response's own fields are kept.
         pytest.param(
             "responses-stream",
-            [_failing(telemetry_dev_litellm, "_adopt_budget")],
+            [_failing(telemetry_dev_litellm, "_reserve_bytes", caller="_finish")],
             "failed",
             False,
             None,
@@ -2491,6 +2491,19 @@ def fake_responses_stream(events: Iterable[SimpleNamespace]) -> Any:
     return fake_responses
 
 
+def spy_measured_lengths(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """The length of each string that the integration measures for the capture budget."""
+    lengths: list[int] = []
+    original = telemetry_dev_litellm._bounded_json_string_size  # pyright: ignore[reportPrivateUsage]
+
+    def measure(value: str, limit: int) -> int:
+        lengths.append(len(value))
+        return original(value, limit)
+
+    monkeypatch.setattr(telemetry_dev_litellm, "_bounded_json_string_size", measure)
+    return lengths
+
+
 def test_responses_input_strips_binary_media_and_keeps_remote_references(
     memory: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2908,20 +2921,6 @@ def test_responses_stream_small_cap_keeps_retention_and_cuts_after_the_mask(
 def test_responses_stream_accounts_for_small_deltas_incrementally(
     memory: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    accepted_text_lengths: list[int] = []
-    original_accept = telemetry_dev.CaptureBudget.accept
-
-    def accept(budget: telemetry_dev.CaptureBudget, value: object) -> bool:
-        if isinstance(value, str):
-            accepted_text_lengths.append(len(value))
-        elif isinstance(value, Mapping):
-            accepted_text_lengths.extend(
-                len(item)
-                for item in cast(Mapping[object, object], value).values()
-                if isinstance(item, str)
-            )
-        return original_accept(budget, cast(object, value))
-
     events = [
         SimpleNamespace(
             type="response.output_text.delta",
@@ -2931,14 +2930,14 @@ def test_responses_stream_accounts_for_small_deltas_incrementally(
         )
         for _ in range(900)
     ]
-    monkeypatch.setattr(telemetry_dev.CaptureBudget, "accept", accept)
+    measured = spy_measured_lengths(monkeypatch)
     monkeypatch.setattr(litellm, "responses", fake_responses_stream(events))
     instrument_litellm()
 
     list(llm.responses(input="incremental", model="gpt-4.1-mini", stream=True))
 
-    assert sum(accepted_text_lengths) <= 2_000
-    assert max(accepted_text_lengths) < 100
+    assert sum(measured) <= 2_000
+    assert max(measured) < 100
     assert json_attr(attrs(only_span(memory))["gen_ai.output.messages"]) == [
         {"type": "output_text", "text": "x" * 900}
     ]
@@ -2947,18 +2946,6 @@ def test_responses_stream_accounts_for_small_deltas_incrementally(
 def test_responses_stream_accounts_for_annotations_without_remeasuring_text(
     memory: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    accepted_text_lengths: list[int] = []
-    original_accept = telemetry_dev.CaptureBudget.accept
-
-    def accept(budget: telemetry_dev.CaptureBudget, value: object) -> bool:
-        if isinstance(value, Mapping):
-            accepted_text_lengths.extend(
-                len(item)
-                for item in cast(Mapping[object, object], value).values()
-                if isinstance(item, str)
-            )
-        return original_accept(budget, cast(object, value))
-
     text = "x" * (STREAM_LIMIT - 5_000)
     events = [
         SimpleNamespace(
@@ -2978,16 +2965,16 @@ def test_responses_stream_accounts_for_annotations_without_remeasuring_text(
             for index in range(20)
         ],
     ]
-    monkeypatch.setattr(telemetry_dev.CaptureBudget, "accept", accept)
+    measured = spy_measured_lengths(monkeypatch)
     monkeypatch.setattr(litellm, "responses", fake_responses_stream(events))
     instrument_litellm()
 
     stream = llm.responses(input="citation", model="gpt-4.1-mini", stream=True)
     next(stream)
-    accepted_text_lengths.clear()
+    measured.clear()
     list(stream)
 
-    assert max(accepted_text_lengths) < 100
+    assert max(measured) < 100
     output = json_attr(attrs(only_span(memory))["gen_ai.output.messages"])
     assert output[0]["text"] == text
     assert len(output[0]["annotations"]) == 20
@@ -3928,13 +3915,42 @@ def test_responses_stream_replacement_resets_exhausted_partial_budget(
     assert "telemetry.dev.capture.truncated" not in a
 
 
-def test_responses_stream_oversized_terminal_retains_bounded_partial(
-    make: Any, monkeypatch: pytest.MonkeyPatch
+_OVERSIZED = {"type": "output_text", "text": "x" * 1_000}
+
+
+@pytest.mark.parametrize(
+    ("done", "terminal_output"),
+    [
+        pytest.param(
+            [
+                SimpleNamespace(
+                    type="response.content_part.done",
+                    output_index=5,
+                    content_index=1,
+                    part=_OVERSIZED,
+                )
+            ],
+            None,
+            id="part",
+        ),
+        pytest.param(
+            [SimpleNamespace(type="response.output_item.done", output_index=5, item=_OVERSIZED)],
+            None,
+            id="item",
+        ),
+        pytest.param([], [_OVERSIZED], id="terminal"),
+    ],
+)
+def test_responses_stream_oversized_replacement_retains_bounded_partial(
+    make: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    done: list[SimpleNamespace],
+    terminal_output: list[Any] | None,
 ) -> None:
     # Another stream holds a byte, so this stream keeps at most 500.
     memory = make(max_stream_bytes=501)
     terminal = responses_result()
-    terminal.output = [{"type": "output_text", "text": "x" * 1_000}]
+    terminal.output = terminal_output
     events = [
         SimpleNamespace(
             type="response.output_text.delta",
@@ -3942,6 +3958,7 @@ def test_responses_stream_oversized_terminal_retains_bounded_partial(
             content_index=1,
             delta="bounded partial",
         ),
+        *done,
         SimpleNamespace(type="response.completed", response=terminal),
     ]
 
