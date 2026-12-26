@@ -13,8 +13,6 @@ import rfc8785
 from ._config import report_error
 
 TRUNCATION_MARKER = "...[truncated]"
-# Deprecated: the old default of max_attribute_length. Values are now sent whole by default.
-DEFAULT_MAX_ATTRIBUTE_LENGTH = 65536
 _MAX_SAFE_INTEGER = 2**53 - 1
 _MAX_ARRAY_INDEX = 2**32 - 2
 _SURROGATES = re.compile("[\ud800-\udfff]")
@@ -273,7 +271,6 @@ def coerce_attr_value(
     value: Any,
     *,
     max_len: int = sys.maxsize,
-    key: str | None = None,
     on_error: Callable[[BaseException], None] | None = None,
 ) -> AttributeValue | None:
     """Pass scalars and homogeneous scalar sequences through; JSON-stringify everything else."""

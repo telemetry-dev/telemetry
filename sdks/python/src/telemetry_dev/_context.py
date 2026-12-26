@@ -139,7 +139,7 @@ def propagate_attributes(
                     key,
                 )
                 continue
-            attr = coerce_attr_value(value, key=f"{METADATA_PREFIX}{key}")
+            attr = coerce_attr_value(value)
             if attr is not None:
                 attrs[f"{METADATA_PREFIX}{key}"] = attr
     if sandbox is not None:

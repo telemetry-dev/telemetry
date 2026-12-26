@@ -360,9 +360,7 @@ class CaptureBudget:
             children: Iterable[object] = ()
             if isinstance(value, Mapping):
                 mapping = cast("Mapping[object, object]", value)
-            elif isinstance(value, Sequence) and not isinstance(value, str | bytes | bytearray):
-                children = cast("Iterable[object]", value)
-            elif isinstance(value, set | frozenset):
+            elif isinstance(value, Sequence | set | frozenset):
                 children = cast("Iterable[object]", value)
             else:
                 attributes = getattr(value, "__dict__", None)

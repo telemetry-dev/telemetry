@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import math
 import sys
 import threading
@@ -8,7 +9,6 @@ import traceback
 from bisect import bisect_left
 from collections.abc import Callable, Mapping, Sequence
 from contextvars import Token
-from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Literal, TypedDict, cast
 from weakref import WeakKeyDictionary, WeakValueDictionary
@@ -107,7 +107,7 @@ ParentType = str | Context | SpanContext | None
 TimeInput = datetime | int | None
 
 
-@dataclass
+@dataclasses.dataclass
 class _SpanState:
     operation: str
     capture_input: bool
@@ -116,9 +116,11 @@ class _SpanState:
     output_chunk_last_ms: float | None = None
     output_chunk_count: int = 0
     output_chunk_sum_s: float = 0
-    output_chunk_min_s: float | None = None
-    output_chunk_max_s: float | None = None
-    output_chunk_buckets: list[int] | None = None
+    output_chunk_min_s: float = math.inf
+    output_chunk_max_s: float = 0.0
+    output_chunk_buckets: list[int] = dataclasses.field(
+        default_factory=lambda: [0] * (len(DURATION_BUCKETS) + 1)
+    )
 
 
 _SPAN_STATES: WeakKeyDictionary[Span, _SpanState] = WeakKeyDictionary()
@@ -134,13 +136,7 @@ def _span_key(span: Any) -> tuple[int, int]:
 def output_chunk_aggregate(span: Any) -> tuple[int, float, float, float, tuple[int, ...]] | None:
     with _OUTPUT_CHUNK_STATES_LOCK():
         state = _OUTPUT_CHUNK_STATES.pop(_span_key(span), None)
-        if (
-            state is None
-            or state.output_chunk_count == 0
-            or state.output_chunk_min_s is None
-            or state.output_chunk_max_s is None
-            or state.output_chunk_buckets is None
-        ):
+        if state is None or state.output_chunk_count == 0:
             return None
         return (
             state.output_chunk_count,
@@ -293,12 +289,7 @@ def _metadata_attrs(
                 key,
             )
             continue
-        attr = coerce_attr_value(
-            value,
-            max_len=max_len,
-            key=f"{METADATA_PREFIX}{key}",
-            on_error=on_error,
-        )
+        attr = coerce_attr_value(value, max_len=max_len, on_error=on_error)
         if attr is not None:
             attrs[f"{METADATA_PREFIX}{key}"] = attr
     return attrs
@@ -394,12 +385,7 @@ def _fields_to_attributes(
                     continue
                 if not state.capture_input or client.mask is not None:
                     continue
-            attr = coerce_attr_value(
-                value,
-                max_len=sys.maxsize,
-                key=key,
-                on_error=client.on_error,
-            )
+            attr = coerce_attr_value(value, max_len=sys.maxsize, on_error=client.on_error)
             if attr is not None:
                 attrs[key] = attr
 
@@ -462,75 +448,13 @@ def _without_prompt(
     return {key: value for key, value in attrs.items() if not key.startswith("td.prompt.")}
 
 
-def _collect_fields(
-    *,
-    input: Any = NOT_GIVEN,
-    output: Any = NOT_GIVEN,
-    name: str | None = None,
-    model: str | None = None,
-    provider: str | None = None,
-    system_instructions: Any = None,
-    response_model: str | None = None,
-    response_id: str | None = None,
-    output_type: str | None = None,
-    finish_reason: str | None = None,
-    usage: Usage | Mapping[str, int] | None = None,
-    cost_usd: float | None = None,
-    temperature: float | None = None,
-    top_p: float | None = None,
-    top_k: float | None = None,
-    max_tokens: int | None = None,
-    stop_sequences: Sequence[str] | None = None,
-    seed: int | None = None,
-    frequency_penalty: float | None = None,
-    presence_penalty: float | None = None,
-    time_to_first_chunk_ms: float | None = None,
-    tool_name: str | None = None,
-    tool_call_id: str | None = None,
-    tool_description: str | None = None,
-    agent_name: str | None = None,
-    agent_id: str | None = None,
-    metadata: Mapping[str, Any] | None = None,
-    attributes: Mapping[str, AttributeValue] | None = None,
-    error: BaseException | None = None,
-) -> dict[str, Any]:
-    fields: dict[str, Any] = {}
+def _collect_fields(*, input: Any, output: Any, **fields: Any) -> dict[str, Any]:
+    collected = {key: value for key, value in fields.items() if value is not None}
     if input is not NOT_GIVEN:
-        fields["input"] = input
+        collected["input"] = input
     if output is not NOT_GIVEN:
-        fields["output"] = output
-    for key, value in (
-        ("name", name),
-        ("model", model),
-        ("provider", provider),
-        ("system_instructions", system_instructions),
-        ("response_model", response_model),
-        ("response_id", response_id),
-        ("output_type", output_type),
-        ("finish_reason", finish_reason),
-        ("usage", usage),
-        ("cost_usd", cost_usd),
-        ("temperature", temperature),
-        ("top_p", top_p),
-        ("top_k", top_k),
-        ("max_tokens", max_tokens),
-        ("stop_sequences", stop_sequences),
-        ("seed", seed),
-        ("frequency_penalty", frequency_penalty),
-        ("presence_penalty", presence_penalty),
-        ("time_to_first_chunk_ms", time_to_first_chunk_ms),
-        ("tool_name", tool_name),
-        ("tool_call_id", tool_call_id),
-        ("tool_description", tool_description),
-        ("agent_name", agent_name),
-        ("agent_id", agent_id),
-        ("metadata", metadata),
-        ("attributes", attributes),
-        ("error", error),
-    ):
-        if value is not None:
-            fields[key] = value
-    return fields
+        collected["output"] = output
+    return collected
 
 
 class SpanHandle:
@@ -680,22 +604,14 @@ class SpanHandle:
                 _OUTPUT_CHUNK_STATES[_span_key(self.span)] = self._state
                 if previous is None:
                     return self
-                interval_s = max(now - previous, 0) / 1000
-                self._state.output_chunk_count += 1
+                interval_s = (now - previous) / 1000
                 self._state.output_chunk_sum_s += interval_s
-                self._state.output_chunk_min_s = (
-                    interval_s
-                    if self._state.output_chunk_min_s is None
-                    else min(self._state.output_chunk_min_s, interval_s)
-                )
-                self._state.output_chunk_max_s = (
-                    interval_s
-                    if self._state.output_chunk_max_s is None
-                    else max(self._state.output_chunk_max_s, interval_s)
-                )
-                if self._state.output_chunk_buckets is None:
-                    self._state.output_chunk_buckets = [0] * (len(DURATION_BUCKETS) + 1)
+                self._state.output_chunk_min_s = min(self._state.output_chunk_min_s, interval_s)
+                self._state.output_chunk_max_s = max(self._state.output_chunk_max_s, interval_s)
                 self._state.output_chunk_buckets[bisect_left(DURATION_BUCKETS, interval_s)] += 1
+                # Last, so that a fork or an exception of a signal handler in this block leaves no
+                # count without its min, max, and bucket.
+                self._state.output_chunk_count += 1
         except BaseException as exc:
             self._client.report("SpanHandle.record_output_chunk failed", exc)
         return self
@@ -787,11 +703,7 @@ class SpanHandle:
         if self._context_token is not None:
             otel_context.detach(self._context_token)
             self._context_token = None
-        if not self._ended and self._recording():
-            if isinstance(exc, BaseException):
-                self.end(error=exc)
-            else:
-                self.end()
+        self.end(error=exc)
         return False
 
 

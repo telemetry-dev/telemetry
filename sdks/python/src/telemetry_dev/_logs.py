@@ -30,17 +30,6 @@ def log(
         if severity is None:
             logger.debug("telemetry-dev: unknown log level %r; using 'info'", level)
             normalized, severity = "info", SEVERITY["info"]
-        attrs: dict[str, AttributeValue] = {}
-        if attributes is not None:
-            for key, value in attributes.items():
-                attr = coerce_attr_value(
-                    value,
-                    max_len=client.max_attribute_length,
-                    key=key,
-                    on_error=client.on_error,
-                )
-                if attr is not None:
-                    attrs[key] = attr
         propagated = propagated_attributes()
         process_session_id = client._process_session_id  # pyright: ignore[reportPrivateUsage]
         explicit_session = attributes is not None and ATTR_SESSION_ID in attributes
@@ -55,12 +44,10 @@ def log(
             context = context_with_propagated_attributes(propagated, context)
         # Propagated correlation attrs win on key collisions, matching the span-processor
         # stamping model and the TypeScript SDK.
-        for key, value in propagated.items():
+        attrs: dict[str, AttributeValue] = {}
+        for key, value in (*(attributes or {}).items(), *propagated.items()):
             attr = coerce_attr_value(
-                value,
-                max_len=client.max_attribute_length,
-                key=key,
-                on_error=client.on_error,
+                value, max_len=client.max_attribute_length, on_error=client.on_error
             )
             if attr is not None:
                 attrs[key] = attr
