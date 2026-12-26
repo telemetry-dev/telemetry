@@ -40,7 +40,6 @@ export interface OpHandler {
   spanName(input: JsonRecord): string;
   spanType(input: JsonRecord): SpanType;
   requestFields(input: JsonRecord, options: BedrockInstrumentationOptions): SpanFields;
-  /** Called with the command before it is sent. */
   beforeSend?(command: JsonValue): void;
   onResult(
     result: JsonValue,
@@ -143,8 +142,8 @@ export function createInstrumentedSend(
 }
 
 /**
- * The name under which the AWS SDK exports the class of a command that has a handler. A minifier
- * renames the class and an app can subclass it, so a command whose own class name has no handler is
+ * The name under which the AWS SDK exports the class of a command that has a handler. A bundler can
+ * rename the class and an app can subclass it, so a command whose own class name has no handler is
  * compared with the classes. They are read by key because an older AWS SDK can lack one, and
  * webpack rejects a direct read of a missing export.
  */
