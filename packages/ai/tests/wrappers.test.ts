@@ -3,6 +3,8 @@ import type { ReadableSpan } from "@opentelemetry/sdk-trace-base";
 import { expect, test, vi } from "vitest";
 
 import {
+  type MediaWrapperOverrides,
+  type TelemetryDevOptions,
   wrapCancelBatch,
   wrapGenerateImage,
   wrapGenerateSpeech,
@@ -30,6 +32,35 @@ function capture() {
 }
 
 const config = { apiKey: "td_live_test", environment: "test", serviceName: "test" };
+
+async function failMediaAndBatch(
+  failure: Error,
+  options: TelemetryDevOptions,
+  overrides: MediaWrapperOverrides,
+) {
+  await expect(wrapGenerateImage(() => Promise.reject(failure), options, overrides)()).rejects.toBe(
+    failure,
+  );
+  await expect(wrapStartBatch(() => Promise.reject(failure), options, overrides)()).rejects.toBe(
+    failure,
+  );
+
+  const results = wrapGetBatchResults(
+    () =>
+      (async function* () {
+        yield "item";
+        throw failure;
+      })(),
+    options,
+    overrides,
+  )();
+
+  await expect(
+    (async () => {
+      for await (const _item of results);
+    })(),
+  ).rejects.toBe(failure);
+}
 
 test("media wrappers preserve structural function types and record metadata without bytes", async () => {
   const { spans, overrides } = capture();
@@ -528,28 +559,7 @@ test("media and batch failures pass error text through the mask", async () => {
     const options = { ...config, mask, onError: (error: unknown) => reported.push(error) };
     const failure = new TypeError("cannot read secret file");
 
-    await expect(
-      wrapGenerateImage(() => Promise.reject(failure), options, overrides)(),
-    ).rejects.toBe(failure);
-    await expect(wrapStartBatch(() => Promise.reject(failure), options, overrides)()).rejects.toBe(
-      failure,
-    );
-
-    const results = wrapGetBatchResults(
-      () =>
-        (async function* () {
-          yield "item";
-          throw failure;
-        })(),
-      options,
-      overrides,
-    )();
-
-    await expect(
-      (async () => {
-        for await (const _item of results);
-      })(),
-    ).rejects.toBe(failure);
+    await failMediaAndBatch(failure, options, overrides);
 
     expect(spans.map((span) => span.attributes["gen_ai.operation.name"])).toEqual([
       "generate_content",
@@ -594,28 +604,7 @@ test("failures whose string conversion throws are still recorded", async () => {
       throw new Error("toString broke");
     };
 
-    await expect(
-      wrapGenerateImage(() => Promise.reject(failure), options, overrides)(),
-    ).rejects.toBe(failure);
-    await expect(wrapStartBatch(() => Promise.reject(failure), options, overrides)()).rejects.toBe(
-      failure,
-    );
-
-    const results = wrapGetBatchResults(
-      () =>
-        (async function* () {
-          yield "item";
-          throw failure;
-        })(),
-      options,
-      overrides,
-    )();
-
-    await expect(
-      (async () => {
-        for await (const _item of results);
-      })(),
-    ).rejects.toBe(failure);
+    await failMediaAndBatch(failure, options, overrides);
 
     const expected = mask
       ? ["disk full", "disk full", "disk full"]
