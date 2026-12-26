@@ -43,7 +43,6 @@ function loadAls(): AlsConstructor | undefined {
 }
 
 const WRAPPED = Symbol("telemetry.dev.google-genai.wrapped");
-const ORIGINAL = Symbol("telemetry.dev.google-genai.original");
 const wrappedClients = new WeakSet<object>();
 
 // Older cores enforce captureOutput and masking when the span ends but expose no policy, so
@@ -68,7 +67,6 @@ const afcUsageStore = AlsCtor ? new AlsCtor<AfcUsage>() : undefined;
 
 type WrappedFunction = ((...args: unknown[]) => unknown) & {
   [WRAPPED]?: true;
-  [ORIGINAL]?: (...args: unknown[]) => unknown;
 };
 
 interface UnknownRecord {
@@ -89,10 +87,6 @@ type ResponseMapper = (
   masked?: boolean,
   reportError?: (cause: unknown) => void,
 ) => SpanFields;
-
-interface VideoOperationTracker {
-  operations: WeakSet<object>;
-}
 
 export interface GoogleGenAIClientLike {
   models: object;
@@ -600,32 +594,6 @@ function candidateMetadataAttributes(
   return attributes;
 }
 
-/** `metadataContent` keeps response metadata whole instead of its structure. */
-function responseAttributes(response: UnknownRecord, metadataContent: boolean) {
-  const attributes = promptFeedbackAttributes(response, metadataContent);
-  const candidates = asArray(response.candidates) ?? [];
-
-  const finishReasons = candidates
-    .map((candidate) => readString(asRecord(candidate)?.finishReason))
-    .filter((reason): reason is string => reason !== undefined);
-
-  if (finishReasons.length > 1) attributes["gen_ai.response.finish_reasons"] = finishReasons;
-
-  const toolUseTokens = toolUsePromptTokens(response);
-
-  if (toolUseTokens !== undefined) {
-    attributes["google_genai.usage.tool_use_prompt_tokens"] = toolUseTokens;
-  }
-
-  Object.assign(attributes, candidateMetadataAttributes(candidates, metadataContent));
-  const afcHistory = asArray(response.automaticFunctionCallingHistory);
-
-  if (afcHistory && afcHistory.length > 0)
-    attributes["google_genai.automatic_function_calling"] = true;
-
-  return attributes;
-}
-
 function generateRequestFields(params: UnknownRecord): RequestMapping {
   const model = readString(params.model);
   const config = asRecord(params.config);
@@ -682,8 +650,19 @@ function generateResponseFields(
     .map((candidate) => readString(asRecord(candidate)?.finishReason))
     .filter((reason): reason is string => reason !== undefined);
 
-  const attributes = responseAttributes(record, captureEnabled("output") && !masked);
+  const metadataContent = captureEnabled("output") && !masked;
+  const attributes = promptFeedbackAttributes(record, metadataContent);
+
+  if (finishReasons.length > 1) attributes["gen_ai.response.finish_reasons"] = finishReasons;
+  const toolUseTokens = toolUsePromptTokens(record);
+
+  if (toolUseTokens !== undefined)
+    attributes["google_genai.usage.tool_use_prompt_tokens"] = toolUseTokens;
+  Object.assign(attributes, candidateMetadataAttributes(candidates, metadataContent));
   const afcHistory = asArray(record.automaticFunctionCallingHistory);
+
+  if (afcHistory && afcHistory.length > 0)
+    attributes["google_genai.automatic_function_calling"] = true;
   const output = candidateOutput(record, reportError);
 
   const fields: SpanFields = {
@@ -962,15 +941,11 @@ function operationError(value: unknown): Error | undefined {
   });
 }
 
-function imageResponseFields(response: unknown): SpanFields {
-  return mediaResponseFields(response, "image");
-}
-
-function videoResponseFields(response: unknown, tracker: VideoOperationTracker): SpanFields {
+function videoResponseFields(response: unknown, pendingVideos: WeakSet<object>): SpanFields {
   const record = asRecord(response);
   const done = record?.done === true;
 
-  if (record && !done) tracker.operations.add(record);
+  if (record && !done) pendingVideos.add(record);
 
   return mediaResponseFields(response, "video");
 }
@@ -979,12 +954,8 @@ function isWrapped<T>(fn: T): fn is T & WrappedFunction {
   return typeof fn === "function" && (fn as WrappedFunction)[WRAPPED] === true;
 }
 
-function markWrapped<T extends WrappedFunction>(
-  fn: T,
-  original: (...args: unknown[]) => unknown,
-): T {
+function markWrapped<T extends WrappedFunction>(fn: T): T {
   Object.defineProperty(fn, WRAPPED, { value: true });
-  Object.defineProperty(fn, ORIGINAL, { value: original });
 
   return fn;
 }
@@ -1163,8 +1134,6 @@ function wrapUnary(
   fallback: RequestFallback,
   models?: UnknownRecord,
 ): WrappedFunction {
-  if (isWrapped(original)) return original;
-
   const wrapped = function (this: unknown, ...args: unknown[]) {
     const params = asRecord(args[0]) ?? {};
     const request = safeRequestMapping(params, mapRequest, fallback);
@@ -1224,7 +1193,7 @@ function wrapUnary(
     }
   };
 
-  return markWrapped(wrapped as WrappedFunction, original);
+  return markWrapped(wrapped as WrappedFunction);
 }
 
 interface CandidateAggregate {
@@ -1232,23 +1201,6 @@ interface CandidateAggregate {
   parts: UnknownRecord[];
   captured: boolean;
   finishReason?: string;
-}
-
-function appendPart(parts: UnknownRecord[], incoming: UnknownRecord): void {
-  const last = parts[parts.length - 1];
-
-  if (
-    last &&
-    typeof last.text === "string" &&
-    typeof incoming.text === "string" &&
-    last.thought === incoming.thought
-  ) {
-    last.text += incoming.text;
-
-    return;
-  }
-
-  parts.push({ ...incoming });
 }
 
 function serializedByteLength(value: unknown): number {
@@ -1263,25 +1215,15 @@ function sumUsage(
 
   if (!right) return left;
 
-  const add = (a: number | undefined, b: number | undefined) =>
-    a === undefined && b === undefined ? undefined : (a ?? 0) + (b ?? 0);
+  const total = { ...left };
 
-  return compactUsage({
-    inputTokens: add(left.inputTokens, right.inputTokens),
-    outputTokens: add(left.outputTokens, right.outputTokens),
-    totalTokens: add(left.totalTokens, right.totalTokens),
-    cacheReadInputTokens: add(left.cacheReadInputTokens, right.cacheReadInputTokens),
-    reasoningOutputTokens: add(left.reasoningOutputTokens, right.reasoningOutputTokens),
-    textInputTokens: add(left.textInputTokens, right.textInputTokens),
-    textOutputTokens: add(left.textOutputTokens, right.textOutputTokens),
-    textCacheReadInputTokens: add(left.textCacheReadInputTokens, right.textCacheReadInputTokens),
-    imageInputTokens: add(left.imageInputTokens, right.imageInputTokens),
-    imageOutputTokens: add(left.imageOutputTokens, right.imageOutputTokens),
-    imageCacheReadInputTokens: add(left.imageCacheReadInputTokens, right.imageCacheReadInputTokens),
-    audioInputTokens: add(left.audioInputTokens, right.audioInputTokens),
-    audioOutputTokens: add(left.audioOutputTokens, right.audioOutputTokens),
-    audioCacheReadInputTokens: add(left.audioCacheReadInputTokens, right.audioCacheReadInputTokens),
-  });
+  for (const key of Object.keys(right) as Array<keyof typeof total>) {
+    const count = right[key];
+
+    if (count !== undefined) total[key] = (total[key] ?? 0) + count;
+  }
+
+  return total;
 }
 
 function copyContent(content: UnknownRecord) {
@@ -1359,10 +1301,10 @@ class StreamAggregator {
   private readonly afcCapture = new StreamCapture();
   private afcRequestBytes = 0;
   private outputCaptureEntries = 0;
-  private outputCaptureTruncated = false;
+  outputCaptureTruncated = false;
   private afcCaptureTruncated = false;
   // The reconstructed AFC history holds a cut value, such as a folded model-output prefix.
-  private afcInputIncomplete = false;
+  afcInputIncomplete = false;
   // A chunk failed to map on its output path. No later output is kept, also after an AFC turn
   // resets the output capture, so the output stays a prefix of the stream.
   private outputLost = false;
@@ -1408,14 +1350,6 @@ class StreamAggregator {
   releaseCapture(): void {
     this.outputCapture.release();
     this.afcCapture.release();
-  }
-
-  get outputTruncated(): boolean {
-    return this.outputCaptureTruncated;
-  }
-
-  get afcInputTruncated(): boolean {
-    return this.afcInputIncomplete;
   }
 
   private resetOutputCapture(): void {
@@ -1654,18 +1588,20 @@ class StreamAggregator {
 
           if (!partRecord || !state.captured) continue;
           const last = state.parts[state.parts.length - 1];
+          const lastText = readString(last?.text);
+          const text = readString(partRecord.text);
 
           const mergesText =
-            last &&
-            typeof last.text === "string" &&
-            typeof partRecord.text === "string" &&
-            last.thought === partRecord.thought;
+            lastText !== undefined && text !== undefined && last.thought === partRecord.thought;
 
           const byteCount = mergesText
-            ? serializedByteLength(partRecord.text) - 2
+            ? serializedByteLength(text) - 2
             : (state.parts.length > 0 ? 1 : 0) + capture.bytes;
 
-          if (this.reserveOutput(byteCount)) appendPart(state.parts, partRecord);
+          if (!this.reserveOutput(byteCount)) continue;
+
+          if (mergesText) last.text = lastText + text;
+          else state.parts.push(partRecord);
         }
       }
 
@@ -1815,10 +1751,10 @@ function createObservedStream(
       };
     }
 
-    if (masked && (interrupted || aggregator.outputTruncated)) delete finalFields.output;
+    if (masked && (interrupted || aggregator.outputCaptureTruncated)) delete finalFields.output;
 
     // Reconstructed AFC history can carry a folded, incomplete model-output prefix.
-    if (masked && aggregator.afcInputTruncated) delete finalFields.input;
+    if (masked && aggregator.afcInputIncomplete) delete finalFields.input;
 
     if (error !== undefined) finalFields.error = error;
 
@@ -1896,26 +1832,22 @@ function chunkHasOutput(chunk: unknown): boolean {
   return (asArray(asRecord(chunk)?.candidates) ?? []).some((candidate) =>
     (asArray(asRecord(asRecord(candidate)?.content)?.parts) ?? []).some((part) => {
       const value = asRecord(part);
-      const inlineData = asRecord(value?.inlineData ?? value?.inline_data);
-      const functionCall = asRecord(value?.functionCall ?? value?.function_call);
+      const inlineData = asRecord(value?.inlineData);
+      const functionCall = asRecord(value?.functionCall);
       const args = asRecord(functionCall?.args);
-      const partialArgs = asArray(functionCall?.partialArgs ?? functionCall?.partial_args) ?? [];
+      const partialArgs = asArray(functionCall?.partialArgs) ?? [];
 
       return (
         (typeof value?.text === "string" && value.text.length > 0) ||
         (args !== undefined && Object.keys(args).length > 0) ||
         partialArgs.some((partialArg) => {
           const partial = asRecord(partialArg);
-          const stringValue = partial?.stringValue ?? partial?.string_value;
 
           return (
             typeof partial?.boolValue === "boolean" ||
-            typeof partial?.bool_value === "boolean" ||
             typeof partial?.numberValue === "number" ||
-            typeof partial?.number_value === "number" ||
-            (typeof stringValue === "string" && stringValue.length > 0) ||
-            partial?.nullValue === "NULL_VALUE" ||
-            partial?.null_value === "NULL_VALUE"
+            (typeof partial?.stringValue === "string" && partial.stringValue.length > 0) ||
+            partial?.nullValue === "NULL_VALUE"
           );
         }) ||
         (typeof inlineData?.mimeType === "string" &&
@@ -1933,8 +1865,6 @@ function wrapStream(
   provider: string,
   fallback: RequestFallback,
 ): WrappedFunction {
-  if (isWrapped(original)) return original;
-
   const wrapped = function (this: unknown, ...args: unknown[]) {
     const params = asRecord(args[0]) ?? {};
     const request = safeRequestMapping(params, mapRequest, fallback);
@@ -1966,7 +1896,7 @@ function wrapStream(
     }
   };
 
-  return markWrapped(wrapped as WrappedFunction, original);
+  return markWrapped(wrapped as WrappedFunction);
 }
 
 function patchModelsMethod(
@@ -1980,11 +1910,8 @@ function patchModelsMethod(
 ): void {
   const current = models[key];
 
-  if (isWrapped(current) && Object.prototype.hasOwnProperty.call(models, key)) return;
-  const original = isWrapped(current) ? current[ORIGINAL] : current;
-
-  if (typeof original !== "function") return;
-  const bound = original.bind(models) as (...args: unknown[]) => unknown;
+  if (typeof current !== "function" || isWrapped(current)) return;
+  const bound = current.bind(models) as (...args: unknown[]) => unknown;
   models[key] = streaming
     ? wrapStream(bound, mapRequest, provider, fallback)
     : wrapUnary(
@@ -2001,16 +1928,13 @@ function patchOperationsMethod(
   operations: UnknownRecord | undefined,
   method: "get" | "getVideosOperation",
   provider: string,
-  tracker: VideoOperationTracker,
+  pendingVideos: WeakSet<object>,
 ): void {
   if (!operations) return;
   const current = operations[method];
 
-  if (isWrapped(current) && Object.prototype.hasOwnProperty.call(operations, method)) return;
-  const original = isWrapped(current) ? current[ORIGINAL] : current;
-
-  if (typeof original !== "function") return;
-  const bound = original.bind(operations) as (...args: unknown[]) => unknown;
+  if (typeof current !== "function" || isWrapped(current)) return;
+  const bound = current.bind(operations) as (...args: unknown[]) => unknown;
 
   const wrapped = function (...args: unknown[]) {
     const result = bound(...args);
@@ -2025,7 +1949,7 @@ function patchOperationsMethod(
       return result;
     }
 
-    if (!operation || !tracker.operations.has(operation)) {
+    if (!operation || !pendingVideos.has(operation)) {
       return result;
     }
 
@@ -2038,8 +1962,8 @@ function patchOperationsMethod(
       try {
         const record = asRecord(response);
 
-        if (record?.done === true) tracker.operations.delete(operation);
-        else if (record) tracker.operations.add(record);
+        if (record?.done === true) pendingVideos.delete(operation);
+        else if (record) pendingVideos.add(record);
       } catch {}
 
       const fields = safeResponseFields(
@@ -2067,14 +1991,14 @@ function patchOperationsMethod(
     }
   };
 
-  operations[method] = markWrapped(wrapped as WrappedFunction, bound);
+  operations[method] = markWrapped(wrapped as WrappedFunction);
 }
 
 export function wrapGoogleGenAI<T extends GoogleGenAIClientLike>(client: T): T {
   if (wrappedClients.has(client)) return client;
   const provider = client.vertexai === true ? "gcp.vertex_ai" : "gcp.gemini";
   const models = client.models as UnknownRecord;
-  const videoTracker: VideoOperationTracker = { operations: new WeakSet() };
+  const pendingVideos = new WeakSet<object>();
   patchModelsMethod(
     models,
     "generateContent",
@@ -2108,16 +2032,16 @@ export function wrapGoogleGenAI<T extends GoogleGenAIClientLike>(client: T): T {
       key,
       (params) => mediaRequestFields(params, key, outputType),
       outputType === "video"
-        ? (response) => videoResponseFields(response, videoTracker)
-        : imageResponseFields,
+        ? (response) => videoResponseFields(response, pendingVideos)
+        : (response) => mediaResponseFields(response, "image"),
       provider,
       { namePrefix: "generate_content", type: "generation" },
     );
   }
 
   const operations = asRecord(client.operations);
-  patchOperationsMethod(operations, "get", provider, videoTracker);
-  patchOperationsMethod(operations, "getVideosOperation", provider, videoTracker);
+  patchOperationsMethod(operations, "get", provider, pendingVideos);
+  patchOperationsMethod(operations, "getVideosOperation", provider, pendingVideos);
   wrappedClients.add(client);
 
   return client;

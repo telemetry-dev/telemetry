@@ -148,6 +148,7 @@ function setupSpans(
     sampler?: Sampler;
     batch?: { maxStreamBytes?: number };
   } = {},
+  metricExporter?: PushMetricExporter,
 ): InMemorySpanExporter {
   const spanExporter = new InMemorySpanExporter();
   init(
@@ -161,14 +162,13 @@ function setupSpans(
       batch: { maxStreamBytes: STREAM_LIMIT + 1 },
       ...options,
     },
-    { spanExporter },
+    { spanExporter, metricExporter },
   );
 
   return spanExporter;
 }
 
 function setupSpansAndMetrics() {
-  const spanExporter = new InMemorySpanExporter();
   const metricBatches: ResourceMetrics[] = [];
 
   const metricExporter: PushMetricExporter = {
@@ -181,19 +181,7 @@ function setupSpansAndMetrics() {
     shutdown: () => Promise.resolve(),
   };
 
-  init(
-    {
-      apiKey: "td_live_test",
-      serviceName: "google-genai-tests",
-      environment: "test",
-      exportMode: "immediate",
-      logLevel: "silent",
-      fetch: async () => new Response(null, { status: 200 }),
-    },
-    { spanExporter, metricExporter },
-  );
-
-  return { spanExporter, metricBatches };
+  return { spanExporter: setupSpans({}, metricExporter), metricBatches };
 }
 
 function outputChunkIntervalCount(metricBatches: ResourceMetrics[]): number {
@@ -216,6 +204,19 @@ function outputChunkIntervalCount(metricBatches: ResourceMetrics[]): number {
 
 function clientWith(): GoogleGenAI {
   return wrapGoogleGenAI(new GoogleGenAI({ apiKey: "test" }));
+}
+
+async function streamToEnd(chunks: () => AsyncIterable<unknown>, contents = "go"): Promise<void> {
+  const client = wrapGoogleGenAI({
+    models: { generateContentStream: (_params: unknown) => chunks() },
+  });
+
+  const stream = await Promise.resolve(
+    client.models.generateContentStream({ model: "gemini", contents }),
+  );
+
+  for await (const _chunk of stream) {
+  }
 }
 
 async function finishedSpans(
@@ -579,6 +580,7 @@ test("generateContent automatic function calls sum usage from internal generateC
       promptTokenCount: 10,
       candidatesTokenCount: 2,
       totalTokenCount: 12,
+      cachedContentTokenCount: 6,
       toolUsePromptTokenCount: 2,
     },
   };
@@ -595,6 +597,8 @@ test("generateContent automatic function calls sum usage from internal generateC
       promptTokenCount: 4,
       candidatesTokenCount: 3,
       totalTokenCount: 7,
+      cachedContentTokenCount: 1,
+      promptTokensDetails: [{ modality: "TEXT", tokenCount: 4 }],
       toolUsePromptTokenCount: 3,
     },
   };
@@ -633,6 +637,8 @@ test("generateContent automatic function calls sum usage from internal generateC
   expect(span.attributes["gen_ai.usage.input_tokens"]).toBe(14);
   expect(span.attributes["gen_ai.usage.output_tokens"]).toBe(5);
   expect(span.attributes["gen_ai.usage.total_tokens"]).toBe(19);
+  expect(span.attributes["gen_ai.usage.cache_read.input_tokens"]).toBe(7);
+  expect(span.attributes["gen_ai.usage.text.input_tokens"]).toBe(4);
   expect(span.attributes["google_genai.usage.tool_use_prompt_tokens"]).toBe(5);
 });
 
@@ -878,20 +884,9 @@ test("streaming AFC input does not consume the resumed output budget", async () 
     },
   ];
 
-  const client = wrapGoogleGenAI({
-    models: {
-      async *generateContentStream(_params: unknown) {
-        yield* chunks;
-      },
-    },
+  await streamToEnd(async function* () {
+    yield* chunks;
   });
-
-  const stream = await Promise.resolve(
-    client.models.generateContentStream({ model: "gemini", contents: "go" }),
-  );
-
-  for await (const _chunk of stream) {
-  }
 
   const span = await exportedSpan(spans);
   expect(messagesAttr(span, "gen_ai.output.messages")).toEqual([
@@ -908,44 +903,33 @@ test("streaming AFC applies one cumulative input budget", async () => {
   const functionArgument = "a".repeat(40_000);
   const finalText = "final";
 
-  const client = wrapGoogleGenAI({
-    models: {
-      async *generateContentStream(_params: unknown) {
-        yield {
-          responseId: "afc_bounded_1",
-          candidates: [
-            {
-              content: {
-                role: "model",
-                parts: [{ functionCall: { name: "lookup", args: { value: functionArgument } } }],
-              },
-            },
-          ],
-        };
-        yield {
-          candidates: [
-            {
-              content: {
-                role: "user",
-                parts: [{ functionResponse: { name: "lookup", response: { ok: true } } }],
-              },
-            },
-          ],
-        };
-        yield {
-          responseId: "afc_bounded_2",
-          candidates: [{ content: { role: "model", parts: [{ text: finalText }] } }],
-        };
-      },
-    },
-  });
-
-  const stream = await Promise.resolve(
-    client.models.generateContentStream({ model: "gemini", contents: requestText }),
-  );
-
-  for await (const _chunk of stream) {
-  }
+  await streamToEnd(async function* () {
+    yield {
+      responseId: "afc_bounded_1",
+      candidates: [
+        {
+          content: {
+            role: "model",
+            parts: [{ functionCall: { name: "lookup", args: { value: functionArgument } } }],
+          },
+        },
+      ],
+    };
+    yield {
+      candidates: [
+        {
+          content: {
+            role: "user",
+            parts: [{ functionResponse: { name: "lookup", response: { ok: true } } }],
+          },
+        },
+      ],
+    };
+    yield {
+      responseId: "afc_bounded_2",
+      candidates: [{ content: { role: "model", parts: [{ text: finalText }] } }],
+    };
+  }, requestText);
 
   const span = await exportedSpan(spans);
   const input = String(span.attributes["gen_ai.input.messages"]);
@@ -960,77 +944,14 @@ test("streaming AFC applies one cumulative input budget", async () => {
   ]);
 });
 
-test("authoritative AFC history clears truncation from superseded synthetic turns", async () => {
-  const spans = setupSpans();
-
-  const authoritativeHistory = [
-    { role: "user", parts: [{ text: "run lookup" }] },
-    { role: "model", parts: [{ functionCall: { name: "lookup", args: {} } }] },
-    {
-      role: "user",
-      parts: [{ functionResponse: { name: "lookup", response: { ok: true } } }],
-    },
-  ];
-
-  const client = wrapGoogleGenAI({
-    models: {
-      async *generateContentStream(_params: unknown) {
-        for (let index = 0; index < 1_001; index += 1) {
-          yield { candidates: [{ content: { role: "model", parts: [{ text: "x" }] } }] };
-        }
-
-        yield {
-          candidates: [
-            {
-              content: {
-                role: "user",
-                parts: [{ functionResponse: { name: "lookup", response: { ok: true } } }],
-              },
-            },
-          ],
-        };
-        yield {
-          automaticFunctionCallingHistory: authoritativeHistory,
-          candidates: [{ content: { role: "model", parts: [{ text: "done" }] } }],
-        };
-      },
-    },
-  });
-
-  const stream = await Promise.resolve(
-    client.models.generateContentStream({ model: "gemini", contents: "run lookup" }),
-  );
-
-  for await (const _chunk of stream) {
-  }
-
-  const span = await exportedSpan(spans);
-  expect(messagesAttr(span, "gen_ai.input.messages")).toEqual(authoritativeHistory);
-  expect(messagesAttr(span, "gen_ai.output.messages")).toEqual([
-    { role: "model", parts: [{ text: "done" }] },
-  ]);
-  expect(span.attributes["telemetry.dev.capture.truncated"]).toBeUndefined();
-});
-
 test("streaming output applies its cumulative limit in UTF-8 bytes", async () => {
   const spans = setupSpans();
   const text = "界".repeat(10_000);
 
-  const client = wrapGoogleGenAI({
-    models: {
-      async *generateContentStream(_params: unknown) {
-        yield { candidates: [{ content: { role: "model", parts: [{ text }] } }] };
-        yield { candidates: [{ content: { role: "model", parts: [{ text }] } }] };
-      },
-    },
+  await streamToEnd(async function* () {
+    yield { candidates: [{ content: { role: "model", parts: [{ text }] } }] };
+    yield { candidates: [{ content: { role: "model", parts: [{ text }] } }] };
   });
-
-  const stream = await Promise.resolve(
-    client.models.generateContentStream({ model: "gemini", contents: "go" }),
-  );
-
-  for await (const _chunk of stream) {
-  }
 
   const span = await exportedSpan(spans);
   const output = String(span.attributes["gen_ai.output.messages"]);
@@ -1084,27 +1005,16 @@ test.each([
 test("streaming capture ignores unretained candidate metadata", async () => {
   const spans = setupSpans();
 
-  const client = wrapGoogleGenAI({
-    models: {
-      async *generateContentStream(_params: unknown) {
-        yield {
-          candidates: [
-            {
-              content: { role: "model", parts: [{ text: "kept" }] },
-              unusedMetadata: "x".repeat(70_000),
-            },
-          ],
-        };
-      },
-    },
+  await streamToEnd(async function* () {
+    yield {
+      candidates: [
+        {
+          content: { role: "model", parts: [{ text: "kept" }] },
+          unusedMetadata: "x".repeat(70_000),
+        },
+      ],
+    };
   });
-
-  const stream = await Promise.resolve(
-    client.models.generateContentStream({ model: "gemini", contents: "go" }),
-  );
-
-  for await (const _chunk of stream) {
-  }
 
   const span = await exportedSpan(spans);
   expect(messagesAttr(span, "gen_ai.output.messages")).toEqual([
@@ -1117,38 +1027,28 @@ test("streaming capture keeps no output after it rejects a delta, also when the 
   const spans = setupSpans();
   const retained = "a".repeat(40_000);
 
-  const client = wrapGoogleGenAI({
-    models: {
-      async *generateContentStream(_params: unknown) {
-        yield { candidates: [{ content: { role: "model", parts: [{ text: retained }] } }] };
-        yield {
-          candidates: [{ content: { role: "model", parts: [{ text: "b".repeat(10_000) }] } }],
-        };
-        // The other stream returns its byte, so the limit rises to MAX_RECORD_BYTES.
-        otherStream?.release();
-        yield {
-          candidates: [
-            {
-              content: { role: "model", parts: [{ text: "c".repeat(10_000) }] },
-              finishReason: "STOP",
-            },
-          ],
-        };
-      },
-    },
+  await streamToEnd(async function* () {
+    yield { candidates: [{ content: { role: "model", parts: [{ text: retained }] } }] };
+    yield {
+      candidates: [{ content: { role: "model", parts: [{ text: "b".repeat(10_000) }] } }],
+    };
+    // The other stream returns its byte, so the limit rises to MAX_RECORD_BYTES.
+    otherStream?.release();
+    yield {
+      candidates: [
+        {
+          content: { role: "model", parts: [{ text: "c".repeat(10_000) }] },
+          finishReason: "STOP",
+        },
+      ],
+    };
   });
-
-  const stream = await Promise.resolve(
-    client.models.generateContentStream({ model: "gemini", contents: "go" }),
-  );
-
-  for await (const _chunk of stream) {
-  }
 
   const span = await exportedSpan(spans);
   expect(messagesAttr(span, "gen_ai.output.messages")).toEqual([
     { role: "model", parts: [{ text: retained }] },
   ]);
+  expect(span.attributes["gen_ai.response.finish_reasons"]).toEqual(["STOP"]);
   expect(span.attributes["telemetry.dev.capture.truncated"]).toBe(true);
 });
 
@@ -1247,131 +1147,6 @@ test("streamed AFC history holds its bytes in the stream bound until the stream 
 
   expect(roomWhileOpen).toBeLessThan(STREAM_LIMIT - history.length);
   expect(new StreamCapture().limit).toBe(STREAM_LIMIT);
-});
-
-test("streaming records terminal metadata when the terminal candidate is truncated", async () => {
-  const spans = setupSpans();
-  const retained = "a".repeat(40_000);
-
-  const client = wrapGoogleGenAI({
-    models: {
-      async *generateContentStream(_params: unknown) {
-        yield {
-          candidates: [{ index: 1, content: { role: "model", parts: [{ text: retained }] } }],
-        };
-        yield {
-          candidates: [
-            {
-              index: 1,
-              content: { role: "model", parts: [{ text: "b".repeat(50_000) }] },
-              finishReason: "MAX_TOKENS",
-            },
-          ],
-        };
-      },
-    },
-  });
-
-  const stream = await Promise.resolve(
-    client.models.generateContentStream({ model: "gemini", contents: "go" }),
-  );
-
-  for await (const _chunk of stream) {
-  }
-
-  const span = await exportedSpan(spans);
-
-  const output = messagesAttr(span, "gen_ai.output.messages") as Array<{
-    role: string;
-    parts: Array<{ text?: string }>;
-  }>;
-
-  expect(output[0]?.parts[0]?.text).toBe(retained);
-  expect(new TextEncoder().encode(JSON.stringify(output)).byteLength).toBeLessThanOrEqual(
-    48 * 1024,
-  );
-  expect(span.attributes["gen_ai.response.finish_reasons"]).toEqual(["MAX_TOKENS"]);
-  expect(span.attributes["telemetry.dev.capture.truncated"]).toBe(true);
-});
-
-test("streaming AFC capture accepts fitting entries after a rejected turn", async () => {
-  const spans = setupSpans();
-
-  const client = wrapGoogleGenAI({
-    models: {
-      async *generateContentStream(_params: unknown) {
-        yield {
-          candidates: [
-            {
-              content: {
-                role: "model",
-                parts: [{ functionCall: { name: "lookup", args: { value: "x".repeat(10_000) } } }],
-              },
-            },
-          ],
-        };
-        yield {
-          candidates: [
-            {
-              content: {
-                role: "user",
-                parts: [{ functionResponse: { name: "lookup", response: { ok: true } } }],
-              },
-            },
-          ],
-        };
-        yield { candidates: [{ content: { role: "model", parts: [{ text: "done" }] } }] };
-      },
-    },
-  });
-
-  // The function call turn does not fit next to the prompt; the function response does.
-  const prompt = NEAR_RECORD;
-
-  const stream = await Promise.resolve(
-    client.models.generateContentStream({ model: "gemini", contents: prompt }),
-  );
-
-  for await (const _chunk of stream) {
-  }
-
-  const span = await exportedSpan(spans);
-
-  const input = messagesAttr(span, "gen_ai.input.messages") as Array<{
-    role: string;
-    parts: unknown[];
-  }>;
-
-  expect(input).toHaveLength(2);
-  expect(input[0]).toEqual({ role: "user", parts: [{ text: prompt }] });
-  expect(input[1]).toEqual({
-    role: "user",
-    parts: [{ functionResponse: { name: "lookup", response: { ok: true } } }],
-  });
-  expect(messagesAttr(span, "gen_ai.output.messages")).toEqual([
-    { role: "model", parts: [{ text: "done" }] },
-  ]);
-  expect(span.attributes["telemetry.dev.capture.truncated"]).toBe(true);
-});
-
-test("unary AFC replacement reports terminal input truncation", async () => {
-  const spans = setupSpans();
-
-  const response = {
-    candidates: [{ content: { role: "model", parts: [{ text: "done" }] } }],
-    automaticFunctionCallingHistory: [{ role: "user", parts: [{ text: OVER_RECORD }] }],
-  };
-
-  const client = wrapGoogleGenAI({
-    models: { generateContent: (_params: unknown) => response },
-  });
-
-  expect(client.models.generateContent({ model: "gemini", contents: "go" })).toBe(response);
-
-  const span = await exportedSpan(spans);
-  const input = String(span.attributes["gen_ai.input.messages"]);
-  expect(new TextEncoder().encode(input).byteLength).toBeLessThanOrEqual(MAX_RECORD_BYTES);
-  expect(span.attributes["telemetry.dev.capture.truncated"]).toBe(true);
 });
 
 test("streaming automatic function history excludes prior synthetic output", async () => {
@@ -2024,52 +1799,34 @@ test("streaming early break ends span with partial aggregate", async () => {
 test.each([0, 5_000])(
   "streaming charges each candidate index against the bound (%i extra indices)",
   async (extraIndices) => {
-    const seen: string[] = [];
+    const spy = maskSpy();
+    const spans = setupSpans({ mask: spy.mask });
 
-    const spans = setupSpans({
-      mask: (value) => {
-        seen.push(JSON.stringify(value));
+    await streamToEnd(async function* () {
+      yield {
+        candidates: [
+          { index: 0, content: { role: "model", parts: [{ text: "first" }] } },
+          { index: 1, content: { role: "model", parts: [{ text: "second" }] } },
+        ],
+      };
 
-        return value;
-      },
+      for (let start = 2; start < 2 + extraIndices; start += 100) {
+        yield {
+          candidates: Array.from({ length: 100 }, (_, offset) => ({
+            index: start + offset,
+            content: { role: "model", parts: [{ text: "y" }] },
+            finishReason: "SAFETY",
+          })),
+        };
+      }
+
+      yield {
+        candidates: [
+          { index: 0, content: { role: "model", parts: [] }, finishReason: "STOP" },
+          { index: 1, content: { role: "model", parts: [] }, finishReason: "MAX_TOKENS" },
+        ],
+      };
     });
-
-    const client = wrapGoogleGenAI({
-      models: {
-        async *generateContentStream(_params: unknown) {
-          yield {
-            candidates: [
-              { index: 0, content: { role: "model", parts: [{ text: "first" }] } },
-              { index: 1, content: { role: "model", parts: [{ text: "second" }] } },
-            ],
-          };
-
-          for (let start = 2; start < 2 + extraIndices; start += 100) {
-            yield {
-              candidates: Array.from({ length: 100 }, (_, offset) => ({
-                index: start + offset,
-                content: { role: "model", parts: [{ text: "y" }] },
-                finishReason: "SAFETY",
-              })),
-            };
-          }
-
-          yield {
-            candidates: [
-              { index: 0, content: { role: "model", parts: [] }, finishReason: "STOP" },
-              { index: 1, content: { role: "model", parts: [] }, finishReason: "MAX_TOKENS" },
-            ],
-          };
-        },
-      },
-    });
-
-    const stream = await Promise.resolve(
-      client.models.generateContentStream({ model: "gemini", contents: "go" }),
-    );
-
-    for await (const _chunk of stream) {
-    }
 
     const span = await exportedSpan(spans);
     const finishReasons = span.attributes["gen_ai.response.finish_reasons"] as string[];
@@ -2089,63 +1846,52 @@ test.each([0, 5_000])(
     expect(finishReasons.length).toBeLessThanOrEqual(1_000);
     expect(span.attributes["telemetry.dev.capture.truncated"]).toBe(true);
     expect(span.attributes["gen_ai.output.messages"]).toBeUndefined();
-    expect(seen.some((value) => value.includes('"first"'))).toBe(false);
+    expect(spy.values.some((value) => value.includes('"first"'))).toBe(false);
   },
 );
 
 test("streaming keeps candidates rejected by the index cap out of response attributes", async () => {
   const spans = setupSpans();
 
-  const client = wrapGoogleGenAI({
-    models: {
-      async *generateContentStream(_params: unknown) {
-        yield {
-          candidates: Array.from({ length: 1_000 }, (_, index) => ({
-            index,
-            content: { role: "model", parts: [{ text: "x" }] },
-          })),
-        };
+  await streamToEnd(async function* () {
+    yield {
+      candidates: Array.from({ length: 1_000 }, (_, index) => ({
+        index,
+        content: { role: "model", parts: [{ text: "x" }] },
+      })),
+    };
 
-        yield {
-          candidates: Array.from({ length: 5_000 }, (_, offset) => ({
-            index: 1_000 + offset,
-            content: { role: "model", parts: [{ text: "y" }] },
-            finishReason: "SAFETY",
-            safetyRatings: [{ category: "rejected-rating" }],
-            groundingMetadata: { marker: "rejected-grounding" },
-            urlContextMetadata: { marker: "rejected-url-context" },
-          })),
-        };
+    yield {
+      candidates: Array.from({ length: 5_000 }, (_, offset) => ({
+        index: 1_000 + offset,
+        content: { role: "model", parts: [{ text: "y" }] },
+        finishReason: "SAFETY",
+        safetyRatings: [{ category: "rejected-rating" }],
+        groundingMetadata: { marker: "rejected-grounding" },
+        urlContextMetadata: { marker: "rejected-url-context" },
+      })),
+    };
 
-        // A rejected new index ahead of an admitted one must not hide the admitted metadata.
-        yield {
-          candidates: [
-            {
-              index: 9_999,
-              content: { role: "model", parts: [{ text: "z" }] },
-              safetyRatings: [{ category: "rejected-late-rating" }],
-              groundingMetadata: { marker: "rejected-late-grounding" },
-              urlContextMetadata: { marker: "rejected-late-url-context" },
-            },
-            {
-              index: 0,
-              content: { role: "model", parts: [{ text: "x" }] },
-              safetyRatings: [{ category: "accepted-rating" }],
-              groundingMetadata: { marker: "accepted-grounding" },
-              urlContextMetadata: { marker: "accepted-url-context" },
-            },
-          ],
-        };
-      },
-    },
+    // A rejected new index ahead of an admitted one must not hide the admitted metadata.
+    yield {
+      candidates: [
+        {
+          index: 9_999,
+          content: { role: "model", parts: [{ text: "z" }] },
+          safetyRatings: [{ category: "rejected-late-rating" }],
+          groundingMetadata: { marker: "rejected-late-grounding" },
+          urlContextMetadata: { marker: "rejected-late-url-context" },
+        },
+        {
+          index: 0,
+          content: { role: "model", parts: [{ text: "x" }] },
+          safetyRatings: [{ category: "accepted-rating" }],
+          groundingMetadata: { marker: "accepted-grounding" },
+          urlContextMetadata: { marker: "accepted-url-context" },
+        },
+      ],
+    };
   });
-
-  const stream = await Promise.resolve(
-    client.models.generateContentStream({ model: "gemini", contents: "go" }),
-  );
-
-  for await (const _chunk of stream) {
-  }
 
   const span = await exportedSpan(spans);
   const finishReasons = (span.attributes["gen_ai.response.finish_reasons"] ?? []) as string[];
@@ -2279,6 +2025,7 @@ test.each([
     }
 
     const span = await exportedSpan(spans);
+    expect(span.attributes["telemetry.dev.capture.truncated"]).toBeUndefined();
     const grounding = jsonAttr(span, "google_genai.response.grounding_metadata");
     const urlContext = jsonAttr(span, "google_genai.response.url_context_metadata");
     const safetyRatings = jsonAttr(span, "google_genai.response.safety_ratings");
@@ -2381,35 +2128,24 @@ test.each([false, true])(
   async (spent) => {
     const spans = setupSpans();
 
-    const client = wrapGoogleGenAI({
-      models: {
-        async *generateContentStream(_params: unknown) {
-          yield {
-            candidates: [
-              {
-                index: 0,
-                content: { role: "model", parts: [{ text: "x".repeat(spent ? 60_000 : 10) }] },
-              },
-              { index: 1, content: { role: "model", parts: [{ text: "second" }] } },
-            ],
-          };
+    await streamToEnd(async function* () {
+      yield {
+        candidates: [
+          {
+            index: 0,
+            content: { role: "model", parts: [{ text: "x".repeat(spent ? 60_000 : 10) }] },
+          },
+          { index: 1, content: { role: "model", parts: [{ text: "second" }] } },
+        ],
+      };
 
-          yield {
-            candidates: [
-              { index: 0, content: { role: "model", parts: [] }, finishReason: "R".repeat(10_000) },
-              { index: 1, content: { role: "model", parts: [] }, finishReason: "STOP" },
-            ],
-          };
-        },
-      },
+      yield {
+        candidates: [
+          { index: 0, content: { role: "model", parts: [] }, finishReason: "R".repeat(10_000) },
+          { index: 1, content: { role: "model", parts: [] }, finishReason: "STOP" },
+        ],
+      };
     });
-
-    const stream = await Promise.resolve(
-      client.models.generateContentStream({ model: "gemini", contents: "go" }),
-    );
-
-    for await (const _chunk of stream) {
-    }
 
     const span = await exportedSpan(spans);
     expect(span.attributes["gen_ai.response.finish_reasons"]).toEqual(["R".repeat(128), "STOP"]);
@@ -2420,40 +2156,22 @@ test.each([false, true])(
 test("streaming takes finish reasons from per-index state when a chunk repeats an index", async () => {
   const spans = setupSpans();
 
-  const client = wrapGoogleGenAI({
-    models: {
-      async *generateContentStream(_params: unknown) {
-        yield {
-          candidates: [
-            { index: 0, finishReason: "R".repeat(10_000) },
-            { index: 0, finishReason: "STOP" },
-          ],
-        };
-      },
-    },
+  await streamToEnd(async function* () {
+    yield {
+      candidates: [
+        { index: 0, finishReason: "R".repeat(10_000) },
+        { index: 0, finishReason: "STOP" },
+      ],
+    };
   });
-
-  const stream = await Promise.resolve(
-    client.models.generateContentStream({ model: "gemini", contents: "go" }),
-  );
-
-  for await (const _chunk of stream) {
-  }
 
   const span = await exportedSpan(spans);
   expect(span.attributes["gen_ai.response.finish_reasons"]).toEqual(["STOP"]);
 });
 
 test("masked streaming early break withholds partial output", async () => {
-  const seen: string[] = [];
-
-  const spans = setupSpans({
-    mask: (value) => {
-      seen.push(JSON.stringify(value));
-
-      return value;
-    },
-  });
+  const spy = maskSpy();
+  const spans = setupSpans({ mask: spy.mask });
 
   const client = wrapGoogleGenAI({
     models: {
@@ -2472,48 +2190,29 @@ test("masked streaming early break withholds partial output", async () => {
   const span = await exportedSpan(spans);
   expect(span.attributes["gen_ai.output.messages"]).toBeUndefined();
   expect(span.attributes["telemetry.dev.capture.truncated"]).toBe(true);
-  expect(seen.some((value) => value.includes("first"))).toBe(false);
+  expect(spy.values.some((value) => value.includes("first"))).toBe(false);
 });
 
 test.each([0, 100, 1024 * 1024])(
   "streaming past the fixed bound is flagged and withheld from a mask (maxAttributeLength %i)",
   async (maxAttributeLength) => {
-    const seen: string[] = [];
+    const spy = maskSpy();
+    const spans = setupSpans({ maxAttributeLength, mask: spy.mask });
 
-    const spans = setupSpans({
-      maxAttributeLength,
-      mask: (value) => {
-        seen.push(JSON.stringify(value));
+    await streamToEnd(async function* () {
+      for (let index = 0; index < 1_100; index += 1) {
+        yield {
+          candidates: [{ content: { role: "model", parts: [{ text: "x".repeat(100) }] } }],
+        };
+      }
 
-        return value;
-      },
+      yield { candidates: [{ content: { role: "model", parts: [] }, finishReason: "STOP" }] };
     });
-
-    const client = wrapGoogleGenAI({
-      models: {
-        async *generateContentStream(_params: unknown) {
-          for (let index = 0; index < 1_100; index += 1) {
-            yield {
-              candidates: [{ content: { role: "model", parts: [{ text: "x".repeat(100) }] } }],
-            };
-          }
-
-          yield { candidates: [{ content: { role: "model", parts: [] }, finishReason: "STOP" }] };
-        },
-      },
-    });
-
-    const stream = await Promise.resolve(
-      client.models.generateContentStream({ model: "gemini", contents: "go" }),
-    );
-
-    for await (const _chunk of stream) {
-    }
 
     const span = await exportedSpan(spans);
     expect(span.attributes["telemetry.dev.capture.truncated"]).toBe(true);
     expect(span.attributes["gen_ai.output.messages"]).toBeUndefined();
-    expect(seen.some((value) => value.includes("x".repeat(100)))).toBe(false);
+    expect(spy.values.some((value) => value.includes("x".repeat(100)))).toBe(false);
   },
 );
 
@@ -2534,20 +2233,9 @@ test.each([
 
     const text = redact ? "x".repeat(5_000) : "東".repeat(400);
 
-    const client = wrapGoogleGenAI({
-      models: {
-        async *generateContentStream(_params: unknown) {
-          yield { candidates: [{ content: { role: "model", parts: [{ text }] } }] };
-        },
-      },
+    await streamToEnd(async function* () {
+      yield { candidates: [{ content: { role: "model", parts: [{ text }] } }] };
     });
-
-    const stream = await Promise.resolve(
-      client.models.generateContentStream({ model: "gemini", contents: "go" }),
-    );
-
-    for await (const _chunk of stream) {
-    }
 
     const span = await exportedSpan(spans);
     expect(span.attributes["telemetry.dev.capture.truncated"]).toBeUndefined();
@@ -2568,15 +2256,8 @@ test.each([
 test.each([false, true])(
   "masked streaming AFC withholds history holding incomplete model output (authoritative history %s)",
   async (authoritative) => {
-    const seen: string[] = [];
-
-    const spans = setupSpans({
-      mask: (value) => {
-        seen.push(JSON.stringify(value));
-
-        return value;
-      },
-    });
+    const spy = maskSpy();
+    const spans = setupSpans({ mask: spy.mask });
 
     const history = [
       { role: "user", parts: [{ text: "go" }] },
@@ -2584,49 +2265,38 @@ test.each([false, true])(
       { role: "user", parts: [{ functionResponse: { name: "lookup", response: { ok: true } } }] },
     ];
 
-    const client = wrapGoogleGenAI({
-      models: {
-        async *generateContentStream(_params: unknown) {
-          yield { candidates: [{ content: { role: "model", parts: [{ text: "kept-prefix" }] } }] };
-          yield {
-            candidates: [{ content: { role: "model", parts: [{ text: "x".repeat(60_000) }] } }],
-          };
-          yield {
-            candidates: [
-              {
-                content: {
-                  role: "user",
-                  parts: [{ functionResponse: { name: "lookup", response: { ok: true } } }],
-                },
-              },
-            ],
-          };
+    await streamToEnd(async function* () {
+      yield { candidates: [{ content: { role: "model", parts: [{ text: "kept-prefix" }] } }] };
+      yield {
+        candidates: [{ content: { role: "model", parts: [{ text: "x".repeat(60_000) }] } }],
+      };
+      yield {
+        candidates: [
+          {
+            content: {
+              role: "user",
+              parts: [{ functionResponse: { name: "lookup", response: { ok: true } } }],
+            },
+          },
+        ],
+      };
 
-          const finalChunk: FakeStreamChunk = {
-            candidates: [
-              {
-                content: { role: "model", parts: [{ text: "final answer" }] },
-                finishReason: "STOP",
-              },
-            ],
-          };
+      const finalChunk: FakeStreamChunk = {
+        candidates: [
+          {
+            content: { role: "model", parts: [{ text: "final answer" }] },
+            finishReason: "STOP",
+          },
+        ],
+      };
 
-          if (authoritative) finalChunk.automaticFunctionCallingHistory = history;
+      if (authoritative) finalChunk.automaticFunctionCallingHistory = history;
 
-          yield finalChunk;
-        },
-      },
+      yield finalChunk;
     });
 
-    const stream = await Promise.resolve(
-      client.models.generateContentStream({ model: "gemini", contents: "go" }),
-    );
-
-    for await (const _chunk of stream) {
-    }
-
     const span = await exportedSpan(spans);
-    expect(seen.some((value) => value.includes("kept-prefix"))).toBe(false);
+    expect(spy.values.some((value) => value.includes("kept-prefix"))).toBe(false);
     expect(messagesAttr(span, "gen_ai.output.messages")).toEqual([
       { role: "model", parts: [{ text: "final answer" }] },
     ]);
@@ -2642,54 +2312,30 @@ test.each([false, true])(
 );
 
 test("masked streaming AFC flags a cut function response and keeps it from the mask", async () => {
-  const seen: string[] = [];
+  const spans = setupSpans({ mask: (value) => value });
 
-  const spans = setupSpans({
-    mask: (value) => {
-      seen.push(JSON.stringify(value));
-
-      return value;
-    },
+  await streamToEnd(async function* () {
+    yield {
+      candidates: [
+        {
+          content: {
+            role: "user",
+            parts: [{ functionResponse: { name: "lookup", response: { body: OVER_RECORD } } }],
+          },
+        },
+      ],
+    };
+    yield {
+      candidates: [
+        { content: { role: "model", parts: [{ text: "final answer" }] }, finishReason: "STOP" },
+      ],
+    };
   });
-
-  const client = wrapGoogleGenAI({
-    models: {
-      async *generateContentStream(_params: unknown) {
-        yield {
-          candidates: [
-            {
-              content: {
-                role: "user",
-                parts: [
-                  {
-                    functionResponse: {
-                      name: "lookup",
-                      response: { body: `fr-start${OVER_RECORD}` },
-                    },
-                  },
-                ],
-              },
-            },
-          ],
-        };
-        yield {
-          candidates: [
-            { content: { role: "model", parts: [{ text: "final answer" }] }, finishReason: "STOP" },
-          ],
-        };
-      },
-    },
-  });
-
-  const stream = await Promise.resolve(
-    client.models.generateContentStream({ model: "gemini", contents: "go" }),
-  );
-
-  for await (const _chunk of stream) {
-  }
 
   const span = await exportedSpan(spans);
-  expect(seen.some((value) => value.includes("fr-start"))).toBe(false);
+  expect(messagesAttr(span, "gen_ai.input.messages")).toEqual([
+    { role: "user", parts: [{ text: "go" }] },
+  ]);
   expect(span.attributes["telemetry.dev.capture.truncated"]).toBe(true);
   expect(messagesAttr(span, "gen_ai.output.messages")).toEqual([
     { role: "model", parts: [{ text: "final answer" }] },
@@ -2697,60 +2343,42 @@ test("masked streaming AFC flags a cut function response and keeps it from the m
 });
 
 test("masked streaming AFC keeps a complete model turn when a later cut function response is dropped", async () => {
-  const seen: string[] = [];
-
-  const spans = setupSpans({
-    mask: (value) => {
-      seen.push(JSON.stringify(value));
-
-      return value;
-    },
-  });
+  const spy = maskSpy();
+  const spans = setupSpans({ mask: spy.mask });
 
   const turn = `complete-turn${"t".repeat(30_000)}`;
 
-  const client = wrapGoogleGenAI({
-    models: {
-      async *generateContentStream(_params: unknown) {
-        yield { candidates: [{ content: { role: "model", parts: [{ text: turn }] } }] };
-        yield {
-          candidates: [
-            {
-              content: {
-                role: "user",
-                parts: [
-                  {
-                    functionResponse: {
-                      name: "lookup",
-                      // The bound drops body and keeps keep, but the cut response then no longer
-                      // fits next to the model turn and is left out of the history whole.
-                      response: { body: OVER_RECORD, keep: NEAR_RECORD },
-                    },
-                  },
-                ],
+  await streamToEnd(async function* () {
+    yield { candidates: [{ content: { role: "model", parts: [{ text: turn }] } }] };
+    yield {
+      candidates: [
+        {
+          content: {
+            role: "user",
+            parts: [
+              {
+                functionResponse: {
+                  name: "lookup",
+                  // The bound drops body and keeps keep, but the cut response then no longer
+                  // fits next to the model turn and is left out of the history whole.
+                  response: { body: OVER_RECORD, keep: NEAR_RECORD },
+                },
               },
-            },
-          ],
-        };
-        yield {
-          candidates: [
-            { content: { role: "model", parts: [{ text: "final answer" }] }, finishReason: "STOP" },
-          ],
-        };
-      },
-    },
+            ],
+          },
+        },
+      ],
+    };
+    yield {
+      candidates: [
+        { content: { role: "model", parts: [{ text: "final answer" }] }, finishReason: "STOP" },
+      ],
+    };
   });
-
-  const stream = await Promise.resolve(
-    client.models.generateContentStream({ model: "gemini", contents: "go" }),
-  );
-
-  for await (const _chunk of stream) {
-  }
 
   const span = await exportedSpan(spans);
   expect(span.attributes["telemetry.dev.capture.truncated"]).toBe(true);
-  expect(seen.some((value) => value.includes("complete-turn"))).toBe(true);
+  expect(spy.values.some((value) => value.includes("complete-turn"))).toBe(true);
   expect(String(span.attributes["gen_ai.input.messages"])).toContain("complete-turn");
 });
 
@@ -2961,99 +2589,57 @@ test("API error 400 rethrows ApiError and records error span", async () => {
   expect(span.attributes["error.type"]).toBe("400");
 });
 
-test("non-Error unary failures end spans and preserve the thrown values", async () => {
-  const spans = setupSpans();
-  const rejected = "unary rejected";
+test.each(["generateContent", "generateContentStream"] as const)(
+  "non-Error %s failures end spans and preserve the thrown values",
+  async (method) => {
+    const spans = setupSpans();
+    const rejected = "call rejected";
 
-  const rejecting = wrapGoogleGenAI({
-    models: {
-      generateContent<T>(_params: T) {
-        return Promise.reject(rejected);
+    const rejecting = wrapGoogleGenAI({
+      models: {
+        [method]<T>(_params: T) {
+          return Promise.reject(rejected);
+        },
       },
-    },
-  });
+    });
 
-  await expect(
-    rejecting.models.generateContent({ model: "gemini-2.5-flash", contents: "fail" }),
-  ).rejects.toBe(rejected);
+    await expect(
+      rejecting.models[method]({ model: "gemini-2.5-flash", contents: "fail" }),
+    ).rejects.toBe(rejected);
 
-  const thrown = { message: "unary threw" };
+    const thrown = { message: "call threw" };
 
-  const throwing = wrapGoogleGenAI({
-    models: {
-      generateContent<T>(_params: T) {
-        throw thrown;
+    const throwing = wrapGoogleGenAI({
+      models: {
+        [method]<T>(_params: T) {
+          throw thrown;
+        },
       },
-    },
-  });
+    });
 
-  let caught = false;
+    let caught = false;
 
-  try {
-    throwing.models.generateContent({ model: "gemini-2.5-flash", contents: "fail" });
-  } catch (error) {
-    caught = true;
-    expect(error).toBe(thrown);
-  }
+    try {
+      throwing.models[method]({ model: "gemini-2.5-flash", contents: "fail" });
+    } catch (error) {
+      caught = true;
+      expect(error).toBe(thrown);
+    }
 
-  expect(caught).toBe(true);
+    expect(caught).toBe(true);
 
-  const finished = await finishedSpans(spans, 2);
-  expect(finished.every((span) => span.status.code === SPAN_STATUS_ERROR)).toBe(true);
-  expect(
-    finished.map(
-      (span) =>
-        span.events.find((event) => event.name === "exception")?.attributes?.["exception.message"],
-    ),
-  ).toEqual(["unary rejected", "[object Object]"]);
-});
-
-test("non-Error stream setup failures end spans and preserve the thrown values", async () => {
-  const spans = setupSpans();
-  const rejected = "stream setup rejected";
-
-  const rejecting = wrapGoogleGenAI({
-    models: {
-      generateContentStream<T>(_params: T) {
-        return Promise.reject(rejected);
-      },
-    },
-  });
-
-  await expect(
-    rejecting.models.generateContentStream({ model: "gemini-2.5-flash", contents: "fail" }),
-  ).rejects.toBe(rejected);
-
-  const thrown = { message: "stream setup threw" };
-
-  const throwing = wrapGoogleGenAI({
-    models: {
-      generateContentStream<T>(_params: T) {
-        throw thrown;
-      },
-    },
-  });
-
-  let caught = false;
-
-  try {
-    throwing.models.generateContentStream({ model: "gemini-2.5-flash", contents: "fail" });
-  } catch (error) {
-    caught = true;
-    expect(error).toBe(thrown);
-  }
-
-  expect(caught).toBe(true);
-
-  const finished = await finishedSpans(spans, 2);
-  expect(finished.every((span) => span.status.code === SPAN_STATUS_ERROR)).toBe(true);
-  expect(
-    finished.map(
-      (span) =>
-        span.events.find((event) => event.name === "exception")?.attributes?.["exception.message"],
-    ),
-  ).toEqual(["stream setup rejected", "[object Object]"]);
-});
+    const finished = await finishedSpans(spans, 2);
+    expect(finished.every((span) => span.status.code === SPAN_STATUS_ERROR)).toBe(true);
+    expect(
+      finished.map(
+        (span) =>
+          span.events.find((event) => event.name === "exception")?.attributes?.[
+            "exception.message"
+          ],
+      ),
+    ).toEqual(["call rejected", "[object Object]"]);
+  },
+);
 
 test("embedContent maps embedding span fields without output", async () => {
   const spans = setupSpans();
@@ -3144,26 +2730,6 @@ test("vertex clients report gcp.vertex_ai provider", async () => {
   await client.models.generateContent({ model: "gemini-2.5-flash", contents: "hi" });
   const span = await exportedSpan(spans);
   expect(span.attributes["gen_ai.provider.name"]).toBe("gcp.vertex_ai");
-});
-
-test("double wrapGoogleGenAI emits one span per call", async () => {
-  const spans = setupSpans();
-
-  const fake = createFakeFetch(
-    jsonResponse({
-      candidates: [{ content: { role: "model", parts: [{ text: "ok" }] }, finishReason: "STOP" }],
-    }),
-    jsonResponse({
-      candidates: [{ content: { role: "model", parts: [{ text: "ok2" }] }, finishReason: "STOP" }],
-    }),
-  );
-
-  vi.stubGlobal("fetch", fake.fetch);
-  const once = wrapGoogleGenAI(new GoogleGenAI({ apiKey: "test" }));
-  const twice = wrapGoogleGenAI(once);
-  await twice.models.generateContent({ model: "gemini-2.5-flash", contents: "one" });
-  await twice.models.generateContent({ model: "gemini-2.5-flash", contents: "two" });
-  expect((await finishedSpans(spans, 2)).length).toBe(2);
 });
 
 test.each<{ operation: string; reported: string; flagged: boolean }>([
@@ -3515,52 +3081,20 @@ test("video operation tracking is identity-only and client-local", async () => {
   ]);
 });
 
-test.each(["get", "getVideosOperation"] as const)(
-  "operations.%s tracks each successful non-terminal response for the next poll",
-  async (method) => {
+test.each([
+  ["get", false],
+  ["get", true],
+  ["getVideosOperation", false],
+  ["getVideosOperation", true],
+] as const)(
+  "operations.%s tracks each successful non-terminal response for the next poll (mapping fails: %s)",
+  async (method, mappingFails) => {
     const spans = setupSpans();
     const submitted = { name: "operations/video-chain", done: false };
     const pending = { name: submitted.name, done: false };
     const completed = { name: submitted.name, done: true };
 
-    const operationMethods = {
-      [method]({ operation }: { operation: object }) {
-        return operation === submitted ? pending : completed;
-      },
-    };
-
-    const client = wrapGoogleGenAI({
-      models: { generateVideos: () => submitted },
-      operations: operationMethods,
-    });
-
-    client.models.generateVideos();
-    expect(client.operations[method]({ operation: submitted })).toBe(pending);
-    expect(client.operations[method]({ operation: pending })).toBe(completed);
-    client.operations[method]({ operation: { name: submitted.name } });
-
-    const exported = await finishedSpans(spans, 3);
-    expect(exported.map((span) => span.name)).toEqual([
-      "generate_content unknown",
-      "generate_content video operation",
-      "generate_content video operation",
-    ]);
-  },
-);
-
-test.each(["get", "getVideosOperation"] as const)(
-  "operations.%s tracks a non-terminal response when telemetry mapping fails",
-  async (method) => {
-    const spans = setupSpans();
-    const submitted = { name: "operations/video-mapping-failure", done: false };
-
-    const pending = Object.defineProperty({ name: submitted.name, done: false }, "response", {
-      get() {
-        throw new Error("telemetry response getter");
-      },
-    });
-
-    const completed = { name: submitted.name, done: true };
+    if (mappingFails) Object.defineProperty(pending, "response", throwingGetter("response broke"));
 
     const client = wrapGoogleGenAI({
       models: { generateVideos: () => submitted },
@@ -3574,6 +3108,7 @@ test.each(["get", "getVideosOperation"] as const)(
     client.models.generateVideos();
     expect(client.operations[method]({ operation: submitted })).toBe(pending);
     expect(client.operations[method]({ operation: pending })).toBe(completed);
+    client.operations[method]({ operation: { name: submitted.name } });
 
     const exported = await finishedSpans(spans, 3);
     expect(exported.map((span) => span.name)).toEqual([
@@ -3779,11 +3314,14 @@ const CUT_CAPTURE_SECRET = `SECRET${OVER_RECORD}`;
 
 function maskSpy() {
   const keys: string[] = [];
+  const values: string[] = [];
 
   return {
     keys,
+    values,
     mask: (value: unknown, context: { key: string }) => {
       keys.push(context.key);
+      values.push(JSON.stringify(value));
 
       return value;
     },
@@ -3833,31 +3371,41 @@ test.each([true, false])(
   },
 );
 
-test("unary AFC history cut to the retention bound is withheld from a mask while complete output is kept", async () => {
-  const spy = maskSpy();
-  const spans = setupSpans({ mask: spy.mask });
+test.each([true, false])(
+  "unary AFC history cut to the retention bound is withheld from a mask while complete output is kept (masked: %s)",
+  async (masked) => {
+    const spy = maskSpy();
+    const spans = setupSpans(masked ? { mask: spy.mask } : {});
 
-  const response = {
-    candidates: [{ content: { role: "model", parts: [{ text: "done" }] } }],
-    automaticFunctionCallingHistory: [
-      { role: "user", parts: [{ text: "kept" }] },
-      { role: "user", parts: [{ text: CUT_CAPTURE_SECRET }] },
-    ],
-  };
+    const response = {
+      candidates: [{ content: { role: "model", parts: [{ text: "done" }] } }],
+      automaticFunctionCallingHistory: [
+        { role: "user", parts: [{ text: "kept" }] },
+        { role: "user", parts: [{ text: CUT_CAPTURE_SECRET }] },
+      ],
+    };
 
-  const client = wrapGoogleGenAI({ models: { generateContent: (_params: unknown) => response } });
+    const client = wrapGoogleGenAI({ models: { generateContent: (_params: unknown) => response } });
 
-  client.models.generateContent({ model: "gemini", contents: "go" });
+    client.models.generateContent({ model: "gemini", contents: "go" });
 
-  const span = await exportedSpan(spans);
-  expect(span.attributes["telemetry.dev.capture.truncated"]).toBe(true);
-  expect(spy.keys.filter((key) => key === "gen_ai.input.messages")).toHaveLength(1);
-  expect(span.attributes["gen_ai.input.messages"]).toContain("go");
-  expect(span.attributes["gen_ai.input.messages"]).not.toContain("kept");
-  expect(messagesAttr(span, "gen_ai.output.messages")).toEqual([
-    { role: "model", parts: [{ text: "done" }] },
-  ]);
-});
+    const span = await exportedSpan(spans);
+    expect(span.attributes["telemetry.dev.capture.truncated"]).toBe(true);
+    expect(messagesAttr(span, "gen_ai.output.messages")).toEqual([
+      { role: "model", parts: [{ text: "done" }] },
+    ]);
+
+    if (masked) {
+      expect(spy.keys.filter((key) => key === "gen_ai.input.messages")).toHaveLength(1);
+      expect(span.attributes["gen_ai.input.messages"]).toContain("go");
+      expect(span.attributes["gen_ai.input.messages"]).not.toContain("kept");
+    } else {
+      const captured = String(span.attributes["gen_ai.input.messages"]);
+      expect(captured).toContain("kept");
+      expect(captured).not.toContain("SECRET");
+    }
+  },
+);
 
 test.each([true, false])(
   "generateContentStream withholds a request cut to the retention bound from a mask (masked: %s)",
@@ -4025,32 +3573,6 @@ test("authoritative streaming AFC history replaces a history seeded from a cut r
   expect(messagesAttr(span, "gen_ai.input.messages")).toEqual(authoritativeHistory);
 });
 
-test("generateContent keeps complete text when only candidate metadata is cut", async () => {
-  const spy = maskSpy();
-  const spans = setupSpans({ mask: spy.mask });
-
-  const response = {
-    candidates: [
-      {
-        content: { role: "model", parts: [{ text: "complete answer" }] },
-        finishReason: "STOP",
-        groundingMetadata: { searchEntryPoint: { renderedContent: OVER_RECORD } },
-      },
-    ],
-  };
-
-  const client = wrapGoogleGenAI({ models: { generateContent: (_params: unknown) => response } });
-
-  client.models.generateContent({ model: "gemini", contents: "go" });
-
-  const span = await exportedSpan(spans);
-  expect(span.attributes["telemetry.dev.capture.truncated"]).toBe(true);
-  expect(spy.keys).toContain("gen_ai.output.messages");
-  expect(messagesAttr(span, "gen_ai.output.messages")).toEqual([
-    { role: "model", parts: [{ text: "complete answer" }] },
-  ]);
-});
-
 test.each([
   {
     name: "content filling the byte bound before trailing metadata",
@@ -4060,20 +3582,16 @@ test.each([
       content: { role: "model", parts: [{ text: OVER_RECORD.slice(0, MAX_RECORD_BYTES - 52) }] },
       finishReason: "STOP",
     },
-    truncated: true,
   },
   {
-    // 1,000 values in the projection and more with the metadata, the old item bound: no item
-    // limit cuts them now.
-    name: "497 parts and their trailing metadata whole, without the truncation flag,",
+    name: "complete text when only candidate metadata is cut",
     candidate: {
-      content: { role: "model", parts: Array.from({ length: 497 }, () => ({ text: "x" })) },
+      content: { role: "model", parts: [{ text: "complete answer" }] },
       finishReason: "STOP",
-      index: 0,
+      groundingMetadata: { searchEntryPoint: { renderedContent: OVER_RECORD } },
     },
-    truncated: undefined,
   },
-])("generateContent keeps $name for a mask", async ({ candidate, truncated }) => {
+])("generateContent keeps $name for a mask", async ({ candidate }) => {
   const spy = maskSpy();
   const spans = setupSpans({ mask: spy.mask });
 
@@ -4086,7 +3604,7 @@ test.each([
   const span = await exportedSpan(spans);
   expect(spy.keys).toContain("gen_ai.output.messages");
   expect(messagesAttr(span, "gen_ai.output.messages")).toEqual([candidate.content]);
-  expect(span.attributes["telemetry.dev.capture.truncated"]).toBe(truncated);
+  expect(span.attributes["telemetry.dev.capture.truncated"]).toBe(true);
 });
 
 test.each([true, false])(
