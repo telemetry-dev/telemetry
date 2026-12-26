@@ -429,6 +429,7 @@ def _cost_details(upstream_inference_cost: float) -> dict[str, float]:
             id="BYOK fee and upstream",
         ),
         pytest.param({"cost": 0.0005, "is_byok": True}, None, id="BYOK fee without upstream"),
+        pytest.param({}, None, id="no cost"),
         pytest.param(
             {"cost": 0.012, "is_byok": False, "cost_details": _cost_details(0.011)},
             0.012,
@@ -467,26 +468,8 @@ def test_chat_explicit_zero_max_completion_tokens_takes_precedence(
     assert attrs(only_span(memory))["gen_ai.request.max_tokens"] == 0
 
 
-def test_chat_without_cost_omits_cost_attribute(memory: SimpleNamespace) -> None:
-    usage = {"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6}
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        return json_response(chat_payload(usage=usage))
-
-    client = wrap_open_router(sync_client(handler))
-    client.chat.send(model="openai/gpt-4o-mini", messages=CHAT_MESSAGES)
-
-    assert "gen_ai.usage.cost" not in attrs(only_span(memory))
-
-
 def test_chat_streaming_accumulates_output_usage_and_ttft(memory: SimpleNamespace) -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
-        return sse_response(chat_stream_events())
-
-    client = wrap_open_router(sync_client(handler))
-    stream = cast(Any, client.chat.send)(
-        model="openai/gpt-4o-mini", messages=CHAT_MESSAGES, stream=True
-    )
+    stream = open_stream("chat", chat_stream_events())
     first = next(stream)
     chunks = [first, *stream]
 
@@ -553,13 +536,7 @@ def test_chat_streaming_captures_reasoning_details_and_refusal(memory: SimpleNam
         ),
     ]
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        return sse_response(events)
-
-    client = wrap_open_router(sync_client(handler))
-    stream = cast(Any, client.chat.send)(
-        model="openai/gpt-4o-mini", messages=CHAT_MESSAGES, stream=True
-    )
+    stream = open_stream("chat", events)
     list(stream)
 
     assert json.loads(str(attrs(only_span(memory))["gen_ai.output.messages"])) == [
@@ -701,13 +678,7 @@ def test_chat_stream_capture_is_bounded_without_losing_terminal_metadata(
     usage = {"prompt_tokens": 3, "completion_tokens": 70, "total_tokens": 73, "cost": 0.04}
     events = [*deltas, chat_chunk({}, finish_reason="stop", usage=usage)]
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        return sse_response(events)
-
-    client = wrap_open_router(sync_client(handler))
-    stream = cast(Any, client.chat.send)(
-        model="openai/gpt-4o-mini", messages=CHAT_MESSAGES, stream=True
-    )
+    stream = open_stream("chat", events)
     chunks = list(stream)
 
     assert len(chunks) == len(events)
@@ -921,12 +892,7 @@ def test_a_delta_buffer_locked_by_another_thread_at_a_fork_works_in_the_child(
 
 
 def _streamed_chat(memory: SimpleNamespace, events: list[dict[str, Any]]) -> dict[str, object]:
-    def handler(request: httpx.Request) -> httpx.Response:
-        return sse_response(events)
-
-    stream = cast(Any, wrap_open_router(sync_client(handler)).chat.send)(
-        model="openai/gpt-4o-mini", messages=CHAT_MESSAGES, stream=True
-    )
+    stream = open_stream("chat", events)
     assert len(list(stream)) == len(events)
     return attrs(only_span(memory))
 
@@ -1008,12 +974,7 @@ def test_masked_chat_stream_closed_early_withholds_partial_output(make: Any) -> 
     memory = make(mask=identity_mask)
     events = chat_stream_events()
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        return sse_response(events)
-
-    stream = cast(Any, wrap_open_router(sync_client(handler)).chat.send)(
-        model="openai/gpt-4o-mini", messages=CHAT_MESSAGES, stream=True
-    )
+    stream = open_stream("chat", events)
     next(stream)
     stream.close()
 
@@ -1033,18 +994,7 @@ def test_masked_responses_stream_beyond_the_stream_bound_is_withheld(
         return value
 
     memory = make(mask=mask, max_attribute_length=max_attribute_length)
-    events: list[dict[str, Any]] = [
-        {
-            "type": "response.output_text.delta",
-            "sequence_number": index,
-            "item_id": "msg_1",
-            "output_index": 0,
-            "content_index": 0,
-            "delta": "retained" if index == 0 else "x" * 1_024,
-            "logprobs": [],
-        }
-        for index in range(70)
-    ]
+    events = [text_delta_event("retained" if index == 0 else "x" * 1_024) for index in range(70)]
     events.append(
         {
             "type": "response.completed",
@@ -1053,12 +1003,7 @@ def test_masked_responses_stream_beyond_the_stream_bound_is_withheld(
         }
     )
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        return sse_response(events)
-
-    stream = cast(Any, wrap_open_router(sync_client(handler)).responses.send)(
-        model="openai/gpt-4o-mini", input="long answer", stream=True
-    )
+    stream = open_stream("responses", events)
     assert len(list(stream)) == len(events)
 
     a = attrs(only_span(memory))
@@ -1084,13 +1029,7 @@ def test_chat_stream_choice_states_are_bounded(memory: SimpleNamespace) -> None:
         "choices": choices,
     }
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        return sse_response([event])
-
-    client = wrap_open_router(sync_client(handler))
-    stream = cast(Any, client.chat.send)(
-        model="openai/gpt-4o-mini", messages=CHAT_MESSAGES, stream=True
-    )
+    stream = open_stream("chat", [event])
     chunks = list(stream)
 
     assert len(chunks) == 1
@@ -1132,13 +1071,7 @@ def test_chat_stream_chunk_error_sets_error_status(memory: SimpleNamespace) -> N
         )
     ]
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        return sse_response(events)
-
-    client = wrap_open_router(sync_client(handler))
-    stream = cast(Any, client.chat.send)(
-        model="openai/gpt-4o-mini", messages=CHAT_MESSAGES, stream=True
-    )
+    stream = open_stream("chat", events)
     chunks = list(stream)
 
     assert len(chunks) == 1
@@ -1157,13 +1090,7 @@ def test_chat_stream_chunk_error_sets_error_status(memory: SimpleNamespace) -> N
 
 
 def test_chat_stream_early_close_ends_span_once(memory: SimpleNamespace) -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
-        return sse_response(chat_stream_events())
-
-    client = wrap_open_router(sync_client(handler))
-    stream = cast(Any, client.chat.send)(
-        model="openai/gpt-4o-mini", messages=CHAT_MESSAGES, stream=True
-    )
+    stream = open_stream("chat", chat_stream_events())
     first = next(stream)
     stream.close()
     stream.close()
@@ -1258,11 +1185,11 @@ def completed_response_event() -> dict[str, Any]:
     return {"type": "response.completed", "sequence_number": 0, "response": responses_payload()}
 
 
-def text_delta_event(delta: str) -> dict[str, Any]:
+def text_delta_event(delta: str, *, item_id: str = "msg_1") -> dict[str, Any]:
     return {
         "type": "response.output_text.delta",
         "sequence_number": 1,
-        "item_id": "msg_1",
+        "item_id": item_id,
         "output_index": 0,
         "content_index": 0,
         "delta": delta,
@@ -1270,7 +1197,7 @@ def text_delta_event(delta: str) -> dict[str, Any]:
     }
 
 
-def open_stream(kind: str, events: list[dict[str, Any]]) -> Any:
+def open_stream(kind: str, events: Sequence[Mapping[str, Any]]) -> Any:
     client = wrap_open_router(sync_client(lambda _request: sse_response(events)))
     if kind == "chat":
         return cast(Any, client.chat.send)(
@@ -1432,18 +1359,12 @@ def test_responses_failed_status_sets_error(memory: SimpleNamespace) -> None:
 
 
 def test_responses_stream_completed_event_ends_span(memory: SimpleNamespace) -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
-        event = {
-            "type": "response.completed",
-            "sequence_number": 0,
-            "response": responses_payload(response_id="resp_stream", text="Streamed."),
-        }
-        return sse_response([event])
-
-    client = wrap_open_router(sync_client(handler))
-    stream = cast(Any, client.responses.send)(
-        model="openai/gpt-4o-mini", input="stream", stream=True
-    )
+    event = {
+        "type": "response.completed",
+        "sequence_number": 0,
+        "response": responses_payload(response_id="resp_stream", text="Streamed."),
+    }
+    stream = open_stream("responses", [event])
     events = list(stream)
 
     assert [event.type for event in events] == ["response.completed"]
@@ -1470,20 +1391,16 @@ def test_responses_stream_completed_event_ends_span(memory: SimpleNamespace) -> 
 def test_responses_stream_failed_event_retains_error_code(
     memory: SimpleNamespace, code: int | str
 ) -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
-        event = {
-            "type": "response.failed",
-            "sequence_number": 0,
-            "response": responses_payload(
-                response_id="resp_failed",
-                status="failed",
-                error={"code": code, "message": "model blew up"},
-            ),
-        }
-        return sse_response([event])
-
-    client = wrap_open_router(sync_client(handler))
-    stream = cast(Any, client.responses.send)(model="openai/gpt-4o-mini", input="fail", stream=True)
+    event = {
+        "type": "response.failed",
+        "sequence_number": 0,
+        "response": responses_payload(
+            response_id="resp_failed",
+            status="failed",
+            error={"code": code, "message": "model blew up"},
+        ),
+    }
+    stream = open_stream("responses", [event])
     list(stream)
 
     span = only_span(memory)
@@ -1498,17 +1415,13 @@ def test_responses_stream_failed_event_retains_error_code(
 
 
 def test_responses_stream_error_event_retains_numeric_code(memory: SimpleNamespace) -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
-        event = {
-            "type": "error",
-            "sequence_number": 0,
-            "code": 502,
-            "message": "provider disconnected",
-        }
-        return sse_response([event])
-
-    client = wrap_open_router(sync_client(handler))
-    stream = cast(Any, client.responses.send)(model="openai/gpt-4o-mini", input="fail", stream=True)
+    event = {
+        "type": "error",
+        "sequence_number": 0,
+        "code": 502,
+        "message": "provider disconnected",
+    }
+    stream = open_stream("responses", [event])
     list(stream)
 
     span = only_span(memory)
@@ -1615,13 +1528,7 @@ def test_responses_stream_early_close_captures_final_text_events(memory: SimpleN
         },
     ]
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        return sse_response(events)
-
-    client = wrap_open_router(sync_client(handler))
-    stream = cast(Any, client.responses.send)(
-        model="openai/gpt-4o-mini", input="cancel", stream=True
-    )
+    stream = open_stream("responses", events)
     for _ in events:
         next(stream)
     stream.close()
@@ -1687,12 +1594,7 @@ def test_responses_stream_early_close_retains_partial_text_events(
         },
     ]
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        return sse_response(events)
-
-    stream = cast(Any, wrap_open_router(sync_client(handler)).responses.send)(
-        model="openai/gpt-4o-mini", input="cancel", stream=True
-    )
+    stream = open_stream("responses", events)
     for _ in events:
         next(stream)
     stream.close()
@@ -1746,12 +1648,7 @@ def test_response_event_output_survives_responses_stream_early_close(
         },
     ]
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        return sse_response(events)
-
-    stream = cast(Any, wrap_open_router(sync_client(handler)).responses.send)(
-        model="openai/gpt-4o-mini", input="cancel", stream=True
-    )
+    stream = open_stream("responses", events)
     for _ in events:
         next(stream)
     stream.close()
@@ -1797,12 +1694,7 @@ def test_terminal_responses_output_retains_consumed_provider_events(
         {"type": "response.completed", "sequence_number": 2, "response": terminal},
     ]
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        return sse_response(events)
-
-    stream = cast(Any, wrap_open_router(sync_client(handler)).responses.send)(
-        model="openai/gpt-4o-mini", input="complete", stream=True
-    )
+    stream = open_stream("responses", events)
     list(stream)
 
     a = attrs(only_span(memory))
@@ -1842,12 +1734,7 @@ def test_terminal_responses_output_preserves_provider_event_truncation(
         {"type": "response.completed", "sequence_number": 2, "response": terminal},
     ]
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        return sse_response(events)
-
-    stream = cast(Any, wrap_open_router(sync_client(handler)).responses.send)(
-        model="openai/gpt-4o-mini", input="complete", stream=True
-    )
+    stream = open_stream("responses", events)
     list(stream)
 
     a = attrs(only_span(memory))
@@ -1944,12 +1831,7 @@ def test_responses_stream_early_close_retains_items_content_annotations_and_argu
         },
     ]
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        return sse_response(events)
-
-    stream = cast(Any, wrap_open_router(sync_client(handler)).responses.send)(
-        model="openai/gpt-4o-mini", input="weather", stream=True
-    )
+    stream = open_stream("responses", events)
     for _ in events:
         next(stream)
     stream.close()
@@ -2022,12 +1904,7 @@ def test_responses_stream_capture_rejects_sparse_annotation_indexes(
         completed_without_output(3),
     ]
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        return sse_response(events)
-
-    stream = cast(Any, wrap_open_router(sync_client(handler)).responses.send)(
-        model="openai/gpt-4o-mini", input="annotate", stream=True
-    )
+    stream = open_stream("responses", events)
     list(stream)
 
     a = attrs(only_span(memory))
@@ -2093,12 +1970,7 @@ def test_responses_stream_boolean_indexes_do_not_collide_with_index_one(
         },
     ]
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        return sse_response(events)
-
-    stream = cast(Any, wrap_open_router(sync_client(handler)).responses.send)(
-        model="openai/gpt-4o-mini", input="indexes", stream=True
-    )
+    stream = open_stream("responses", events)
     list(stream)
 
     assert json.loads(str(attrs(only_span(memory))["gen_ai.output.messages"])) == [
@@ -2318,12 +2190,7 @@ def test_responses_stream_early_close_retains_custom_tools_and_provider_payloads
         },
     ]
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        return sse_response(events)
-
-    stream = cast(Any, wrap_open_router(sync_client(handler)).responses.send)(
-        model="openai/gpt-4o-mini", input="tools", stream=True
-    )
+    stream = open_stream("responses", events)
     for _ in events:
         next(stream)
     stream.close()
@@ -2376,18 +2243,7 @@ def test_final_responses_text_replaces_delta_truncated_output_with_fresh_budget(
     memory: SimpleNamespace,
 ) -> None:
     delta = "y" * 1024
-    deltas: list[dict[str, Any]] = [
-        {
-            "type": "response.output_text.delta",
-            "sequence_number": index,
-            "item_id": "msg_done",
-            "output_index": 0,
-            "content_index": 0,
-            "delta": delta,
-            "logprobs": [],
-        }
-        for index in range(70)
-    ]
+    deltas = [text_delta_event(delta, item_id="msg_done") for _ in range(70)]
     events: list[dict[str, Any]] = [
         *deltas,
         {
@@ -2402,12 +2258,7 @@ def test_final_responses_text_replaces_delta_truncated_output_with_fresh_budget(
         completed_without_output(len(deltas) + 1),
     ]
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        return sse_response(events)
-
-    stream = cast(Any, wrap_open_router(sync_client(handler)).responses.send)(
-        model="openai/gpt-4o-mini", input="long answer", stream=True
-    )
+    stream = open_stream("responses", events)
     assert len(list(stream)) == len(events)
 
     a = attrs(only_span(memory))
@@ -2447,12 +2298,7 @@ def test_final_responses_text_preserves_provider_event_truncation(
         completed_without_output(3),
     ]
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        return sse_response(events)
-
-    stream = cast(Any, wrap_open_router(sync_client(handler)).responses.send)(
-        model="openai/gpt-4o-mini", input="long answer", stream=True
-    )
+    stream = open_stream("responses", events)
     assert len(list(stream)) == len(events)
 
     a = attrs(only_span(memory))
@@ -2472,18 +2318,7 @@ def test_oversized_final_responses_text_preserves_bounded_partial(
     memory: SimpleNamespace,
 ) -> None:
     delta = "y" * 1024
-    deltas: list[dict[str, Any]] = [
-        {
-            "type": "response.output_text.delta",
-            "sequence_number": index,
-            "item_id": "msg_done_oversized",
-            "output_index": 0,
-            "content_index": 0,
-            "delta": delta,
-            "logprobs": [],
-        }
-        for index in range(20)
-    ]
+    deltas = [text_delta_event(delta, item_id="msg_done_oversized") for _ in range(20)]
     events: list[dict[str, Any]] = [
         *deltas,
         {
@@ -2497,12 +2332,7 @@ def test_oversized_final_responses_text_preserves_bounded_partial(
         },
     ]
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        return sse_response(events)
-
-    stream = cast(Any, wrap_open_router(sync_client(handler)).responses.send)(
-        model="openai/gpt-4o-mini", input="long answer", stream=True
-    )
+    stream = open_stream("responses", events)
     list(stream)
 
     a = attrs(only_span(memory))
@@ -2516,18 +2346,7 @@ def test_small_terminal_responses_output_replaces_delta_truncated_output(
     memory: SimpleNamespace,
 ) -> None:
     delta = "y" * 1024
-    deltas: list[dict[str, Any]] = [
-        {
-            "type": "response.output_text.delta",
-            "sequence_number": index,
-            "item_id": "msg_bounded",
-            "output_index": 0,
-            "content_index": 0,
-            "delta": delta,
-            "logprobs": [],
-        }
-        for index in range(70)
-    ]
+    deltas = [text_delta_event(delta, item_id="msg_bounded") for _ in range(70)]
     events: list[dict[str, Any]] = [
         *deltas,
         {
@@ -2537,13 +2356,7 @@ def test_small_terminal_responses_output_replaces_delta_truncated_output(
         },
     ]
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        return sse_response(events)
-
-    client = wrap_open_router(sync_client(handler))
-    stream = cast(Any, client.responses.send)(
-        model="openai/gpt-4o-mini", input="long answer", stream=True
-    )
+    stream = open_stream("responses", events)
     received = list(stream)
 
     assert len(received) == len(events)
@@ -2563,18 +2376,7 @@ def test_oversized_terminal_responses_output_preserves_bounded_partial(
     memory: SimpleNamespace,
 ) -> None:
     delta = "y" * 1024
-    deltas: list[dict[str, Any]] = [
-        {
-            "type": "response.output_text.delta",
-            "sequence_number": index,
-            "item_id": "msg_oversized",
-            "output_index": 0,
-            "content_index": 0,
-            "delta": delta,
-            "logprobs": [],
-        }
-        for index in range(20)
-    ]
+    deltas = [text_delta_event(delta, item_id="msg_oversized") for _ in range(20)]
     terminal = responses_payload(response_id="resp_oversized")
     terminal["output"] = [
         {
@@ -2594,12 +2396,7 @@ def test_oversized_terminal_responses_output_preserves_bounded_partial(
         },
     ]
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        return sse_response(events)
-
-    stream = cast(Any, wrap_open_router(sync_client(handler)).responses.send)(
-        model="openai/gpt-4o-mini", input="long answer", stream=True
-    )
+    stream = open_stream("responses", events)
     list(stream)
 
     a = attrs(only_span(memory))
