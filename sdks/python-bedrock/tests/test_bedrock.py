@@ -37,14 +37,11 @@ MIB_TEXT = "x" * (1024 * 1024)
 
 
 def _client(service: str) -> BaseClient:
-    return cast(
-        BaseClient,
-        boto3.client(
-            service,
-            region_name="us-east-1",
-            aws_access_key_id="test",
-            aws_secret_access_key="test",
-        ),
+    return boto3.client(
+        service,
+        region_name="us-east-1",
+        aws_access_key_id="test",
+        aws_secret_access_key="test",
     )
 
 
@@ -65,27 +62,13 @@ def _stub_api_call(
 
 
 class FakeEventStream:
-    def __init__(self, events: list[Any], error_at: int | None = None) -> None:
+    def __init__(self, events: list[Any], *, fails: bool = False) -> None:
         self.events = events
-        self.error_at = error_at
-        self.closed = False
+        self.fails = fails
 
-    def __iter__(self) -> Any:
-        for index, event in enumerate(self.events):
-            if self.error_at == index:
-                raise EventStreamError(
-                    error_response={
-                        "Error": {"Code": "modelStreamErrorException", "Message": "boom"},
-                        "ResponseMetadata": {
-                            "RequestId": "stream-error-1",
-                            "HTTPStatusCode": 424,
-                            "RetryAttempts": 1,
-                        },
-                    },
-                    operation_name="ConverseStream",
-                )
-            yield event
-        if self.error_at == len(self.events):
+    def __iter__(self) -> Iterator[Any]:
+        yield from self.events
+        if self.fails:
             raise EventStreamError(
                 error_response={
                     "Error": {"Code": "modelStreamErrorException", "Message": "boom"},
@@ -97,14 +80,6 @@ class FakeEventStream:
                 },
                 operation_name="ConverseStream",
             )
-
-    def close(self) -> None:
-        self.closed = True
-
-
-class FailingStreamingBody(StreamingBody):
-    def read(self, *args: Any, **kwargs: Any) -> bytes:
-        raise OSError("read failed")
 
 
 class UnrewindableBody:
@@ -123,6 +98,10 @@ def identity_mask(value: Any, _context: Any) -> Any:
 
 def _body(value: Any) -> bytes:
     return json.dumps(value).encode("utf-8")
+
+
+def _chunk(value: Any) -> dict[str, Any]:
+    return {"chunk": {"bytes": _body(value)}}
 
 
 def _json_attr(span: Any, key: str) -> Any:
@@ -184,7 +163,7 @@ def test_converse_outside_with_prompt_records_the_prompt_of_compiled_messages(
     )
 
     with stubber:
-        cast(Any, wrap_bedrock(client)).converse(
+        wrap_bedrock(client).converse(
             modelId="anthropic.claude-3-haiku",
             system=[{"text": system["content"]}],
             messages=[message],
@@ -266,7 +245,7 @@ def test_converse_happy_path(memory: SimpleNamespace, monkeypatch: pytest.Monkey
     )
     wrap_bedrock(client)
 
-    client.converse(**request)  # type: ignore[attr-defined]
+    client.converse(**request)
 
     assert request == request_snapshot
     assert calls == [("Converse", request_snapshot)]
@@ -369,7 +348,7 @@ def test_rerank_captures_query_sources_model_and_results(
     )
     wrap_bedrock(client)
 
-    client.rerank(**request)  # type: ignore[attr-defined]
+    client.rerank(**request)
 
     assert request == request_snapshot
     assert calls == [("Rerank", request_snapshot)]
@@ -400,7 +379,7 @@ def test_rerank_capture_ignores_a_small_configured_cap(
     _stub_api_call(client, [{"results": results}], monkeypatch)
     wrap_bedrock(client)
 
-    client.rerank(  # type: ignore[attr-defined]
+    client.rerank(
         queries=[{"type": "TEXT", "textQuery": {"text": "q" * 1_000}}],
         sources=[],
         rerankingConfiguration={
@@ -450,7 +429,7 @@ def test_rerank_bounds_large_inputs_and_outputs_without_changing_request(
     calls = _stub_api_call(client, [{"results": results}], monkeypatch)
     wrap_bedrock(client)
 
-    client.rerank(**request)  # type: ignore[attr-defined]
+    client.rerank(**request)
 
     assert calls[0][1]["sources"] == sources
     span = memory.span_exporter.get_finished_spans()[0]
@@ -501,7 +480,7 @@ def test_converse_stream_accumulates_and_errors(
                             }
                         },
                     ],
-                    error_at=2,
+                    fails=True,
                 )
             },
         ],
@@ -509,7 +488,7 @@ def test_converse_stream_accumulates_and_errors(
     )
     wrap_bedrock(client)
 
-    response = client.converse_stream(modelId="m", messages=[])  # type: ignore[attr-defined]
+    response = client.converse_stream(modelId="m", messages=[])
     list(response["stream"])
     span = memory.span_exporter.get_finished_spans()[0]
     assert span.attributes["gen_ai.response.id"] == "stream-1"
@@ -520,7 +499,7 @@ def test_converse_stream_accumulates_and_errors(
         "citations": [{"title": "doc", "source": "kb"}],
     }
 
-    response = client.converse_stream(modelId="m", messages=[])  # type: ignore[attr-defined]
+    response = client.converse_stream(modelId="m", messages=[])
     with pytest.raises(EventStreamError):
         list(response["stream"])
     error_span = memory.span_exporter.get_finished_spans()[1]
@@ -531,44 +510,6 @@ def test_converse_stream_accumulates_and_errors(
     assert error_span.attributes["aws.request.attempts"] == 2
     assert _json_attr(error_span, "gen_ai.output.messages")[0]["parts"][0]["content"] == "partial"
     assert error_span.attributes["telemetry.dev.capture.truncated"] is True
-
-
-def test_converse_stream_bounds_retained_state_without_dropping_events(
-    memory: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    events = [
-        {"messageStart": {"role": "assistant"}},
-        *[
-            {
-                "contentBlockDelta": {
-                    "contentBlockIndex": 0,
-                    "delta": {"text": "x" * 100},
-                }
-            }
-            for _ in range(1100)
-        ],
-        {"messageStop": {"stopReason": "max_tokens"}},
-        {"metadata": {"usage": {"inputTokens": 7, "outputTokens": 11}}},
-    ]
-    client = _client("bedrock-runtime")
-    _stub_api_call(client, [{"stream": FakeEventStream(events)}], monkeypatch)
-    wrap_bedrock(client)
-
-    response = client.converse_stream(modelId="m", messages=[])  # type: ignore[attr-defined]
-    instrumented_stream = response["stream"]
-    delivered = list(instrumented_stream)
-    state = cast(Any, instrumented_stream)._state
-    budget = state.budget
-
-    assert delivered == events
-    assert budget.truncated is True
-    assert budget.bytes_used <= budget.max_bytes
-    assert len(state.blocks[0]["text"]) < STREAM_LIMIT
-    span = memory.span_exporter.get_finished_spans()[0]
-    assert span.attributes["gen_ai.usage.input_tokens"] == 7
-    assert span.attributes["gen_ai.usage.output_tokens"] == 11
-    assert list(span.attributes["gen_ai.response.finish_reasons"]) == ["max_tokens"]
-    assert span.attributes["telemetry.dev.capture.truncated"] is True
 
 
 def _converse_text_stream(text: str, *, repeat: int = 1) -> list[dict[str, Any]]:
@@ -588,10 +529,26 @@ def _streamed_converse(
     client = _client("bedrock-runtime")
     _stub_api_call(client, [{"stream": FakeEventStream(events)}], monkeypatch)
     wrap_bedrock(client)
-    response = client.converse_stream(modelId="m", messages=[])  # type: ignore[attr-defined]
+    response = client.converse_stream(modelId="m", messages=[])
     stream = response["stream"]
     assert list(stream) == events
-    return cast(Any, stream)._state, memory.span_exporter.get_finished_spans()[0]
+    return stream._state, memory.span_exporter.get_finished_spans()[0]
+
+
+def _streamed_agent(
+    memory: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, events: list[Any], **options: Any
+) -> tuple[Any, Any]:
+    client = _client("bedrock-agent-runtime")
+    _stub_api_call(
+        client, [{"completion": FakeEventStream(events), "sessionId": "sess-1"}], monkeypatch
+    )
+    wrap_bedrock(client, **options)
+    response = client.invoke_agent(
+        agentId="agent-1", agentAliasId="alias", sessionId="sess-1", inputText="hi"
+    )
+    stream = response["completion"]
+    assert list(stream) == events
+    return stream._state, memory.span_exporter.get_finished_spans()[0]
 
 
 @pytest.mark.parametrize(
@@ -649,10 +606,12 @@ def test_stream_beyond_the_stream_bound_is_flagged_and_withheld_from_a_mask(
     if masked:
         options["mask"] = mask
     memory = make(**options)
+    events = [
+        *_converse_text_stream("x" * 100, repeat=1_100),
+        {"metadata": {"usage": {"inputTokens": 7, "outputTokens": 11}}},
+    ]
 
-    state, span = _streamed_converse(
-        memory, monkeypatch, _converse_text_stream("x" * 100, repeat=1_100)
-    )
+    state, span = _streamed_converse(memory, monkeypatch, events)
 
     assert state.budget.truncated is True
     # Cut at the stream bound, within one 100-byte delta of it.
@@ -660,6 +619,9 @@ def test_stream_beyond_the_stream_bound_is_flagged_and_withheld_from_a_mask(
     retained = state.blocks[0]["text"]
     assert 0 < len(retained) < 1_100 * 100
     assert span.attributes["telemetry.dev.capture.truncated"] is True
+    assert span.attributes["gen_ai.usage.input_tokens"] == 7
+    assert span.attributes["gen_ai.usage.output_tokens"] == 11
+    assert list(span.attributes["gen_ai.response.finish_reasons"]) == ["end_turn"]
     if masked:
         assert "gen_ai.output.messages" not in span.attributes
         assert not any(retained in json.dumps(value) for value in seen)
@@ -881,7 +843,7 @@ def test_masked_converse_stream_closed_early_withholds_partial_output(
     events = _converse_text_stream("partial", repeat=3)
     _stub_api_call(client, [{"stream": FakeEventStream(events)}], monkeypatch)
     wrap_bedrock(client)
-    response = client.converse_stream(modelId="m", messages=[])  # type: ignore[attr-defined]
+    response = client.converse_stream(modelId="m", messages=[])
     stream = iter(response["stream"])
     next(stream)
     next(stream)
@@ -890,6 +852,38 @@ def test_masked_converse_stream_closed_early_withholds_partial_output(
     span = memory.span_exporter.get_finished_spans()[0]
     assert "gen_ai.output.messages" not in span.attributes
     assert span.attributes["telemetry.dev.capture.truncated"] is True
+
+
+def _claude_response(
+    monkeypatch: pytest.MonkeyPatch, body: StreamingBody, metadata: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    client = _client("bedrock-runtime")
+    _stub_api_call(
+        client,
+        [
+            {
+                "body": body,
+                "contentType": "application/json",
+                "ResponseMetadata": metadata or {},
+            }
+        ],
+        monkeypatch,
+    )
+    return wrap_bedrock(client).invoke_model(
+        modelId="anthropic.claude",
+        contentType="application/json",
+        body=_body({"messages": [], "max_tokens": 10}),
+    )
+
+
+def _claude_stream_response(monkeypatch: pytest.MonkeyPatch, events: list[Any]) -> dict[str, Any]:
+    client = _client("bedrock-runtime")
+    _stub_api_call(client, [{"body": FakeEventStream(events)}], monkeypatch)
+    return wrap_bedrock(client).invoke_model_with_response_stream(
+        modelId="anthropic.claude",
+        contentType="application/json",
+        body=_body({"messages": [], "max_tokens": 10}),
+    )
 
 
 def test_chunk_timing_includes_reasoning_and_tool_arguments_not_usage(
@@ -915,14 +909,7 @@ def test_chunk_timing_includes_reasoning_and_tool_arguments_not_usage(
             {"delta": {"partial_json": ""}},
         ]
     ]
-    client = _client("bedrock-runtime")
-    _stub_api_call(client, [{"body": FakeEventStream(events)}], monkeypatch)
-    wrap_bedrock(client)
-    response = cast(Any, client).invoke_model_with_response_stream(
-        modelId="anthropic.claude-3-haiku",
-        contentType="application/json",
-        body=_body({"messages": [], "max_tokens": 10}),
-    )
+    response = _claude_stream_response(monkeypatch, events)
     assert list(response["body"]) == events
     assert len(calls) == 2
 
@@ -931,36 +918,17 @@ def test_invoke_model_stream_bounds_content_but_keeps_terminal_metadata(
     memory: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     events = [
-        *[
-            {"chunk": {"bytes": _body({"completion": f"{index:04d}" + "x" * 96})}}
-            for index in range(1100)
-        ],
-        {
-            "chunk": {
-                "bytes": _body(
-                    {
-                        "stop_reason": "max_tokens",
-                        "amazon-bedrock-invocationMetrics": {
-                            "inputTokenCount": 7,
-                            "outputTokenCount": 11,
-                        },
-                    }
-                )
+        *[_chunk({"completion": f"{index:04d}" + "x" * 96}) for index in range(1100)],
+        _chunk(
+            {
+                "stop_reason": "max_tokens",
+                "amazon-bedrock-invocationMetrics": {"inputTokenCount": 7, "outputTokenCount": 11},
             }
-        },
+        ),
     ]
-    client = _client("bedrock-runtime")
-    _stub_api_call(client, [{"body": FakeEventStream(events)}], monkeypatch)
-    wrap_bedrock(client)
-
-    response = client.invoke_model_with_response_stream(  # type: ignore[attr-defined]
-        modelId="anthropic.claude-3-haiku",
-        contentType="application/json",
-        body=_body({"messages": [], "max_tokens": 10}),
-    )
-    instrumented_stream = response["body"]
+    instrumented_stream = _claude_stream_response(monkeypatch, events)["body"]
     delivered = list(instrumented_stream)
-    state = cast(Any, instrumented_stream)._state
+    state = instrumented_stream._state
 
     assert delivered == events
     assert state.budget.truncated is True
@@ -986,7 +954,7 @@ def test_unconsumed_stream_finishes_partial(
     )
     wrap_bedrock(client)
 
-    response = client.converse_stream(modelId="m", messages=[])  # type: ignore[attr-defined]
+    response = client.converse_stream(modelId="m", messages=[])
     assert len(memory.span_exporter.get_finished_spans()) == 0
     del response
     gc.collect()
@@ -997,28 +965,30 @@ def test_unconsumed_stream_finishes_partial(
     assert spans[0].attributes["telemetry.dev.capture.truncated"] is True
 
 
+CLAUDE_COMPACTION: dict[str, Any] = {
+    "type": "compaction",
+    "input_tokens": 11,
+    "output_tokens": 7,
+    "cache_read_input_tokens": 3,
+    "cache_creation_input_tokens": 5,
+}
+CLAUDE_USAGE: dict[str, Any] = {
+    "input_tokens": 20,
+    "cache_read_input_tokens": 2,
+    "cache_creation_input_tokens": 4,
+}
+
+
 @pytest.mark.parametrize("kind", ["absent", "compaction", "at-bound", "bounded"])
 def test_claude_invoke_compaction_usage(
     memory: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, kind: str
 ) -> None:
-    compaction = {
-        "type": "compaction",
-        "input_tokens": 11,
-        "output_tokens": 7,
-        "cache_read_input_tokens": 3,
-        "cache_creation_input_tokens": 5,
-    }
-    usage: dict[str, Any] = {
-        "input_tokens": 20,
-        "output_tokens": 9,
-        "cache_read_input_tokens": 2,
-        "cache_creation_input_tokens": 4,
-    }
+    usage: dict[str, Any] = {**CLAUDE_USAGE, "output_tokens": 9}
     if kind != "absent":
         usage["iterations"] = (
             [
                 {
-                    **compaction,
+                    **CLAUDE_COMPACTION,
                     "input_tokens": 17,
                     "output_tokens": 13,
                     "cache_read_input_tokens": 6,
@@ -1026,9 +996,9 @@ def test_claude_invoke_compaction_usage(
                 }
             ]
             + [{"type": "message", "input_tokens": 20}] * (999 if kind == "bounded" else 998)
-            + [compaction]
+            + [CLAUDE_COMPACTION]
             if kind in ("bounded", "at-bound")
-            else [compaction, {"type": "message", "input_tokens": 20}]
+            else [CLAUDE_COMPACTION, {"type": "message", "input_tokens": 20}]
         )
     events = [
         {
@@ -1057,22 +1027,9 @@ def test_claude_invoke_compaction_usage(
         },
     ]
     raw = _body({"usage": usage})
-    client = _client("bedrock-runtime")
-    _stub_api_call(
-        client,
-        [
-            {"body": StreamingBody(io.BytesIO(raw), len(raw)), "contentType": "application/json"},
-            {"body": FakeEventStream([{"chunk": {"bytes": _body(event)}} for event in events])},
-        ],
-        monkeypatch,
-    )
-    wrapped = cast(Any, wrap_bedrock(client))
-    result = wrapped.invoke_model(modelId="anthropic.claude", body=_body({"messages": []}))
-    assert result["body"].read() == raw
-    response = wrapped.invoke_model_with_response_stream(
-        modelId="anthropic.claude", body=_body({"messages": []})
-    )
-    list(response["body"])
+    response = _claude_response(monkeypatch, StreamingBody(io.BytesIO(raw), len(raw)))
+    assert response["body"].read() == raw
+    list(_claude_invoke_stream(monkeypatch, events))
     spans = memory.span_exporter.get_finished_spans()
     assert len(spans) == 2
     for span in spans:
@@ -1092,33 +1049,10 @@ def test_claude_invoke_compaction_usage(
             assert span.attributes["telemetry.dev.capture.truncated"] is True
 
 
-INTERRUPTED_COMPACTION: dict[str, Any] = {
-    "type": "compaction",
-    "input_tokens": 11,
-    "output_tokens": 7,
-    "cache_read_input_tokens": 3,
-    "cache_creation_input_tokens": 5,
-}
-INTERRUPTED_BASE: dict[str, Any] = {
-    "input_tokens": 20,
-    "cache_read_input_tokens": 2,
-    "cache_creation_input_tokens": 4,
-}
-
-
 def _claude_invoke_stream(
     monkeypatch: pytest.MonkeyPatch, events: list[dict[str, Any]]
 ) -> Iterator[Any]:
-    client = _client("bedrock-runtime")
-    _stub_api_call(
-        client,
-        [{"body": FakeEventStream([{"chunk": {"bytes": _body(event)}} for event in events])}],
-        monkeypatch,
-    )
-    response = cast(Any, wrap_bedrock(client)).invoke_model_with_response_stream(
-        modelId="anthropic.claude", body=_body({"messages": []})
-    )
-    return iter(response["body"])
+    return iter(_claude_stream_response(monkeypatch, [_chunk(event) for event in events])["body"])
 
 
 @pytest.mark.parametrize(
@@ -1132,12 +1066,12 @@ def _claude_invoke_stream(
                     "type": "message_delta",
                     "delta": {},
                     "usage": {
-                        **INTERRUPTED_BASE,
+                        **CLAUDE_USAGE,
                         "output_tokens": 3,
                         "iterations": [
-                            INTERRUPTED_COMPACTION,
+                            CLAUDE_COMPACTION,
                             {"type": "message"},
-                            INTERRUPTED_COMPACTION,
+                            CLAUDE_COMPACTION,
                         ],
                     },
                 }
@@ -1156,9 +1090,9 @@ def test_interrupted_claude_invoke_stream_keeps_message_start_compaction(
     output_tokens: int,
 ) -> None:
     start_usage = {
-        **INTERRUPTED_BASE,
+        **CLAUDE_USAGE,
         "output_tokens": 2,
-        "iterations": [INTERRUPTED_COMPACTION, {"type": "message", "input_tokens": 20}],
+        "iterations": [CLAUDE_COMPACTION, {"type": "message", "input_tokens": 20}],
     }
     events = [
         {"type": "message_start", "message": {"usage": start_usage}},
@@ -1183,7 +1117,7 @@ def test_message_start_compaction_is_never_added_to_invocation_metrics(
     events = [
         {
             "type": "message_start",
-            "message": {"usage": {**INTERRUPTED_BASE, "iterations": [INTERRUPTED_COMPACTION]}},
+            "message": {"usage": {**CLAUDE_USAGE, "iterations": [CLAUDE_COMPACTION]}},
         },
         {
             "type": "message_stop",
@@ -1223,23 +1157,10 @@ def test_claude_final_usage_precedes_metrics(
             "amazon-bedrock-invocationMetrics": {"inputTokenCount": 31, "outputTokenCount": 16},
         },
     ]
-    client = _client("bedrock-runtime")
     raw = _body({"usage": usage})
-    _stub_api_call(
-        client,
-        [
-            {"body": StreamingBody(io.BytesIO(raw), len(raw)), "contentType": "application/json"},
-            {"body": FakeEventStream([{"chunk": {"bytes": _body(event)}} for event in events])},
-        ],
-        monkeypatch,
-    )
-    wrapped = cast(Any, wrap_bedrock(client))
-    result = wrapped.invoke_model(modelId="anthropic.claude", body=_body({"messages": []}))
-    assert result["body"].read() == raw
-    response = wrapped.invoke_model_with_response_stream(
-        modelId="anthropic.claude", body=_body({"messages": []})
-    )
-    list(response["body"])
+    response = _claude_response(monkeypatch, StreamingBody(io.BytesIO(raw), len(raw)))
+    assert response["body"].read() == raw
+    list(_claude_invoke_stream(monkeypatch, events))
     nonstream, span = memory.span_exporter.get_finished_spans()
     assert nonstream.attributes["gen_ai.usage.input_tokens"] == 19
     assert nonstream.attributes["gen_ai.usage.output_tokens"] == 7
@@ -1336,49 +1257,34 @@ def test_invoke_model_provider_native_and_streaming_body(
                     }
                 },
             },
-            {
-                "body": FailingStreamingBody(io.BytesIO(b"{}"), 2),
-                "contentType": "application/json",
-                "ResponseMetadata": {"RequestId": "invoke-read-failed"},
-            },
         ],
         monkeypatch,
     )
     wrap_bedrock(client)
 
-    response = client.invoke_model(  # type: ignore[attr-defined]
+    response = client.invoke_model(
         modelId="anthropic.claude-3-haiku",
         contentType="application/json",
         body=_body({"messages": [], "max_tokens": 10, "top_k": 3}),
     )
     assert invoke_body.tell() == 0
     assert response["body"].read() == raw
-    stream_response = client.invoke_model_with_response_stream(  # type: ignore[attr-defined]
+    stream_response = client.invoke_model_with_response_stream(
         modelId="anthropic.claude-3-haiku",
         contentType="application/json",
         body=_body({"messages": [], "max_tokens": 10}),
     )
     list(stream_response["body"])
     seekable_body = io.BytesIO(_body({"prompt": "hello", "temperature": 0.2}))
-    mistral_response = client.invoke_model(  # type: ignore[attr-defined]
+    mistral_response = client.invoke_model(
         modelId="mistral.mistral-large",
         contentType="application/json",
         body=seekable_body,
     )
     assert seekable_body.tell() == 0
     assert json.loads(mistral_response["body"].read())["outputs"][0]["text"] == "mistral"
-    failed_read_response = client.invoke_model(  # type: ignore[attr-defined]
-        modelId="anthropic.claude-3-haiku",
-        contentType="application/json",
-        body=_body({"messages": [], "max_tokens": 10}),
-    )
-    assert isinstance(failed_read_response["body"], StreamingBody)
-    with pytest.raises(OSError, match="read failed"):
-        failed_read_response["body"].read()
 
-    invoke_span, stream_span, mistral_span, failed_read_span = (
-        memory.span_exporter.get_finished_spans()
-    )
+    invoke_span, stream_span, mistral_span = memory.span_exporter.get_finished_spans()
     assert invoke_span.attributes["gen_ai.request.top_k"] == 3
     assert invoke_span.attributes["gen_ai.usage.input_tokens"] == 9
     assert invoke_span.attributes["gen_ai.response.id"] == "invoke-1"
@@ -1394,7 +1300,6 @@ def test_invoke_model_provider_native_and_streaming_body(
     assert mistral_span.attributes["gen_ai.request.temperature"] == 0.2
     assert mistral_span.attributes["gen_ai.usage.input_tokens"] == 11
     assert mistral_span.attributes["gen_ai.usage.output_tokens"] == 12
-    assert failed_read_span.attributes["gen_ai.response.id"] == "invoke-read-failed"
     assert _json_attr(stream_span, "gen_ai.output.messages")[0]["finish_reason"] == "end_turn"
 
 
@@ -1402,11 +1307,10 @@ def test_invoke_stream_decodes_once_and_delivers_malformed_payload(
     memory: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     events = [
-        {"chunk": {"bytes": _body({"delta": {"text": "hi"}})}},
+        _chunk({"delta": {"text": "hi"}}),
         {"chunk": {"bytes": b"not-json"}},
     ]
-    client = _client("bedrock-runtime")
-    _stub_api_call(client, [{"body": FakeEventStream(events)}], monkeypatch)
+    response = _claude_stream_response(monkeypatch, events)
     loads = bedrock_streams.json.loads
     calls = 0
 
@@ -1416,16 +1320,9 @@ def test_invoke_stream_decodes_once_and_delivers_malformed_payload(
         return loads(value)
 
     monkeypatch.setattr(bedrock_streams.json, "loads", counting_loads)
-    wrap_bedrock(client)
-    response = client.invoke_model_with_response_stream(  # type: ignore[attr-defined]
-        modelId="anthropic.claude-3-haiku",
-        contentType="application/json",
-        body=_body({"messages": [], "max_tokens": 10}),
-    )
-    before = calls
 
     assert list(response["body"]) == events
-    assert calls - before == 2
+    assert calls == 2
     assert len(memory.span_exporter.get_finished_spans()) == 1
 
 
@@ -1433,37 +1330,8 @@ def test_invoke_model_streaming_body_preserves_read_all_and_context_manager(
     memory: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     raw = _body({"completion": "answer", "stop_reason": "end_turn"})
-    unknown_length_source = StreamingBody(io.BytesIO(raw), None)
-    context_raw = io.BytesIO(raw)
-    context_source = StreamingBody(context_raw, len(raw))
-    _stub_api_call(
-        client := _client("bedrock-runtime"),
-        [
-            {
-                "body": unknown_length_source,
-                "contentType": "application/json",
-                "ResponseMetadata": {"RequestId": "read-all"},
-            },
-            {
-                "body": context_source,
-                "contentType": "application/json",
-                "ResponseMetadata": {
-                    "RequestId": "context",
-                    "HTTPHeaders": {
-                        "x-amzn-bedrock-input-token-count": "9",
-                        "x-amzn-bedrock-output-token-count": "4",
-                    },
-                },
-            },
-        ],
-        monkeypatch,
-    )
-    wrap_bedrock(client)
-
-    response = client.invoke_model(  # type: ignore[attr-defined]
-        modelId="anthropic.claude-3-haiku",
-        contentType="application/json",
-        body=_body({"messages": [], "max_tokens": 10}),
+    response = _claude_response(
+        monkeypatch, StreamingBody(io.BytesIO(raw), None), {"RequestId": "read-all"}
     )
     assert response["body"].read(-1) == raw
     read_all_span = memory.span_exporter.get_finished_spans()[0]
@@ -1474,10 +1342,17 @@ def test_invoke_model_streaming_body_preserves_read_all_and_context_manager(
     }
     assert list(read_all_span.attributes["gen_ai.response.finish_reasons"]) == ["end_turn"]
 
-    response = client.invoke_model(  # type: ignore[attr-defined]
-        modelId="anthropic.claude-3-haiku",
-        contentType="application/json",
-        body=_body({"messages": [], "max_tokens": 10}),
+    context_raw = io.BytesIO(raw)
+    response = _claude_response(
+        monkeypatch,
+        StreamingBody(context_raw, len(raw)),
+        {
+            "RequestId": "context",
+            "HTTPHeaders": {
+                "x-amzn-bedrock-input-token-count": "9",
+                "x-amzn-bedrock-output-token-count": "4",
+            },
+        },
     )
     with response["body"] as entered:
         assert entered is not context_raw
@@ -1500,28 +1375,8 @@ def test_invoke_model_context_stream_iteration_and_readline_are_captured(
     memory: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     raw = _body({"completion": "answer", "stop_reason": "end_turn"})
-    _stub_api_call(
-        client := _client("bedrock-runtime"),
-        [
-            {
-                "body": StreamingBody(io.BytesIO(raw), len(raw)),
-                "contentType": "application/json",
-                "ResponseMetadata": {"RequestId": "iterated"},
-            },
-            {
-                "body": StreamingBody(io.BytesIO(raw), len(raw)),
-                "contentType": "application/json",
-                "ResponseMetadata": {"RequestId": "readline"},
-            },
-        ],
-        monkeypatch,
-    )
-    wrap_bedrock(client)
-
-    iterated = client.invoke_model(  # type: ignore[attr-defined]
-        modelId="anthropic.claude-3-haiku",
-        contentType="application/json",
-        body=_body({"messages": [], "max_tokens": 10}),
+    iterated = _claude_response(
+        monkeypatch, StreamingBody(io.BytesIO(raw), len(raw)), {"RequestId": "iterated"}
     )
     chunks: list[bytes] = []
     with iterated["body"] as stream:
@@ -1529,10 +1384,8 @@ def test_invoke_model_context_stream_iteration_and_readline_are_captured(
             chunks.append(chunk)
     assert b"".join(chunks) == raw
 
-    line_response = client.invoke_model(  # type: ignore[attr-defined]
-        modelId="anthropic.claude-3-haiku",
-        contentType="application/json",
-        body=_body({"messages": [], "max_tokens": 10}),
+    line_response = _claude_response(
+        monkeypatch, StreamingBody(io.BytesIO(raw), len(raw)), {"RequestId": "readline"}
     )
     with line_response["body"] as stream:
         assert stream.readline() == raw
@@ -1548,23 +1401,8 @@ def test_invoke_model_context_readlines_hint_at_eof_finishes_capture(
     memory: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     raw = _body({"completion": "answer", "stop_reason": "end_turn"})
-    _stub_api_call(
-        client := _client("bedrock-runtime"),
-        [
-            {
-                "body": StreamingBody(io.BytesIO(raw), None),
-                "contentType": "application/json",
-                "ResponseMetadata": {"RequestId": "readlines-hint"},
-            }
-        ],
-        monkeypatch,
-    )
-    wrap_bedrock(client)
-
-    response = client.invoke_model(  # type: ignore[attr-defined]
-        modelId="anthropic.claude-3-haiku",
-        contentType="application/json",
-        body=_body({"messages": [], "max_tokens": 10}),
+    response = _claude_response(
+        monkeypatch, StreamingBody(io.BytesIO(raw), None), {"RequestId": "readlines-hint"}
     )
     with response["body"] as stream:
         assert stream.readlines(len(raw)) == [raw]
@@ -1584,30 +1422,15 @@ def test_invoke_model_context_readinto_rejects_readonly_before_consuming_pending
     first_line = b'{"completion":"answer",\n'
     rest = b'"stop_reason":"end_turn"}'
     raw = first_line + rest
-    _stub_api_call(
-        client := _client("bedrock-runtime"),
-        [
-            {
-                "body": StreamingBody(io.BytesIO(raw), None),
-                "contentType": "application/json",
-                "ResponseMetadata": {"RequestId": "readlines-probe"},
-            }
-        ],
-        monkeypatch,
-    )
-    wrap_bedrock(client)
-
-    response = client.invoke_model(  # type: ignore[attr-defined]
-        modelId="anthropic.claude-3-haiku",
-        contentType="application/json",
-        body=_body({"messages": [], "max_tokens": 10}),
+    response = _claude_response(
+        monkeypatch, StreamingBody(io.BytesIO(raw), None), {"RequestId": "readlines-probe"}
     )
     with response["body"] as stream:
         assert stream.readlines(len(first_line)) == [first_line]
-        amount_read = cast(Any, stream)._body._amount_read
+        amount_read = stream._body._amount_read
         with pytest.raises(TypeError):
             stream.readinto(bytes(1))
-        assert cast(Any, stream)._body._amount_read == amount_read
+        assert stream._body._amount_read == amount_read
         assert stream.read() == rest
 
     [span] = memory.span_exporter.get_finished_spans()
@@ -1621,23 +1444,8 @@ def test_invoke_model_context_readinto_writes_pending_and_delegated_bytes(
     first_line = b'{"completion":"answer",\n'
     rest = b'"stop_reason":"end_turn"}'
     raw = first_line + rest
-    _stub_api_call(
-        client := _client("bedrock-runtime"),
-        [
-            {
-                "body": StreamingBody(io.BytesIO(raw), None),
-                "contentType": "application/json",
-                "ResponseMetadata": {"RequestId": "readinto"},
-            }
-        ],
-        monkeypatch,
-    )
-    wrap_bedrock(client)
-
-    response = client.invoke_model(  # type: ignore[attr-defined]
-        modelId="anthropic.claude-3-haiku",
-        contentType="application/json",
-        body=_body({"messages": [], "max_tokens": 10}),
+    response = _claude_response(
+        monkeypatch, StreamingBody(io.BytesIO(raw), None), {"RequestId": "readinto"}
     )
     with response["body"] as stream:
         assert stream.readlines(len(first_line)) == [first_line]
@@ -1657,20 +1465,8 @@ def test_invoke_model_context_readinto_writes_pending_and_delegated_bytes(
 def test_invoke_model_streaming_body_offers_readinto_only_when_botocore_does(
     memory: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    client = _client("bedrock-runtime")
     raw = _body({"completion": "answer"})
-    _stub_api_call(
-        client,
-        [{"body": StreamingBody(io.BytesIO(raw), len(raw)), "contentType": "application/json"}],
-        monkeypatch,
-    )
-    wrap_bedrock(client)
-
-    body = client.invoke_model(  # type: ignore[attr-defined]
-        modelId="anthropic.claude-3-haiku",
-        contentType="application/json",
-        body=_body({"messages": [], "max_tokens": 10}),
-    )["body"]
+    body = _claude_response(monkeypatch, StreamingBody(io.BytesIO(raw), len(raw)))["body"]
 
     assert hasattr(body, "readinto") == hasattr(StreamingBody, "readinto")
     assert body.read() == raw
@@ -1683,25 +1479,12 @@ def test_invoke_model_streaming_body_offers_readinto_only_when_botocore_does(
 def test_invoke_model_streaming_body_bounds_capture_and_preserves_readinto(
     memory: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, extra: int
 ) -> None:
-    client = _client("bedrock-runtime")
     # The body takes the stream bound: one of STREAM_LIMIT bytes is kept, one more byte is not.
     padding = STREAM_LIMIT + extra - len(_body({"completion": ""}))
     raw = _body({"completion": "x" * padding})
     assert len(raw) == STREAM_LIMIT + extra
     source = StreamingBody(io.BytesIO(raw), len(raw))
-    _stub_api_call(
-        client,
-        [{"body": source, "contentType": "application/json"}],
-        monkeypatch,
-    )
-    wrap_bedrock(client)
-
-    response = client.invoke_model(  # type: ignore[attr-defined]
-        modelId="anthropic.claude-3-haiku",
-        contentType="application/json",
-        body=_body({"messages": [], "max_tokens": 10}),
-    )
-    body = response["body"]
+    body = _claude_response(monkeypatch, source)["body"]
     assert source.tell() == 0
 
     delivered = bytearray()
@@ -1709,7 +1492,7 @@ def test_invoke_model_streaming_body_bounds_capture_and_preserves_readinto(
     while amount := body.readinto(buffer):
         delivered.extend(buffer[:amount])
 
-    budget = cast(Any, body)._budget
+    budget = body._budget
     assert bytes(delivered) == raw
     assert budget.bytes_used == STREAM_LIMIT
     spans = memory.span_exporter.get_finished_spans()
@@ -1740,22 +1523,14 @@ class _FailAfterFirstReadBody(StreamingBody):
 def test_invoke_model_body_read_partially_is_flagged_below_the_bound(
     memory: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, ending: str
 ) -> None:
-    client = _client("bedrock-runtime")
     raw = _body({"completion": "short answer", "stop_reason": "end_turn"})
     source = (
         _FailAfterFirstReadBody(raw)
         if ending == "error"
         else StreamingBody(io.BytesIO(raw), len(raw))
     )
-    _stub_api_call(client, [{"body": source, "contentType": "application/json"}], monkeypatch)
-    wrap_bedrock(client)
-
-    response = client.invoke_model(  # type: ignore[attr-defined]
-        modelId="anthropic.claude-3-haiku",
-        contentType="application/json",
-        body=_body({"messages": [], "max_tokens": 10}),
-    )
-    body = response["body"]
+    body = _claude_response(monkeypatch, source, {"RequestId": "partial-read"})["body"]
+    assert isinstance(body, StreamingBody)
     assert body.read(8) == raw[:8]
     if ending == "close":
         body.close()
@@ -1765,6 +1540,7 @@ def test_invoke_model_body_read_partially_is_flagged_below_the_bound(
 
     assert cast(Any, body)._budget.truncated is False
     span = memory.span_exporter.get_finished_spans()[0]
+    assert span.attributes["gen_ai.response.id"] == "partial-read"
     assert span.attributes["telemetry.dev.capture.truncated"] is True
     assert "gen_ai.output.messages" not in span.attributes
     if ending == "error":
@@ -1776,24 +1552,12 @@ def test_invoke_model_body_capture_ignores_a_small_configured_cap(
     make: Any, monkeypatch: pytest.MonkeyPatch, max_attribute_length: int
 ) -> None:
     memory = make(max_attribute_length=max_attribute_length)
-    client = _client("bedrock-runtime")
     raw = _body({"completion": "x" * 5_000, "stop_reason": "end_turn"})
-    _stub_api_call(
-        client,
-        [{"body": StreamingBody(io.BytesIO(raw), len(raw)), "contentType": "application/json"}],
-        monkeypatch,
-    )
-    wrap_bedrock(client)
-
-    response = client.invoke_model(  # type: ignore[attr-defined]
-        modelId="anthropic.claude-3-haiku",
-        contentType="application/json",
-        body=_body({"messages": [], "max_tokens": 10}),
-    )
-    assert response["body"].read() == raw
+    body = _claude_response(monkeypatch, StreamingBody(io.BytesIO(raw), len(raw)))["body"]
+    assert body.read() == raw
 
     span = memory.span_exporter.get_finished_spans()[0]
-    assert cast(Any, response["body"])._budget.truncated is False
+    assert body._budget.truncated is False
     assert "telemetry.dev.capture.truncated" not in span.attributes
     assert list(span.attributes["gen_ai.response.finish_reasons"]) == ["end_turn"]
     exported = str(span.attributes.get("gen_ai.output.messages", ""))
@@ -1814,7 +1578,7 @@ def test_invoke_model_nova_sampling_fields(
     )
     wrap_bedrock(client)
 
-    response = client.invoke_model(  # type: ignore[attr-defined]
+    response = client.invoke_model(
         modelId="amazon.nova-pro-v1:0",
         contentType="application/json",
         body=_body(
@@ -1880,7 +1644,7 @@ def test_invoke_model_stream_titan_counts_finish_and_unrewindable_body(
     )
     wrap_bedrock(client)
 
-    titan_response = client.invoke_model_with_response_stream(  # type: ignore[attr-defined]
+    titan_response = client.invoke_model_with_response_stream(
         modelId="amazon.titan-text-express-v1",
         contentType="application/json",
         body=unrewindable_body,
@@ -1937,7 +1701,7 @@ def test_invoke_model_stream_cohere_generations_finish(
     )
     wrap_bedrock(client)
 
-    cohere_response = client.invoke_model_with_response_stream(  # type: ignore[attr-defined]
+    cohere_response = client.invoke_model_with_response_stream(
         modelId="cohere.command-text-v14",
         contentType="application/json",
         body=_body({"prompt": "choose"}),
@@ -1994,7 +1758,7 @@ def test_embeddings_apply_guardrail_and_error(
     )
     wrap_bedrock(client)
 
-    embedding_response = client.invoke_model(  # type: ignore[attr-defined]
+    embedding_response = client.invoke_model(
         modelId="amazon.titan-embed-text-v2:0",
         contentType="application/json",
         body=_body({"inputText": "hello"}),
@@ -2004,7 +1768,7 @@ def test_embeddings_apply_guardrail_and_error(
         guardrailIdentifier="gr-1", guardrailVersion="1", source="INPUT", content=[]
     )
     with pytest.raises(ClientError):
-        client.converse(modelId="m", messages=[])  # type: ignore[attr-defined]
+        client.converse(modelId="m", messages=[])
 
     embedding, guardrail, failed = memory.span_exporter.get_finished_spans()
     assert embedding.attributes["gen_ai.operation.name"] == "embeddings"
@@ -2028,24 +1792,10 @@ def test_agent_stream_keeps_return_control_after_budget_exhaustion(
         *[{"chunk": {"bytes": b"x" * 100}} for _ in range(1100)],
         {"returnControl": return_control},
     ]
-    client = _client("bedrock-agent-runtime")
-    _stub_api_call(
-        client,
-        [{"completion": FakeEventStream(events), "sessionId": "sess-1"}],
-        monkeypatch,
-    )
-    wrap_bedrock(client)
+    state, span = _streamed_agent(memory, monkeypatch, events)
 
-    response = client.invoke_agent(  # type: ignore[attr-defined]
-        agentId="agent-1", agentAliasId="alias", sessionId="sess-1", inputText="hi"
-    )
-    instrumented_stream = response["completion"]
-
-    assert list(instrumented_stream) == events
-    state = cast(Any, instrumented_stream)._state
     assert state.budget.truncated is True
     assert state.return_control == return_control
-    span = memory.span_exporter.get_finished_spans()[0]
     assert _json_attr(span, "gen_ai.output.messages") == {"returnControl": return_control}
     assert span.attributes["td.metadata.return_control"] == "true"
     assert span.attributes["telemetry.dev.capture.truncated"] is True
@@ -2073,26 +1823,15 @@ def test_masked_agent_stream_drops_return_control_only_beyond_the_record_bound(
     memory = make(mask=mask)
     return_control = {"invocationId": "inv-oversized", "invocationInputs": inputs}
     events = [{"chunk": {"bytes": b"Short answer"}}, {"returnControl": return_control}]
-    client = _client("bedrock-agent-runtime")
-    _stub_api_call(
-        client, [{"completion": FakeEventStream(events), "sessionId": "sess-1"}], monkeypatch
-    )
-    wrap_bedrock(client)
+    state, span = _streamed_agent(memory, monkeypatch, events)
 
-    response = client.invoke_agent(  # type: ignore[attr-defined]
-        agentId="agent-1", agentAliasId="alias", sessionId="sess-1", inputText="hi"
-    )
-    instrumented_stream = response["completion"]
-    assert list(instrumented_stream) == events
-
-    span = memory.span_exporter.get_finished_spans()[0]
     assert span.attributes["td.metadata.return_control"] == "true"
     if kept:
-        assert cast(Any, instrumented_stream)._state.return_control == return_control
+        assert state.return_control == return_control
         assert "telemetry.dev.capture.truncated" not in span.attributes
         assert _json_attr(span, "gen_ai.output.messages") == {"returnControl": return_control}
         return
-    assert cast(Any, instrumented_stream)._state.return_control is None
+    assert state.return_control is None
     assert span.attributes["telemetry.dev.capture.truncated"] is True
     assert "gen_ai.output.messages" not in span.attributes
     assert not any("inv-oversized" in value or "Short answer" in value for value in seen)
@@ -2127,18 +1866,8 @@ def test_masked_agent_stream_keeps_the_answer_after_traces_that_do_not_fit(
     memory = make(mask=mask)
     answer = "Complete answer " + "a" * 10_000
     events: list[dict[str, Any]] = [*traces, {"chunk": {"bytes": answer.encode()}}]
-    client = _client("bedrock-agent-runtime")
-    _stub_api_call(
-        client, [{"completion": FakeEventStream(events), "sessionId": "sess-1"}], monkeypatch
-    )
-    wrap_bedrock(client)
+    _state, span = _streamed_agent(memory, monkeypatch, events)
 
-    response = client.invoke_agent(  # type: ignore[attr-defined]
-        agentId="agent-1", agentAliasId="alias", sessionId="sess-1", inputText="hi"
-    )
-    assert list(response["completion"]) == events
-
-    span = memory.span_exporter.get_finished_spans()[0]
     # The traces that did not fit are dropped, and the capture says so.
     assert span.attributes["telemetry.dev.capture.truncated"] is True
     kept = [trace["sessionId"] for trace in _json_attr(span, "td.metadata.agent_trace")]
@@ -2164,18 +1893,8 @@ def test_masked_agent_stream_withholds_text_when_a_text_chunk_is_rejected(
         {"chunk": {"bytes": b"Complete answer"}},
         {"chunk": {"bytes": b"x" * 50_000}},
     ]
-    client = _client("bedrock-agent-runtime")
-    _stub_api_call(
-        client, [{"completion": FakeEventStream(events), "sessionId": "sess-1"}], monkeypatch
-    )
-    wrap_bedrock(client)
+    _state, span = _streamed_agent(memory, monkeypatch, events)
 
-    response = client.invoke_agent(  # type: ignore[attr-defined]
-        agentId="agent-1", agentAliasId="alias", sessionId="sess-1", inputText="hi"
-    )
-    assert list(response["completion"]) == events
-
-    span = memory.span_exporter.get_finished_spans()[0]
     assert span.attributes["telemetry.dev.capture.truncated"] is True
     assert "gen_ai.output.messages" not in span.attributes
     assert not any("Complete answer" in value for value in seen)
@@ -2271,22 +1990,11 @@ def test_an_agent_stream_mapping_failure_is_reported_and_flags_only_lost_output(
     if masked:
         options["mask"] = identity_mask
     memory = make(**options)
-    client = _client("bedrock-agent-runtime")
-    _stub_api_call(
-        client, [{"completion": FakeEventStream(events), "sessionId": "sess-1"}], monkeypatch
-    )
-    wrap_bedrock(client, capture_agent_trace=True)
-
-    # boto3 generates service methods at runtime, so invoke_agent is not on the static type.
-    response = client.invoke_agent(  # type: ignore[attr-defined]
-        agentId="agent-1", agentAliasId="alias", sessionId="sess-1", inputText="hi"
-    )
-    assert list(response["completion"]) == events
+    _state, span = _streamed_agent(memory, monkeypatch, events, capture_agent_trace=True)
 
     assert [type(error) for error in _instrumentation_errors(errors)] == (
         [reported] if reported else []
     )
-    span = memory.span_exporter.get_finished_spans()[0]
     assert span.attributes.get("telemetry.dev.capture.truncated") is (True if cut else None)
     if kept is None:
         assert "gen_ai.output.messages" not in span.attributes
@@ -2454,20 +2162,13 @@ def test_a_runtime_stream_mapping_failure_is_reported_and_flags_only_lost_output
         monkeypatch.setattr(owner, name, fail)
     errors: list[BaseException] = []
     memory = make(on_error=errors.append)
-    client = _client("bedrock-runtime")
-    # boto3 generates service methods at runtime, so BaseClient's static type does not have them.
     if operation == "converse_stream":
+        client = _client("bedrock-runtime")
         _stub_api_call(client, [{"stream": FakeEventStream(events)}], monkeypatch)
         wrap_bedrock(client)
-        stream = cast(Any, client).converse_stream(modelId="m", messages=[])["stream"]
+        stream = client.converse_stream(modelId="m", messages=[])["stream"]
     else:
-        _stub_api_call(client, [{"body": FakeEventStream(events)}], monkeypatch)
-        wrap_bedrock(client)
-        stream = cast(Any, client).invoke_model_with_response_stream(
-            modelId="anthropic.claude-3-haiku",
-            contentType="application/json",
-            body=_body({"messages": [], "max_tokens": 10}),
-        )["body"]
+        stream = _claude_stream_response(monkeypatch, events)["body"]
     assert list(stream) == events
 
     assert [type(error) for error in _instrumentation_errors(errors)] == (
@@ -2519,11 +2220,10 @@ def test_a_response_mapping_failure_is_reported_and_ends_the_span(
     _stub_api_call(client, [response], monkeypatch)
     wrap_bedrock(client)
 
-    # boto3 generates service methods at runtime, so BaseClient's static type does not have them.
     if operation == "Converse":
-        cast(Any, client).converse(modelId="m", messages=[])
+        client.converse(modelId="m", messages=[])
     else:
-        assert list(cast(Any, client).converse_stream(modelId="m", messages=[])["stream"]) == events
+        assert list(client.converse_stream(modelId="m", messages=[])["stream"]) == events
 
     assert [str(error) for error in _instrumentation_errors(errors)] == ["mapper broke"]
     span = memory.span_exporter.get_finished_spans()[0]
@@ -2557,20 +2257,7 @@ def test_an_invoke_model_body_that_fails_to_map_is_reported_and_flagged(
 ) -> None:
     errors: list[BaseException] = []
     memory = make(on_error=errors.append)
-    client = _client("bedrock-runtime")
-    _stub_api_call(
-        client,
-        [{"body": StreamingBody(io.BytesIO(raw), len(raw)), "contentType": "application/json"}],
-        monkeypatch,
-    )
-    wrap_bedrock(client)
-
-    # boto3 generates service methods at runtime, so BaseClient's static type does not have them.
-    response = cast(Any, client).invoke_model(
-        modelId="anthropic.claude-3-haiku",
-        contentType="application/json",
-        body=_body({"messages": [], "max_tokens": 10}),
-    )
+    response = _claude_response(monkeypatch, StreamingBody(io.BytesIO(raw), len(raw)))
     assert response["body"].read() == raw
 
     assert [type(error) for error in _instrumentation_errors(errors)] == (
@@ -2796,9 +2483,7 @@ def test_agent_trace_content_follows_the_capture_flags(
     _stub_api_call(client, [{"completion": FakeEventStream(events)}], monkeypatch)
     wrap_bedrock(client, capture_agent_trace=True)
 
-    response = client.invoke_agent(  # type: ignore[attr-defined]
-        agentId="agent-1", agentAliasId="alias", sessionId="sess-1"
-    )
+    response = client.invoke_agent(agentId="agent-1", agentAliasId="alias", sessionId="sess-1")
     assert list(response["completion"]) == _agent_trace_events(prompt)
 
     def present(**fields: Any) -> dict[str, Any]:
@@ -2969,16 +2654,8 @@ def test_agent_failure_metadata_follows_the_capture_flags_without_trace_capture(
             }
         }
     ]
-    client = _client("bedrock-agent-runtime")
-    _stub_api_call(client, [{"completion": FakeEventStream(events)}], monkeypatch)
-    wrap_bedrock(client, capture_agent_trace=False)
+    _state, span = _streamed_agent(memory, monkeypatch, events, capture_agent_trace=False)
 
-    response = client.invoke_agent(  # type: ignore[attr-defined]
-        agentId="agent-1", agentAliasId="alias", sessionId="sess-1"
-    )
-    list(response["completion"])
-
-    span = memory.span_exporter.get_finished_spans()[0]
     assert "td.metadata.agent_trace" not in span.attributes
     assert span.attributes["td.metadata.failure"] == "true"
     assert span.attributes["td.metadata.failure_code"] == "500"
@@ -3001,7 +2678,7 @@ def test_agent_records_returned_action_results_and_inline_instruction(
     wrap_bedrock(client)
 
     list(
-        client.invoke_agent(  # type: ignore[attr-defined]
+        client.invoke_agent(
             agentId="agent-1",
             agentAliasId="alias",
             sessionId="sess-1",
@@ -3011,7 +2688,7 @@ def test_agent_records_returned_action_results_and_inline_instruction(
         )["completion"]
     )
     list(
-        client.invoke_inline_agent(  # type: ignore[attr-defined]
+        client.invoke_inline_agent(
             sessionId="sess-1",
             agentName="support",
             foundationModel="anthropic.claude-sonnet-4-5",
@@ -3108,7 +2785,7 @@ def test_invoke_model_stream_keeps_streamed_tool_calls_next_to_the_text(
     wrap_bedrock(client)
 
     for model_id in ("anthropic.claude-sonnet-4-5", "amazon.nova-pro-v1:0"):
-        response = client.invoke_model_with_response_stream(  # type: ignore[attr-defined]
+        response = client.invoke_model_with_response_stream(
             modelId=model_id, contentType="application/json", body=_body({"messages": []})
         )
         list(response["body"])
@@ -3182,7 +2859,7 @@ def test_agent_retrieve_rag_flow_and_global_instrument(
         client.invoke_agent(
             agentId="agent-1", agentAliasId="alias", sessionId="sess-1", inputText="hi"
         )["completion"]
-    )  # type: ignore[attr-defined]
+    )
     client.retrieve(knowledgeBaseId="kb-1", retrievalQuery={"text": "q"})  # type: ignore[attr-defined]
     client.retrieve_and_generate(input={"text": "q"})  # type: ignore[attr-defined]
     list(client.retrieve_and_generate_stream(input={"text": "q"})["stream"])  # type: ignore[attr-defined]
@@ -3190,7 +2867,7 @@ def test_agent_retrieve_rag_flow_and_global_instrument(
         client.invoke_flow(flowIdentifier="flow-1", flowAliasIdentifier="alias", inputs=[])[
             "responseStream"
         ]
-    )  # type: ignore[attr-defined]
+    )
 
     spans = memory.span_exporter.get_finished_spans()
     assert spans[0].attributes["gen_ai.usage.input_tokens"] == 3
@@ -3212,7 +2889,6 @@ def test_agent_retrieve_rag_flow_and_global_instrument(
     assert list(spans[4].attributes["gen_ai.response.finish_reasons"]) == ["SUCCESS"]
     assert spans[4].attributes["gen_ai.provider.name"] == "amazon-bedrock"
 
-    uninstrument_bedrock()
     calls: list[tuple[str, dict[str, Any]]] = []
 
     def fake_api_call(
@@ -3225,7 +2901,7 @@ def test_agent_retrieve_rag_flow_and_global_instrument(
     instrument_bedrock()
     instrument_bedrock()
     global_client = _client("bedrock-runtime")
-    global_client.converse(modelId="m", messages=[])  # type: ignore[attr-defined]
+    global_client.converse(modelId="m", messages=[])
     assert calls == [("Converse", {"modelId": "m", "messages": []})]
     assert len(memory.span_exporter.get_finished_spans()) == 6
 
@@ -3233,7 +2909,6 @@ def test_agent_retrieve_rag_flow_and_global_instrument(
 def test_global_uninstrument_survives_lifo_wrapper_stacking(
     memory: SimpleNamespace,
 ) -> None:
-    uninstrument_bedrock()
     original_api_call = BaseClient._make_api_call
     calls: list[tuple[str, dict[str, Any]]] = []
 
@@ -3257,13 +2932,12 @@ def test_global_uninstrument_survives_lifo_wrapper_stacking(
         uninstrument_bedrock()
 
         client = _client("bedrock-runtime")
-        client.converse(modelId="m", messages=[])  # type: ignore[attr-defined]
+        client.converse(modelId="m", messages=[])
 
         assert calls == [("Converse", {"modelId": "m", "messages": []})]
         assert len(memory.span_exporter.get_finished_spans()) == 0
     finally:
         BaseClient._make_api_call = original_api_call  # type: ignore[method-assign]
-        uninstrument_bedrock()
 
 
 def test_fail_open_without_init(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -3271,7 +2945,7 @@ def test_fail_open_without_init(monkeypatch: pytest.MonkeyPatch) -> None:
     client = _client("bedrock-runtime")
     _stub_api_call(client, [{"output": {"message": {"content": []}}}], monkeypatch)
     wrap_bedrock(client)
-    assert client.converse(modelId="m", messages=[]) == {"output": {"message": {"content": []}}}  # type: ignore[attr-defined]
+    assert client.converse(modelId="m", messages=[]) == {"output": {"message": {"content": []}}}
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
