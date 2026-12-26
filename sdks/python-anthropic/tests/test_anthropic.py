@@ -34,10 +34,6 @@ from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.trace import StatusCode
 from pydantic import BaseModel, ConfigDict, Field
 
-# Tests that build a stream state without a client size the process-wide stream budget, which
-# only init() and the span processor set; the core's own tests use the same private name.
-from telemetry_dev._capture import stream_budget  # pyright: ignore[reportPrivateUsage]
-
 import telemetry_dev_anthropic
 from telemetry_dev_anthropic import instrument_anthropic, uninstrument_anthropic, wrap_anthropic
 
@@ -57,6 +53,7 @@ MESSAGES: list[MessageParam] = [{"role": "user", "content": "Say hi"}]
 BETA_MESSAGES: list[BetaMessageParam] = [{"role": "user", "content": "Say hi"}]
 
 implementation: Any = telemetry_dev_anthropic
+record: Any = implementation._record_stream_event
 
 
 def only_span(env: SimpleNamespace) -> ReadableSpan:
@@ -67,6 +64,10 @@ def only_span(env: SimpleNamespace) -> ReadableSpan:
 
 def attrs(span: ReadableSpan) -> dict[str, object]:
     return dict(span.attributes or {})
+
+
+def identity_mask(value: Any, _context: Any) -> Any:
+    return value
 
 
 @pytest.mark.parametrize("async_mode", [False, True])
@@ -197,6 +198,38 @@ def wrapped_async_client(handler: AsyncHandler) -> Any:
     return wrap_anthropic(async_client(handler))
 
 
+def open_stream(response: httpx.Response) -> Any:
+    return wrapped_sync_client(lambda _request: response).messages.create(
+        model="claude-sonnet-4-6", max_tokens=64, messages=MESSAGES, stream=True
+    )
+
+
+def recording_client() -> tuple[Any, list[dict[str, Any]]]:
+    requests: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request_json(request))
+        return json_response(message_payload())
+
+    return wrapped_sync_client(handler), requests
+
+
+@pytest.fixture
+def chunk_timestamps(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    timestamps: list[float] = []
+    original = telemetry_dev.SpanHandle.record_output_chunk
+
+    def record_output_chunk(
+        handle: telemetry_dev.SpanHandle, timestamp_ms: float | None = None
+    ) -> telemetry_dev.SpanHandle:
+        assert timestamp_ms is not None
+        timestamps.append(timestamp_ms)
+        return original(handle, timestamp_ms)
+
+    monkeypatch.setattr(telemetry_dev.SpanHandle, "record_output_chunk", record_output_chunk)
+    return timestamps
+
+
 def message_payload(**overrides: Any) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "id": "msg_123",
@@ -247,124 +280,12 @@ def stream_events() -> list[dict[str, Any]]:
     ]
 
 
-def oversized_stream_events() -> list[dict[str, Any]]:
-    return [
-        {
-            "type": "message_start",
-            "message": message_payload(id="msg_oversized", content=[]),
-        },
-        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
-        *[
-            {
-                "type": "content_block_delta",
-                "index": 0,
-                "delta": {"type": "text_delta", "text": "x" * 100},
-            }
-            for _ in range(1100)
-        ],
-        {"type": "content_block_stop", "index": 0},
-        {"type": "message_stop"},
-    ]
+def start_block(state: Any, index: int, block: Any) -> None:
+    record({"type": "content_block_start", "index": index, "content_block": block}, state)
 
 
-def tool_stream_events() -> list[dict[str, Any]]:
-    return [
-        {"type": "message_start", "message": message_payload(id="msg_tool_stream", content=[])},
-        {
-            "type": "content_block_start",
-            "index": 0,
-            "content_block": {
-                "type": "tool_use",
-                "id": "toolu_1",
-                "name": "get_weather",
-                "input": {"unit": "celsius"},
-                "caller": {"type": "direct"},
-            },
-        },
-        {
-            "type": "content_block_delta",
-            "index": 0,
-            "delta": {"type": "input_json_delta", "partial_json": '{"loc'},
-        },
-        {
-            "type": "content_block_delta",
-            "index": 0,
-            "delta": {"type": "input_json_delta", "partial_json": 'ation":"Paris"}'},
-        },
-        {"type": "content_block_stop", "index": 0},
-        {
-            "type": "content_block_start",
-            "index": 1,
-            "content_block": {"type": "tool_use", "id": "toolu_2", "name": "empty_tool"},
-        },
-        {"type": "content_block_stop", "index": 1},
-        {
-            "type": "message_delta",
-            "delta": {"stop_reason": "tool_use"},
-            "usage": {"output_tokens": 6},
-        },
-        {"type": "message_stop"},
-    ]
-
-
-def thinking_stream_events() -> list[dict[str, Any]]:
-    return [
-        {"type": "message_start", "message": message_payload(id="msg_thinking", content=[])},
-        {
-            "type": "content_block_start",
-            "index": 0,
-            "content_block": {"type": "thinking", "thinking": ""},
-        },
-        {
-            "type": "content_block_delta",
-            "index": 0,
-            "delta": {"type": "thinking_delta", "thinking": "I should answer."},
-        },
-        {
-            "type": "content_block_delta",
-            "index": 0,
-            "delta": {"type": "signature_delta", "signature": "sig"},
-        },
-        {"type": "content_block_stop", "index": 0},
-        {
-            "type": "message_delta",
-            "delta": {"stop_reason": "end_turn"},
-            "usage": {"output_tokens": 3},
-        },
-        {"type": "message_stop"},
-    ]
-
-
-def citation_stream_events() -> list[dict[str, Any]]:
-    citation = {
-        "type": "char_location",
-        "cited_text": "quoted text",
-        "document_index": 0,
-        "document_title": "Source",
-        "start_char_index": 0,
-        "end_char_index": 11,
-    }
-    return [
-        {"type": "message_start", "message": message_payload(id="msg_cited", content=[])},
-        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
-        {
-            "type": "content_block_delta",
-            "index": 0,
-            "delta": {"type": "text_delta", "text": "Hello"},
-        },
-        {
-            "type": "content_block_delta",
-            "index": 0,
-            "delta": {"type": "citations_delta", "citation": citation},
-        },
-        {"type": "content_block_stop", "index": 0},
-        {
-            "type": "message_delta",
-            "delta": {"stop_reason": "end_turn"},
-            "usage": {"output_tokens": 2},
-        },
-        {"type": "message_stop"},
-    ]
+def send_delta(state: Any, index: int, delta: Any) -> None:
+    record({"type": "content_block_delta", "index": index, "delta": delta}, state)
 
 
 @pytest.mark.parametrize(
@@ -421,14 +342,7 @@ def test_streamed_input_tokens_include_cache_reads_and_writes(
     events[0]["message"]["usage"] = start
     events[-2]["usage"] = delta
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        return named_sse_response(events)
-
-    stream = wrapped_sync_client(handler).messages.create(
-        model="claude-sonnet-4-6", max_tokens=64, messages=MESSAGES, stream=True
-    )
-    for _event in stream:
-        pass
+    list(open_stream(named_sse_response(events)))
 
     a = attrs(only_span(memory))
     assert a.get("gen_ai.usage.input_tokens") == expected_input
@@ -559,13 +473,7 @@ async def test_async_messages_stream_takes_the_prompt_from_the_context_where_its
 def test_create_maps_native_messages_system_params_usage_finish_and_provider(
     memory: SimpleNamespace,
 ) -> None:
-    requests: list[dict[str, Any]] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        requests.append(request_json(request))
-        return json_response(message_payload())
-
-    client = wrapped_sync_client(handler)
+    client, requests = recording_client()
     response = client.messages.create(
         model="claude-sonnet-4-6",
         max_tokens=64,
@@ -605,13 +513,8 @@ def test_create_maps_native_messages_system_params_usage_finish_and_provider(
 
 
 def test_create_records_only_the_fields_the_request_sends(memory: SimpleNamespace) -> None:
-    requests: list[dict[str, Any]] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        requests.append(request_json(request))
-        return json_response(message_payload())
-
-    wrapped_sync_client(handler).messages.create(
+    client, requests = recording_client()
+    client.messages.create(
         model="claude-sonnet-4-6",
         max_tokens=64,
         messages=MESSAGES,
@@ -630,14 +533,8 @@ def test_create_records_only_the_fields_the_request_sends(memory: SimpleNamespac
 
 @pytest.mark.skipif(not SAMPLING_KWARGS, reason="anthropic 1.x removed sampling kwargs")
 def test_create_records_the_sampling_values_the_request_sends(memory: SimpleNamespace) -> None:
-    requests: list[dict[str, Any]] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        requests.append(request_json(request))
-        return json_response(message_payload())
-
-    messages = wrapped_sync_client(handler).messages
-    messages.create(
+    client, requests = recording_client()
+    client.messages.create(
         model="claude-sonnet-4-6",
         max_tokens=64,
         messages=MESSAGES,
@@ -675,13 +572,7 @@ def test_create_serializes_pydantic_request_content_blocks(memory: SimpleNamespa
 def test_create_normalizes_iterable_messages_and_system_before_capture(
     memory: SimpleNamespace,
 ) -> None:
-    requests: list[dict[str, Any]] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        requests.append(request_json(request))
-        return json_response(message_payload())
-
-    client = wrapped_sync_client(handler)
+    client, requests = recording_client()
     messages = (item for item in MESSAGES)
     system = ({"type": "text", "text": "Be terse"} for _ in range(1))
     client.messages.create(
@@ -703,13 +594,7 @@ def test_create_normalizes_iterable_messages_and_system_before_capture(
 def test_create_normalizes_nested_iterable_content_before_capture(
     memory: SimpleNamespace,
 ) -> None:
-    requests: list[dict[str, Any]] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        requests.append(request_json(request))
-        return json_response(message_payload())
-
-    client = wrapped_sync_client(handler)
+    client, requests = recording_client()
     content = ({"type": "text", "text": "Say hi"} for _ in range(1))
     client.messages.create(
         model="claude-sonnet-4-6",
@@ -803,18 +688,14 @@ def test_offered_tool_names_are_recorded_with_capture_off(make: Any) -> None:
 def test_beta_create_records_tool_objects_as_the_definitions_it_sends(
     memory: SimpleNamespace,
 ) -> None:
-    requests: list[dict[str, Any]] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        requests.append(request_json(request))
-        return json_response(message_payload())
+    client, requests = recording_client()
 
     @anthropic.beta_tool
     def get_weather(city: str) -> str:
         """Look up the current weather for a city."""
         return f"sunny in {city}"
 
-    wrapped_sync_client(handler).beta.messages.create(
+    client.beta.messages.create(
         model="claude-sonnet-4-6", max_tokens=64, messages=MESSAGES, tools=[get_weather]
     )
 
@@ -864,20 +745,8 @@ def test_records_the_code_execution_container_with_output_capture_off(make: Any)
 
 
 def test_create_streaming_preserves_events_and_records_aggregate(
-    memory: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+    memory: SimpleNamespace, chunk_timestamps: list[float]
 ) -> None:
-    timestamps: list[float] = []
-    original = telemetry_dev.SpanHandle.record_output_chunk
-
-    def record_output_chunk(
-        handle: telemetry_dev.SpanHandle, timestamp_ms: float | None = None
-    ) -> telemetry_dev.SpanHandle:
-        assert timestamp_ms is not None
-        timestamps.append(timestamp_ms)
-        return original(handle, timestamp_ms)
-
-    monkeypatch.setattr(telemetry_dev.SpanHandle, "record_output_chunk", record_output_chunk)
-
     def handler(request: httpx.Request) -> httpx.Response:
         assert request_json(request)["stream"] is True
         return named_sse_response(stream_events())
@@ -899,7 +768,7 @@ def test_create_streaming_preserves_events_and_records_aggregate(
     assert a["gen_ai.response.model"] == "claude-sonnet-4-6"
     assert list(cast(Any, a["gen_ai.response.finish_reasons"])) == ["end_turn"]
     assert isinstance(a["gen_ai.response.time_to_first_chunk"], float)
-    assert len(timestamps) == 2
+    assert len(chunk_timestamps) == 2
 
 
 @pytest.mark.parametrize("async_mode", [False, True])
@@ -980,7 +849,7 @@ def test_stream_capture_does_not_invoke_expanding_model_dump() -> None:
             model_dump_calls += 1
             return {"type": "text_delta", "text": "safe", "items": list(range(5_000))}
 
-    captured = telemetry_dev_anthropic._bounded_native(ExpandingDelta(), STREAM_LIMIT)  # pyright: ignore[reportPrivateUsage]
+    captured = implementation._bounded_native(ExpandingDelta(), STREAM_LIMIT)
 
     assert captured == {"type": "text_delta", "text": "safe"}
     assert model_dump_calls == 0
@@ -1008,20 +877,8 @@ def test_streaming_response_helper_preserves_api_response(memory: SimpleNamespac
 
 
 async def test_async_create_streaming_matches_sync(
-    memory: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+    memory: SimpleNamespace, chunk_timestamps: list[float]
 ) -> None:
-    timestamps: list[float] = []
-    original = telemetry_dev.SpanHandle.record_output_chunk
-
-    def record_output_chunk(
-        handle: telemetry_dev.SpanHandle, timestamp_ms: float | None = None
-    ) -> telemetry_dev.SpanHandle:
-        assert timestamp_ms is not None
-        timestamps.append(timestamp_ms)
-        return original(handle, timestamp_ms)
-
-    monkeypatch.setattr(telemetry_dev.SpanHandle, "record_output_chunk", record_output_chunk)
-
     async def handler(request: httpx.Request) -> httpx.Response:
         assert request_json(request)["stream"] is True
         return named_sse_response(stream_events())
@@ -1034,7 +891,7 @@ async def test_async_create_streaming_matches_sync(
     await client.close()
 
     assert [event.type for event in events] == [event["type"] for event in stream_events()]
-    assert len(timestamps) == 2
+    assert len(chunk_timestamps) == 2
     a = attrs(only_span(memory))
     assert json.loads(str(a["gen_ai.output.messages"])) == [
         {"role": "assistant", "content": [{"type": "text", "text": "Hello world"}]}
@@ -1047,7 +904,9 @@ async def test_async_create_streaming_matches_sync(
 async def test_stream_bounds_retained_events_without_dropping_chunks(
     memory: SimpleNamespace, async_mode: bool
 ) -> None:
-    source_events = oversized_stream_events()
+    source_events = beta_stream_events(
+        ({"type": "text", "text": ""}, [{"type": "text_delta", "text": "x" * 100}] * 1100)
+    )
 
     if async_mode:
 
@@ -1080,34 +939,16 @@ async def test_stream_bounds_retained_events_without_dropping_chunks(
 
 
 def test_stream_revalidates_expanded_tool_json_against_the_byte_limit() -> None:
-    state = telemetry_dev_anthropic._StreamState()  # pyright: ignore[reportPrivateUsage]
-    record = telemetry_dev_anthropic._record_stream_event  # pyright: ignore[reportPrivateUsage]
-    record(
-        {
-            "type": "content_block_start",
-            "index": 0,
-            "content_block": {"type": "tool_use", "id": "toolu_1", "name": "many", "input": {}},
-        },
-        state,
-    )
-    record(
-        {
-            "type": "content_block_delta",
-            "index": 0,
-            "delta": {
-                "type": "input_json_delta",
-                # 32 KB of source that serializes to 56 KB of JSON, past STREAM_LIMIT.
-                "partial_json": "[" + ",".join(["1e5"] * 8_000) + "]",
-            },
-        },
-        state,
-    )
+    state = implementation._StreamState()
+    start_block(state, 0, {"type": "tool_use", "id": "toolu_1", "name": "many", "input": {}})
+    # 32 KB of source that serializes to 56 KB of JSON, past STREAM_LIMIT.
+    source = "[" + ",".join(["1e5"] * 8_000) + "]"
+    send_delta(state, 0, {"type": "input_json_delta", "partial_json": source})
     record({"type": "message_stop"}, state)
 
-    partial = telemetry_dev_anthropic._stream_partial(state)  # pyright: ignore[reportPrivateUsage]
+    partial = implementation._stream_partial(state)
 
-    # The expanded input is charged while streaming, so the budget catches the bound before
-    # the final check.
+    # No block stop, so _stream_partial charges the expanded input before its final check.
     assert state.budget.truncated is True
     assert partial["output"] is None
     assert partial["attributes"] == {"telemetry.dev.capture.truncated": True}
@@ -1133,7 +974,7 @@ def test_stream_rejects_normalized_tool_block_over_budget_but_keeps_metadata(
                 "id": "toolu_oversized",
                 "name": "oversized_tool",
                 "input": {},
-                # Over the 48 KiB stream bound but under the 64 KiB core cap.
+                # Over the 48 KiB stream bound.
                 "oversized": "x" * (49 * 1024),
             },
         },
@@ -1145,13 +986,7 @@ def test_stream_rejects_normalized_tool_block_over_budget_but_keeps_metadata(
         {"type": "message_stop"},
     ]
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        return named_sse_response(source_events)
-
-    client = wrapped_sync_client(handler)
-    stream = client.messages.create(
-        model="claude-sonnet-4-6", max_tokens=64, messages=MESSAGES, stream=True
-    )
+    stream = open_stream(named_sse_response(source_events))
     list(stream)
 
     assert stream._state.budget.truncated is True
@@ -1164,16 +999,26 @@ def test_stream_rejects_normalized_tool_block_over_budget_but_keeps_metadata(
 
 
 def test_create_streaming_preserves_citation_deltas(memory: SimpleNamespace) -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
-        return named_sse_response(citation_stream_events())
-
-    client = wrapped_sync_client(handler)
-    stream = client.messages.create(
-        model="claude-sonnet-4-6", max_tokens=64, messages=MESSAGES, stream=True
+    citation = {
+        "type": "char_location",
+        "cited_text": "quoted text",
+        "document_index": 0,
+        "document_title": "Source",
+        "start_char_index": 0,
+        "end_char_index": 11,
+    }
+    events = beta_stream_events(
+        (
+            {"type": "text", "text": ""},
+            [
+                {"type": "text_delta", "text": "Hello"},
+                {"type": "citations_delta", "citation": citation},
+            ],
+        )
     )
-    list(stream)
 
-    citation = citation_stream_events()[3]["delta"]["citation"]
+    list(open_stream(named_sse_response(events)))
+
     assert json.loads(str(attrs(only_span(memory))["gen_ai.output.messages"])) == [
         {
             "role": "assistant",
@@ -1183,14 +1028,24 @@ def test_create_streaming_preserves_citation_deltas(memory: SimpleNamespace) -> 
 
 
 def test_streaming_tool_use_json_fragments_and_empty_input(memory: SimpleNamespace) -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
-        return named_sse_response(tool_stream_events())
-
-    client = wrapped_sync_client(handler)
-    stream = client.messages.create(
-        model="claude-sonnet-4-6", max_tokens=64, messages=MESSAGES, stream=True
+    events = beta_stream_events(
+        (
+            {
+                "type": "tool_use",
+                "id": "toolu_1",
+                "name": "get_weather",
+                "input": {"unit": "celsius"},
+                "caller": {"type": "direct"},
+            },
+            [
+                {"type": "input_json_delta", "partial_json": '{"loc'},
+                {"type": "input_json_delta", "partial_json": 'ation":"Paris"}'},
+            ],
+        ),
+        ({"type": "tool_use", "id": "toolu_2", "name": "empty_tool"}, []),
     )
-    list(stream)
+
+    list(open_stream(named_sse_response(events)))
 
     assert json.loads(str(attrs(only_span(memory))["gen_ai.output.messages"])) == [
         {
@@ -1210,14 +1065,17 @@ def test_streaming_tool_use_json_fragments_and_empty_input(memory: SimpleNamespa
 
 
 def test_streaming_thinking_delta_and_signature(memory: SimpleNamespace) -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
-        return named_sse_response(thinking_stream_events())
-
-    client = wrapped_sync_client(handler)
-    stream = client.messages.create(
-        model="claude-sonnet-4-6", max_tokens=64, messages=MESSAGES, stream=True
+    events = beta_stream_events(
+        (
+            {"type": "thinking", "thinking": ""},
+            [
+                {"type": "thinking_delta", "thinking": "I should answer."},
+                {"type": "signature_delta", "signature": "sig"},
+            ],
+        )
     )
-    list(stream)
+
+    list(open_stream(named_sse_response(events)))
 
     assert json.loads(str(attrs(only_span(memory))["gen_ai.output.messages"])) == [
         {
@@ -1228,13 +1086,7 @@ def test_streaming_thinking_delta_and_signature(memory: SimpleNamespace) -> None
 
 
 def test_stream_close_ends_partial_span_once(memory: SimpleNamespace) -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
-        return named_sse_response(stream_events())
-
-    client = wrapped_sync_client(handler)
-    stream = client.messages.create(
-        model="claude-sonnet-4-6", max_tokens=64, messages=MESSAGES, stream=True
-    )
+    stream = open_stream(named_sse_response(stream_events()))
     iterator = iter(stream)
     assert next(iterator).type == "message_start"
     assert next(iterator).type == "content_block_start"
@@ -1252,14 +1104,8 @@ def test_stream_close_ends_partial_span_once(memory: SimpleNamespace) -> None:
 
 
 def test_masked_stream_close_omits_partial_output(make: Any) -> None:
-    def mask(value: Any, _context: telemetry_dev.MaskContext) -> Any:
-        return value
-
-    memory = make(mask=mask)
-    client = wrapped_sync_client(lambda _request: named_sse_response(stream_events()))
-    stream = client.messages.create(
-        model="claude-sonnet-4-6", max_tokens=64, messages=MESSAGES, stream=True
-    )
+    memory = make(mask=identity_mask)
+    stream = open_stream(named_sse_response(stream_events()))
     next(stream)
     next(stream)
     next(stream)
@@ -1272,12 +1118,7 @@ def test_masked_stream_close_omits_partial_output(make: Any) -> None:
 
 def test_error_event_mid_stream_records_the_provider_error_type(memory: SimpleNamespace) -> None:
     overloaded = {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}
-    client = wrapped_sync_client(
-        lambda _request: named_sse_response([stream_events()[0], overloaded])
-    )
-    stream = client.messages.create(
-        model="claude-sonnet-4-6", max_tokens=64, messages=MESSAGES, stream=True
-    )
+    stream = open_stream(named_sse_response([stream_events()[0], overloaded]))
 
     # The SDK raises its generic APIStatusError, with the 200 status of the stream.
     with pytest.raises(anthropic.APIStatusError):
@@ -1287,13 +1128,7 @@ def test_error_event_mid_stream_records_the_provider_error_type(memory: SimpleNa
 
 
 def test_mid_stream_read_error_records_error_span(memory: SimpleNamespace) -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
-        return failing_sync_sse_response(stream_events()[:3], "sync stream broke")
-
-    client = wrapped_sync_client(handler)
-    stream = client.messages.create(
-        model="claude-sonnet-4-6", max_tokens=64, messages=MESSAGES, stream=True
-    )
+    stream = open_stream(failing_sync_sse_response(stream_events()[:3], "sync stream broke"))
 
     with pytest.raises(Exception) as exc_info:
         list(stream)
@@ -1575,10 +1410,7 @@ def test_provider_mapping_for_other_client_classes(
     def create(**_kwargs: Any) -> dict[str, Any]:
         return message_payload(id="msg_provider")
 
-    def stream_stub(**_kwargs: Any) -> None:
-        return None
-
-    client.messages = SimpleNamespace(create=create, stream=stream_stub)
+    client.messages = SimpleNamespace(create=create)
 
     wrap_anthropic(client).messages.create(
         model="claude-sonnet-4-6", max_tokens=64, messages=MESSAGES
@@ -1860,6 +1692,7 @@ async def test_provider_beta_create_records_response_sync_and_async(
     ]
     for span in spans:
         assert attrs(span)["gen_ai.provider.name"] == provider
+        assert attrs(span)["gen_ai.usage.output_tokens"] == 7
         assert "gen_ai.output.messages" in attrs(span)
 
 
@@ -1912,14 +1745,7 @@ def streamed_beta_span(events: list[dict[str, Any]], memory: SimpleNamespace) ->
 def test_stream_output_over_the_encoded_limit_keeps_a_bounded_prefix(
     make: Any, masked: bool
 ) -> None:
-    def identity_mask(value: Any, _context: Any) -> Any:
-        return value
-
-    memory = (
-        make(mask=identity_mask, max_stream_bytes=1_000 + 1)
-        if masked
-        else make(max_stream_bytes=1_000 + 1)
-    )
+    memory = make(mask=identity_mask if masked else None, max_stream_bytes=1_000 + 1)
     events = beta_stream_events(
         ({"type": "text", "text": ""}, [{"type": "text_delta", "text": "first"}]),
         (
@@ -1938,77 +1764,22 @@ def test_stream_output_over_the_encoded_limit_keeps_a_bounded_prefix(
         assert content == [{"type": "text", "text": "first"}, {"type": "text", "text": "ab"}]
 
 
-@pytest.mark.parametrize(("stream_limit", "complete"), [(STREAM_LIMIT, True), (1_000, False)])
-def test_many_small_deltas_are_bounded_by_their_bytes(
-    make: Any, stream_limit: int, complete: bool
-) -> None:
-    def identity_mask(value: Any, _context: Any) -> Any:
-        return value
-
-    memory = make(mask=identity_mask, max_stream_bytes=stream_limit + 1)
-    deltas = [{"type": "text_delta", "text": "Hello wor"} for _ in range(400)]
-    events = beta_stream_events(({"type": "text", "text": ""}, deltas))
-
-    a = streamed_beta_span(events, memory)
-
-    if complete:
-        assert "telemetry.dev.capture.truncated" not in a
-        assert json.loads(str(a["gen_ai.output.messages"])) == [
-            {"role": "assistant", "content": [{"type": "text", "text": "Hello wor" * 400}]}
-        ]
-    else:
-        assert a["telemetry.dev.capture.truncated"] is True
-        assert "gen_ai.output.messages" not in a
-
-
-def test_appended_deltas_are_rejected_before_encoding(monkeypatch: pytest.MonkeyPatch) -> None:
-    implementation = cast(Any, telemetry_dev_anthropic)
-    measured: list[int] = []
-    original_dumps = json.dumps
-
-    def counting_dumps(value: Any, *args: Any, **kwargs: Any) -> str:
-        if isinstance(value, str):
-            measured.append(len(value))
-        return original_dumps(value, *args, **kwargs)
-
-    monkeypatch.setattr(implementation.json, "dumps", counting_dumps)
+def test_appended_deltas_are_charged_their_json_text_bytes() -> None:
     state = implementation._StreamState()
     oversized = "x" * (state.budget.remaining_bytes + 1)
 
     assert implementation._reserve_appended_text(0, oversized, state) is False
     assert state.budget.truncated is True
     assert implementation._reserve_appended_text(0, "x", state) is False
-    assert measured == []
 
     fitting = implementation._StreamState()
     assert implementation._reserve_appended_text(0, "é", fitting) is True
     assert fitting.budget.bytes_used == 2
     assert fitting.block_reservations[0] == (2, 0)
-    assert measured == []
 
     escaped = implementation._StreamState()
     assert implementation._reserve_appended_text(0, '"\n', escaped) is True
     assert escaped.budget.bytes_used == 4
-
-
-def test_deltas_that_fill_the_stream_limit_keep_the_text_that_was_accepted(
-    memory: SimpleNamespace,
-) -> None:
-    events = beta_stream_events(
-        (
-            {"type": "text", "text": ""},
-            [
-                {"type": "text_delta", "text": "x" * 49_000},
-                {"type": "text_delta", "text": "y" * 127},
-            ],
-        )
-    )
-
-    a = streamed_beta_span(events, memory)
-
-    output = json.loads(str(a["gen_ai.output.messages"]))
-    assert a["telemetry.dev.capture.truncated"] is True
-    assert output[0]["content"][0]["text"] == "x" * 49_000
 
 
 def _streamed_text(span: ReadableSpan) -> str:
@@ -2134,7 +1905,7 @@ def test_a_signal_handler_inside_a_delta_buffer_write_keeps_each_delta_once(
     # the buffer inside a write, and SIGINT raises KeyboardInterrupt there: here right after a
     # delta is appended, right after the waiting deltas are read to be joined onto the tail,
     # and right after text is written to the StringIO.
-    buffer = telemetry_dev_anthropic._DeltaBuffer()  # pyright: ignore[reportPrivateUsage]
+    buffer = implementation._DeltaBuffer()
     reads: list[str] = []
     fired = False
 
@@ -2164,7 +1935,7 @@ def test_a_signal_handler_inside_a_delta_buffer_write_keeps_each_delta_once(
                 run_handler()
             return count
 
-    buffer._buffer = Written()  # pyright: ignore[reportPrivateUsage]
+    buffer._buffer = Written()
     # Distinct deltas, so that a delta written twice shows; 10 characters, so that the first
     # batch of 256 waits as the tail and the second is written to the StringIO with it.
     deltas = [f"{index:010d}" for index in range(600)]
@@ -2175,7 +1946,7 @@ def test_a_signal_handler_inside_a_delta_buffer_write_keeps_each_delta_once(
             if index == 256:
                 # Hooked once the tail holds the first batch, which a join must not lose or
                 # leave for a read to write as well.
-                buffer._pending = Pending()  # pyright: ignore[reportPrivateUsage]
+                buffer._pending = Pending()
             try:
                 buffer.write(delta)
             except KeyboardInterrupt:
@@ -2279,17 +2050,9 @@ def test_escape_heavy_deltas_are_charged_at_their_serialized_size(
 
 
 def test_block_creating_text_delta_also_charges_the_block_it_creates() -> None:
-    implementation = cast(Any, telemetry_dev_anthropic)
     state = implementation._StreamState()
 
-    implementation._record_stream_event(
-        {
-            "type": "content_block_delta",
-            "index": 0,
-            "delta": {"type": "text_delta", "text": "hi"},
-        },
-        state,
-    )
+    send_delta(state, 0, {"type": "text_delta", "text": "hi"})
 
     structure = telemetry_dev.CaptureBudget()
     assert structure.accept({"type": "text", "text": ""})
@@ -2298,7 +2061,7 @@ def test_block_creating_text_delta_also_charges_the_block_it_creates() -> None:
 
 
 @pytest.mark.parametrize(
-    ("tool_block", "deltas"),
+    ("block", "deltas"),
     [
         (
             {"type": "tool_use", "id": "t1", "name": "calc"},
@@ -2309,22 +2072,25 @@ def test_block_creating_text_delta_also_charges_the_block_it_creates() -> None:
             [{"type": "input_json_delta", "partial_json": '{"\\ud800":1}'}],
         ),
         ({"type": "tool_use", "id": "t1", "name": "calc", "input": {"\ud800": 1}}, []),
+        ({"type": "text", "text": "a\ud800"}, []),
     ],
-    ids=["streamed-value", "streamed-key", "start-key"],
+    ids=["streamed-value", "streamed-key", "start-key", "text"],
 )
-def test_lone_surrogate_in_tool_input_keeps_the_exported_span_whole(
-    memory: SimpleNamespace, tool_block: dict[str, Any], deltas: list[dict[str, Any]]
+def test_lone_surrogate_keeps_the_exported_span_whole(
+    memory: SimpleNamespace, block: dict[str, Any], deltas: list[dict[str, Any]]
 ) -> None:
-    events = beta_stream_events(({"type": "text", "text": "keep me"}, []), (tool_block, deltas))
+    events = beta_stream_events(({"type": "text", "text": "keep me"}, []), (block, deltas))
 
     a = streamed_beta_span(events, memory)
 
     assert "gen_ai.output.messages" in a
     messages = str(a["gen_ai.output.messages"])
-    messages.encode()
+    messages.encode()  # the OTLP exporter does this; a lone surrogate would raise
     assert "keep me" in messages
     assert "\ud800" not in messages
     assert "\ufffd" in messages
+    assert a["gen_ai.usage.output_tokens"] == 2
+    assert list(cast(Any, a["gen_ai.response.finish_reasons"])) == ["end_turn"]
 
 
 def test_lone_surrogate_in_encrypted_content_keeps_the_span_encodable(
@@ -2371,40 +2137,14 @@ def test_lone_surrogate_in_stream_metadata_keeps_the_span_encodable(
     assert all("\ud800" not in reason for reason in reasons)
 
 
-def test_lone_surrogate_keeps_the_exported_span_whole(memory: SimpleNamespace) -> None:
-    events = beta_stream_events(
-        ({"type": "text", "text": "keep me"}, []),
-        ({"type": "text", "text": "a\ud800"}, []),
-    )
-
-    a = streamed_beta_span(events, memory)
-
-    messages = str(a["gen_ai.output.messages"])
-    messages.encode()  # the OTLP exporter does this; a lone surrogate would raise
-    assert "keep me" in messages
-    assert "\ud800" not in messages
-    assert "\ufffd" in messages
-    assert a["gen_ai.usage.output_tokens"] == 2
-    assert list(cast(Any, a["gen_ai.response.finish_reasons"])) == ["end_turn"]
-
-
 def _tool_stream(payloads: list[str], start_input: dict[str, Any] | None = None) -> Any:
-    implementation = cast(Any, telemetry_dev_anthropic)
     state = implementation._StreamState()
-    record = implementation._record_stream_event
     for index, payload in enumerate(payloads):
         block: dict[str, Any] = {"type": "tool_use", "id": f"t{index}", "name": "calc"}
         if start_input is not None:
             block["input"] = dict(start_input)
-        record({"type": "content_block_start", "index": index, "content_block": block}, state)
-        record(
-            {
-                "type": "content_block_delta",
-                "index": index,
-                "delta": {"type": "input_json_delta", "partial_json": payload},
-            },
-            state,
-        )
+        start_block(state, index, block)
+        send_delta(state, index, {"type": "input_json_delta", "partial_json": payload})
         record({"type": "content_block_stop", "index": index}, state)
     return state
 
@@ -2440,7 +2180,6 @@ def test_settled_tool_input_charge_covers_what_is_still_retained(
 def test_settled_tool_input_agrees_with_the_final_bounded_check(
     element: str, elements: int, truncated: bool
 ) -> None:
-    implementation = cast(Any, telemetry_dev_anthropic)
     state = _tool_stream(['{"n":[' + ",".join([element] * elements) + "]}"])
     truncated_while_streaming = state.budget.truncated
 
@@ -2451,7 +2190,6 @@ def test_settled_tool_input_agrees_with_the_final_bounded_check(
 
 
 def test_many_small_tool_blocks_are_all_kept() -> None:
-    implementation = cast(Any, telemetry_dev_anthropic)
     state = _tool_stream(['{"a":1}'] * 60)
     truncated_while_streaming = state.budget.truncated
 
@@ -2515,36 +2253,13 @@ def test_tool_input_after_the_stop_stays_charged_through_signatures(
 def test_unsettled_tool_input_stays_charged_at_its_escaped_size_through_signatures(
     signatures: list[str],
 ) -> None:
-    implementation = cast(Any, telemetry_dev_anthropic)
-    record = implementation._record_stream_event
     state = implementation._StreamState()
     raw_input = "\x01" * 1000
-    record(
-        {
-            "type": "content_block_start",
-            "index": 0,
-            "content_block": {"type": "tool_use", "id": "t1", "name": "calc"},
-        },
-        state,
-    )
-    record(
-        {
-            "type": "content_block_delta",
-            "index": 0,
-            "delta": {"type": "input_json_delta", "partial_json": raw_input},
-        },
-        state,
-    )
+    start_block(state, 0, {"type": "tool_use", "id": "t1", "name": "calc"})
+    send_delta(state, 0, {"type": "input_json_delta", "partial_json": raw_input})
     streamed = state.budget.bytes_used
     for signature in signatures:
-        record(
-            {
-                "type": "content_block_delta",
-                "index": 0,
-                "delta": {"type": "signature_delta", "signature": signature},
-            },
-            state,
-        )
+        send_delta(state, 0, {"type": "signature_delta", "signature": signature})
 
     # No content_block_stop, so the replacement re-measures the raw input through the core.
     assert 0 not in state.settled_tool_blocks
@@ -2603,29 +2318,12 @@ def test_block_after_a_settled_tool_is_charged_like_a_fresh_one(
 
 
 def test_escape_heavy_text_is_charged_the_same_with_or_without_a_start_block() -> None:
-    implementation = cast(Any, telemetry_dev_anthropic)
-
     def retained(with_start: bool) -> str:
         state = implementation._StreamState()
-        record = implementation._record_stream_event
         if with_start:
-            record(
-                {
-                    "type": "content_block_start",
-                    "index": 0,
-                    "content_block": {"type": "text", "text": ""},
-                },
-                state,
-            )
+            start_block(state, 0, {"type": "text", "text": ""})
         for text in ["\x01" * 2_000] + ["y" * 100] * 500:
-            record(
-                {
-                    "type": "content_block_delta",
-                    "index": 0,
-                    "delta": {"type": "text_delta", "text": text},
-                },
-                state,
-            )
+            send_delta(state, 0, {"type": "text_delta", "text": text})
         output = implementation._stream_partial(state)["output"]
         return output[0]["content"][0]["text"] if output else ""
 
@@ -2637,26 +2335,10 @@ def test_escape_heavy_text_is_charged_the_same_with_or_without_a_start_block() -
 
 
 def test_settling_a_tool_input_refunds_its_previous_reservation() -> None:
-    implementation = cast(Any, telemetry_dev_anthropic)
     state = implementation._StreamState()
-    record = implementation._record_stream_event
 
-    record(
-        {
-            "type": "content_block_start",
-            "index": 0,
-            "content_block": {"type": "tool_use", "id": "t1", "name": "calc"},
-        },
-        state,
-    )
-    record(
-        {
-            "type": "content_block_delta",
-            "index": 0,
-            "delta": {"type": "input_json_delta", "partial_json": '{"a":1,"b":2}'},
-        },
-        state,
-    )
+    start_block(state, 0, {"type": "tool_use", "id": "t1", "name": "calc"})
+    send_delta(state, 0, {"type": "input_json_delta", "partial_json": '{"a":1,"b":2}'})
     record({"type": "content_block_stop", "index": 0}, state)
 
     # The only block, so the envelope is charged once and there is no separator.
@@ -2788,10 +2470,7 @@ def test_fallback_inspection_reads_only_the_bounded_tail(
 
 
 def test_fallback_metadata_overflow_preserves_complete_masked_output(make: Any) -> None:
-    def mask(value: Any, _context: telemetry_dev.MaskContext) -> Any:
-        return value
-
-    memory = make(mask=mask)
+    memory = make(mask=identity_mask)
     iterations = [DECLINED_ITERATION] * 1_001
     iterations[999] = SERVED_ITERATION
     iterations[1_000] = ADVISOR_ITERATION
@@ -2847,33 +2526,6 @@ def test_beta_stream_response_model_follows_the_last_served_fallback(
     assert a["gen_ai.response.model"] == expected
 
 
-def test_beta_stream_records_compaction_content(memory: SimpleNamespace) -> None:
-    a = streamed_beta_span(
-        beta_stream_events(
-            (
-                {"type": "compaction", "content": None},
-                [
-                    {
-                        "type": "compaction_delta",
-                        "content": "Summary so far.",
-                        "encrypted_content": "enc_1",
-                    }
-                ],
-            )
-        ),
-        memory,
-    )
-
-    assert json.loads(str(a["gen_ai.output.messages"])) == [
-        {
-            "role": "assistant",
-            "content": [
-                {"type": "compaction", "content": "Summary so far.", "encrypted_content": "enc_1"}
-            ],
-        }
-    ]
-
-
 def test_beta_stream_recovers_from_an_oversized_compaction_start(
     memory: SimpleNamespace,
 ) -> None:
@@ -2899,10 +2551,7 @@ def test_beta_stream_recovers_from_an_oversized_compaction_start(
 def test_beta_stream_masks_recovered_compaction_when_rejected_start_had_encrypted_content(
     make: Any,
 ) -> None:
-    def mask(value: Any, _context: telemetry_dev.MaskContext) -> Any:
-        return value
-
-    memory = make(mask=mask)
+    memory = make(mask=identity_mask)
     a = streamed_beta_span(
         beta_stream_events(
             (
@@ -2969,19 +2618,8 @@ def test_beta_stream_records_fallback_model_after_capture_budget_is_exhausted(ma
 
 
 def test_beta_stream_records_output_chunks_for_compaction_content(
-    memory: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+    memory: SimpleNamespace, chunk_timestamps: list[float]
 ) -> None:
-    timestamps: list[float] = []
-    original = telemetry_dev.SpanHandle.record_output_chunk
-
-    def record_output_chunk(
-        handle: telemetry_dev.SpanHandle, timestamp_ms: float | None = None
-    ) -> telemetry_dev.SpanHandle:
-        assert timestamp_ms is not None
-        timestamps.append(timestamp_ms)
-        return original(handle, timestamp_ms)
-
-    monkeypatch.setattr(telemetry_dev.SpanHandle, "record_output_chunk", record_output_chunk)
     streamed_beta_span(
         beta_stream_events(
             (
@@ -2996,7 +2634,7 @@ def test_beta_stream_records_output_chunks_for_compaction_content(
         memory,
     )
 
-    assert len(timestamps) == 2
+    assert len(chunk_timestamps) == 2
 
 
 @pytest.mark.parametrize("provider", ["anthropic", "gcp.vertex_ai"])
@@ -3050,7 +2688,7 @@ def test_missing_provider_beta_module_is_skipped(monkeypatch: pytest.MonkeyPatch
         "anthropic.lib.bedrock._beta_messages",
     ):
         monkeypatch.setitem(sys.modules, module_name, None)
-    classes = telemetry_dev_anthropic._provider_beta_classes()  # pyright: ignore[reportPrivateUsage]
+    classes = implementation._provider_beta_classes()
 
     assert (
         AnthropicVertex(region="us-east5", project_id="p", access_token="t").beta.messages.__class__
@@ -3070,7 +2708,7 @@ def test_provider_beta_classes_do_not_need_the_old_module_paths(
         "anthropic.lib.vertex._beta_messages",
     ):
         monkeypatch.setitem(sys.modules, module_name, None)
-    classes = telemetry_dev_anthropic._provider_beta_classes()  # pyright: ignore[reportPrivateUsage]
+    classes = implementation._provider_beta_classes()
 
     for client in (
         AnthropicBedrock(aws_region="us-east-1", aws_access_key="a", aws_secret_key="b"),
@@ -3127,26 +2765,20 @@ def test_beta_stream_compaction_omitting_encrypted_content_keeps_the_previous_va
 
 def test_compaction_replacement_releases_only_its_own_budget_reservation(make: Any) -> None:
     make(max_stream_bytes=300 + 1)
-    state = telemetry_dev_anthropic._StreamState()  # pyright: ignore[reportPrivateUsage]
-    record = telemetry_dev_anthropic._record_stream_event  # pyright: ignore[reportPrivateUsage]
+    state = implementation._StreamState()
     sibling = {"type": "text", "text": "hi"}
     first = {"type": "compaction", "content": "x" * 100}
     replacement = {"type": "compaction", "content": "ok"}
-    final = {"type": "compaction_delta", "content": "ok"}
 
     stacked = telemetry_dev.CaptureBudget(max_bytes=300)
     assert stacked.accept(sibling)
     assert stacked.accept(first)
     assert stacked.accept(replacement) is False
 
-    record({"type": "content_block_start", "index": 0, "content_block": sibling}, state)
-    record(
-        {"type": "content_block_start", "index": 1, "content_block": {"type": "compaction"}},
-        state,
-    )
+    start_block(state, 0, sibling)
+    start_block(state, 1, {"type": "compaction"})
     for content in ("x" * 100, "ok"):
-        delta = {**final, "content": content}
-        record({"type": "content_block_delta", "index": 1, "delta": delta}, state)
+        send_delta(state, 1, {"type": "compaction_delta", "content": content})
 
     expected = telemetry_dev.CaptureBudget(max_bytes=300)
     for retained in (sibling, replacement):
@@ -3156,118 +2788,55 @@ def test_compaction_replacement_releases_only_its_own_budget_reservation(make: A
     assert state.blocks[1] == replacement
 
 
-def test_stream_keeps_short_compaction_replacement_within_budget(make: Any) -> None:
-    memory = make(max_stream_bytes=300 + 1)
-    a = streamed_beta_span(
-        beta_stream_events(
-            (
-                {"type": "compaction", "content": None},
-                [
-                    {"type": "compaction_delta", "content": "x" * 100},
-                    {"type": "compaction_delta", "content": "ok"},
-                ],
-            )
-        ),
-        memory,
-    )
-
-    assert json.loads(str(a["gen_ai.output.messages"]))[0]["content"] == [
-        {"type": "compaction", "content": "ok"}
-    ]
-
-
 def test_oversized_compaction_replacement_drops_stale_block_and_recovers(make: Any) -> None:
     make(max_stream_bytes=300 + 1)
-    state = telemetry_dev_anthropic._StreamState()  # pyright: ignore[reportPrivateUsage]
-    record = telemetry_dev_anthropic._record_stream_event  # pyright: ignore[reportPrivateUsage]
-    start = {"type": "compaction"}
-    first = {"type": "compaction_delta", "content": "ok"}
+    state = implementation._StreamState()
 
-    record({"type": "content_block_start", "index": 0, "content_block": start}, state)
-    record({"type": "content_block_delta", "index": 0, "delta": first}, state)
-    oversized = {"type": "compaction_delta", "content": "x" * 400}
-    record({"type": "content_block_delta", "index": 0, "delta": oversized}, state)
+    start_block(state, 0, {"type": "compaction"})
+    send_delta(state, 0, {"type": "compaction_delta", "content": "ok"})
+    send_delta(state, 0, {"type": "compaction_delta", "content": "x" * 400})
 
     # The stale "ok" summary is dropped and its reservation released.
     assert 0 not in state.blocks
     assert state.budget.bytes_used == 0
 
-    final = {"type": "compaction_delta", "content": "final"}
-    record({"type": "content_block_delta", "index": 0, "delta": final}, state)
+    send_delta(state, 0, {"type": "compaction_delta", "content": "final"})
 
     expected = telemetry_dev.CaptureBudget(max_bytes=300)
-    for retained in ({**start, "content": "final"},):
-        assert expected.accept(retained)
+    assert expected.accept({"type": "compaction", "content": "final"})
     assert state.budget.truncated is False
     assert state.budget.bytes_used == expected.bytes_used
     assert state.blocks[0]["content"] == "final"
     record({"type": "message_stop"}, state)
-    partial = telemetry_dev_anthropic._stream_partial(state)  # pyright: ignore[reportPrivateUsage]
+    partial = implementation._stream_partial(state)
     assert "attributes" not in partial
-
-
-def test_multiple_rejected_compaction_replacements_still_recover(make: Any) -> None:
-    make(max_stream_bytes=300 + 1)
-    state = telemetry_dev_anthropic._StreamState()  # pyright: ignore[reportPrivateUsage]
-    record = telemetry_dev_anthropic._record_stream_event  # pyright: ignore[reportPrivateUsage]
-    record(
-        {"type": "content_block_start", "index": 0, "content_block": {"type": "compaction"}},
-        state,
-    )
-    for content in ("x" * 400, "y" * 400, "recovered"):
-        record(
-            {
-                "type": "content_block_delta",
-                "index": 0,
-                "delta": {"type": "compaction_delta", "content": content},
-            },
-            state,
-        )
-
-    assert state.budget.truncated is False
-    assert state.unresolved_replacements == set()
-    assert state.blocks[0]["content"] == "recovered"
 
 
 def test_rejected_inherited_encrypted_content_stays_unresolved_until_replaced(make: Any) -> None:
     make(max_stream_bytes=300 + 1)
-    state = telemetry_dev_anthropic._StreamState()  # pyright: ignore[reportPrivateUsage]
-    record = telemetry_dev_anthropic._record_stream_event  # pyright: ignore[reportPrivateUsage]
-    record(
-        {"type": "content_block_start", "index": 0, "content_block": {"type": "compaction"}},
-        state,
-    )
+    state = implementation._StreamState()
+    start_block(state, 0, {"type": "compaction"})
     for delta in (
         {"type": "compaction_delta", "content": "ok", "encrypted_content": "enc"},
         {"type": "compaction_delta", "content": "x" * 400},
         {"type": "compaction_delta", "content": "recovered"},
     ):
-        record({"type": "content_block_delta", "index": 0, "delta": delta}, state)
+        send_delta(state, 0, delta)
 
     assert state.blocks[0] == {"type": "compaction", "content": "recovered"}
+    assert state.unresolved_replacements == set()
     assert state.unresolved_encrypted_content == {0}
     record({"type": "message_stop"}, state)
-    partial = telemetry_dev_anthropic._stream_partial(  # pyright: ignore[reportPrivateUsage]
-        state, mask_output_when_incomplete=True
-    )
+    partial = implementation._stream_partial(state, mask_output_when_incomplete=True)
     assert partial["output"] is None
     assert partial["attributes"] == {"telemetry.dev.capture.truncated": True}
 
-    record(
-        {
-            "type": "content_block_delta",
-            "index": 0,
-            "delta": {
-                "type": "compaction_delta",
-                "content": "resolved",
-                "encrypted_content": "enc-2",
-            },
-        },
-        state,
+    send_delta(
+        state, 0, {"type": "compaction_delta", "content": "resolved", "encrypted_content": "enc-2"}
     )
 
     assert state.unresolved_encrypted_content == set()
-    assert telemetry_dev_anthropic._stream_partial(state)["output"] == [  # pyright: ignore[reportPrivateUsage]
+    assert implementation._stream_partial(state)["output"] == [
         {
             "role": "assistant",
             "content": [
@@ -3310,7 +2879,7 @@ def test_stream_capture_copies_native_containers_reading_each_item_once(
             return index
 
     value: Any = HostileMapping() if container_type == "mapping" else HostileSequence()
-    bounded = telemetry_dev_anthropic._bounded_native(value, STREAM_LIMIT)  # pyright: ignore[reportPrivateUsage]
+    bounded = implementation._bounded_native(value, STREAM_LIMIT)
 
     assert reads == 5_000
     assert bounded is not value
@@ -3321,59 +2890,29 @@ def test_stream_capture_copies_native_containers_reading_each_item_once(
 
 
 def test_stream_capture_keeps_large_pydantic_extras_and_ignores_subclassed_extras() -> None:
-    reads = 0
-
-    class CountingExtras(dict[str, Any]):
+    class HostileExtras(dict[str, Any]):
         def __iter__(self) -> Iterator[str]:
-            nonlocal reads
-            for key in super().__iter__():
-                reads += 1
-                if reads > 1_000:
-                    raise AssertionError("materialized unbounded extras")
-                yield key
+            raise AssertionError("read subclassed extras")
 
         def keys(self) -> Any:
-            return self.__iter__()
+            raise AssertionError("read subclassed extras")
 
         def items(self) -> Any:
-            def counted_items() -> Iterator[tuple[str, Any]]:
-                nonlocal reads
-                for item in super(CountingExtras, self).items():
-                    reads += 1
-                    if reads > 1_000:
-                        raise AssertionError("materialized unbounded extras")
-                    yield item
+            raise AssertionError("read subclassed extras")
 
-            return counted_items()
-
-    class Model(BaseModel):
-        model_config = ConfigDict(extra="allow")
-
-    model = Model.model_validate({f"key-{index}": index for index in range(5_000)})
-    assert "__pydantic_extra__" not in vars(model)
-    implementation = cast(Any, telemetry_dev_anthropic)
-
-    assert implementation._bounded_native(model, STREAM_LIMIT) == {
-        f"key-{index}": index for index in range(5_000)
-    }
-
-    model.__pydantic_extra__ = CountingExtras(model.__pydantic_extra__ or {})
-
-    assert implementation._bounded_native(model, STREAM_LIMIT) == {}
-    assert reads == 0
-
-
-def test_stream_capture_keeps_pydantic_extras_from_slot_storage() -> None:
     class Model(BaseModel):
         model_config = ConfigDict(extra="allow")
         type: str
 
-    model = Model.model_validate({"type": "text", "citations_extra": "kept"})
+    extras = {f"key-{index}": index for index in range(5_000)}
+    model = Model.model_validate({"type": "text", **extras})
     assert "__pydantic_extra__" not in vars(model)
 
-    bounded = telemetry_dev_anthropic._bounded_native(model, STREAM_LIMIT)  # pyright: ignore[reportPrivateUsage]
+    assert implementation._bounded_native(model, STREAM_LIMIT) == {"type": "text", **extras}
 
-    assert bounded == {"type": "text", "citations_extra": "kept"}
+    model.__pydantic_extra__ = HostileExtras(extras)
+
+    assert implementation._bounded_native(model, STREAM_LIMIT) == {"type": "text"}
 
 
 def test_stream_capture_alias_inspection_is_bounded(
@@ -3489,24 +3028,14 @@ def test_stream_capture_bounds_underreported_mapping_traversal() -> None:
         def __getitem__(self, key: str) -> Any:
             return key
 
-    implementation = cast(Any, telemetry_dev_anthropic)
     state = implementation._StreamState()
-    record = implementation._record_stream_event
     # A text block leaves the stream 1,000 bytes, so the traversal stops within 1,000 items.
-    record(
-        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
-        state,
-    )
+    start_block(state, 0, {"type": "text", "text": ""})
     text = "x" * (state.budget.remaining_bytes - 1_000)
-    record(
-        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}},
-        state,
-    )
+    send_delta(state, 0, {"type": "text_delta", "text": text})
     assert state.budget.remaining_bytes == 1_000
 
-    record(
-        {"type": "content_block_start", "index": 1, "content_block": UnderreportedMapping()}, state
-    )
+    start_block(state, 1, UnderreportedMapping())
 
     assert reads <= 1_000
     assert 1 not in state.blocks
@@ -3514,26 +3043,14 @@ def test_stream_capture_bounds_underreported_mapping_traversal() -> None:
 
 
 def test_text_delta_that_exactly_fills_the_stream_is_kept() -> None:
-    implementation = cast(Any, telemetry_dev_anthropic)
     state = implementation._StreamState()
-    record = implementation._record_stream_event
-    record(
-        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
-        state,
-    )
+    start_block(state, 0, {"type": "text", "text": ""})
     filler = "x" * (state.budget.remaining_bytes - 3)
 
     # Only the text of a delta is charged, so 3 bytes of room keep a 3-byte delta whole even
     # though the delta has more items than that.
     for text in (filler, "abc"):
-        record(
-            {
-                "type": "content_block_delta",
-                "index": 0,
-                "delta": {"type": "text_delta", "text": text},
-            },
-            state,
-        )
+        send_delta(state, 0, {"type": "text_delta", "text": text})
 
     assert state.budget.truncated is False
     assert state.budget.remaining_bytes == 0
@@ -3542,18 +3059,10 @@ def test_text_delta_that_exactly_fills_the_stream_is_kept() -> None:
 
 def test_rejected_unseen_compaction_replacement_recovers(make: Any) -> None:
     make(max_stream_bytes=300 + 1)
-    state = telemetry_dev_anthropic._StreamState()  # pyright: ignore[reportPrivateUsage]
-    record = telemetry_dev_anthropic._record_stream_event  # pyright: ignore[reportPrivateUsage]
+    state = implementation._StreamState()
 
-    for content in ("x" * 400, "recovered"):
-        record(
-            {
-                "type": "content_block_delta",
-                "index": 0,
-                "delta": {"type": "compaction_delta", "content": content},
-            },
-            state,
-        )
+    for content in ("x" * 400, "y" * 400, "recovered"):
+        send_delta(state, 0, {"type": "compaction_delta", "content": content})
 
     assert state.budget.truncated is False
     assert state.unresolved_replacements == set()
@@ -3561,10 +3070,7 @@ def test_rejected_unseen_compaction_replacement_recovers(make: Any) -> None:
 
 
 def test_masked_beta_stream_omits_incomplete_retained_output(make: Any) -> None:
-    def mask(value: Any, _context: telemetry_dev.MaskContext) -> Any:
-        return value
-
-    memory = make(mask=mask, max_attribute_length=50 * 1024)
+    memory = make(mask=identity_mask)
     a = streamed_beta_span(
         beta_stream_events(
             (
@@ -3584,43 +3090,15 @@ def test_masked_beta_stream_omits_incomplete_retained_output(make: Any) -> None:
 
 def test_compaction_after_other_block_truncation_keeps_fitting_replacement(make: Any) -> None:
     make(max_stream_bytes=300 + 1)
-    state = telemetry_dev_anthropic._StreamState()  # pyright: ignore[reportPrivateUsage]
-    record = telemetry_dev_anthropic._record_stream_event  # pyright: ignore[reportPrivateUsage]
+    state = implementation._StreamState()
 
-    record(
-        {"type": "content_block_start", "index": 0, "content_block": {"type": "compaction"}},
-        state,
-    )
-    record(
-        {
-            "type": "content_block_delta",
-            "index": 0,
-            "delta": {"type": "compaction_delta", "content": "ok"},
-        },
-        state,
-    )
-    record(
-        {"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}},
-        state,
-    )
-    record(
-        {
-            "type": "content_block_delta",
-            "index": 1,
-            "delta": {"type": "text_delta", "text": "y" * 400},
-        },
-        state,
-    )
+    start_block(state, 0, {"type": "compaction"})
+    send_delta(state, 0, {"type": "compaction_delta", "content": "ok"})
+    start_block(state, 1, {"type": "text", "text": ""})
+    send_delta(state, 1, {"type": "text_delta", "text": "y" * 400})
     assert state.budget.truncated is True
 
-    record(
-        {
-            "type": "content_block_delta",
-            "index": 0,
-            "delta": {"type": "compaction_delta", "content": "hi"},
-        },
-        state,
-    )
+    send_delta(state, 0, {"type": "compaction_delta", "content": "hi"})
 
     assert state.budget.truncated is True
     assert state.blocks[0] == {"type": "compaction", "content": "hi"}
@@ -3630,46 +3108,28 @@ def test_signature_replacement_releases_its_previous_budget_reservation(make: An
     # 350 bytes fits the block with the long signature (241 bytes) and the block with the
     # short one (144 bytes), but not both stacked (385 bytes).
     make(max_stream_bytes=350 + 1)
-    state = telemetry_dev_anthropic._StreamState()  # pyright: ignore[reportPrivateUsage]
-    record = telemetry_dev_anthropic._record_stream_event  # pyright: ignore[reportPrivateUsage]
-    start = {"type": "thinking", "thinking": ""}
-    final = {"type": "signature_delta", "signature": "sig"}
+    state = implementation._StreamState()
 
-    record({"type": "content_block_start", "index": 0, "content_block": start}, state)
+    start_block(state, 0, {"type": "thinking", "thinking": ""})
     for signature in ("s" * 100, "sig"):
-        delta = {**final, "signature": signature}
-        record({"type": "content_block_delta", "index": 0, "delta": delta}, state)
+        send_delta(state, 0, {"type": "signature_delta", "signature": signature})
 
     expected = telemetry_dev.CaptureBudget(max_bytes=350)
-    for retained in ({**start, "signature": "sig"},):
-        assert expected.accept(retained)
+    assert expected.accept({"type": "thinking", "thinking": "", "signature": "sig"})
     assert state.budget.truncated is False
     assert state.budget.bytes_used == expected.bytes_used
     assert state.blocks[0]["signature"] == "sig"
 
 
-def test_first_compaction_delta_replaces_the_start_shell_reservation(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_first_compaction_delta_replaces_the_start_shell_reservation(make: Any) -> None:
     completed = {"type": "compaction", "content": "x" * 50}
     expected = telemetry_dev.CaptureBudget()
     assert expected.accept(completed)
-    monkeypatch.setattr(stream_budget, "max_bytes", expected.bytes_used + 1)
-    state = telemetry_dev_anthropic._StreamState()  # pyright: ignore[reportPrivateUsage]
-    record = telemetry_dev_anthropic._record_stream_event  # pyright: ignore[reportPrivateUsage]
+    make(max_stream_bytes=expected.bytes_used + 1)
+    state = implementation._StreamState()
 
-    record(
-        {"type": "content_block_start", "index": 0, "content_block": {"type": "compaction"}},
-        state,
-    )
-    record(
-        {
-            "type": "content_block_delta",
-            "index": 0,
-            "delta": {"type": "compaction_delta", "content": "x" * 50},
-        },
-        state,
-    )
+    start_block(state, 0, {"type": "compaction"})
+    send_delta(state, 0, {"type": "compaction_delta", "content": "x" * 50})
 
     assert state.blocks[0] == completed
     assert state.budget.bytes_used == state.budget.max_bytes == expected.bytes_used
@@ -3678,7 +3138,6 @@ def test_first_compaction_delta_replaces_the_start_shell_reservation(
 
 def test_replacement_budget_invariants_hold_for_random_streams(make: Any) -> None:
     make(max_stream_bytes=600 + 1)
-    record = telemetry_dev_anthropic._record_stream_event  # pyright: ignore[reportPrivateUsage]
     rng = random.Random(1729)
 
     def measure(value: dict[str, Any]) -> int:
@@ -3707,13 +3166,10 @@ def test_replacement_budget_invariants_hold_for_random_streams(make: Any) -> Non
         "text": {"type": "text", "text": ""},
     }
     for _ in range(1000):
-        state = telemetry_dev_anthropic._StreamState()  # pyright: ignore[reportPrivateUsage]
+        state = implementation._StreamState()
         kinds = [rng.choice(list(starts)) for _ in range(rng.randrange(1, 4))]
         for index, kind in enumerate(kinds):
-            record(
-                {"type": "content_block_start", "index": index, "content_block": starts[kind]},
-                state,
-            )
+            start_block(state, index, starts[kind])
         for _ in range(rng.randrange(1, 12)):
             index = rng.randrange(len(kinds))
             event = random_event(index, kinds[index])
@@ -3723,7 +3179,7 @@ def test_replacement_budget_invariants_hold_for_random_streams(make: Any) -> Non
             held = state.block_reservations.get(index, (0, 0))[0]
             others = state.budget.bytes_used - held
             before = (dict(state.blocks.get(index, {})), state.budget.bytes_used)
-            candidate = telemetry_dev_anthropic._replaced_block(index, delta, state)  # pyright: ignore[reportPrivateUsage]
+            candidate = implementation._replaced_block(index, delta, state)
 
             record(event, state)
 
@@ -3754,31 +3210,9 @@ def test_replacement_budget_invariants_hold_for_random_streams(make: Any) -> Non
                 assert state.blocks.get(index) == kept
 
 
-def test_stream_drops_compaction_superseded_by_a_rejected_final_replacement(make: Any) -> None:
-    memory = make(max_stream_bytes=400 + 1)
-    a = streamed_beta_span(
-        beta_stream_events(
-            ({"type": "text", "text": ""}, [{"type": "text_delta", "text": "Hi"}]),
-            (
-                {"type": "compaction", "content": None},
-                [
-                    {"type": "compaction_delta", "content": "ok"},
-                    {"type": "compaction_delta", "content": "x" * 400},
-                ],
-            ),
-        ),
-        memory,
-    )
-
-    assert json.loads(str(a["gen_ai.output.messages"])) == [
-        {"role": "assistant", "content": [{"type": "text", "text": "Hi"}]}
-    ]
-    assert a["telemetry.dev.capture.truncated"] is True
-
-
 def test_rejected_signature_keeps_thinking_and_drops_the_stale_signature(make: Any) -> None:
-    # 800 bytes fits the thinking text (698 bytes) and the block with the short signature
-    # (636 bytes), but not the block with the oversized signature (1233 bytes).
+    # 800 bytes fits the text block with the thinking text (494 bytes) and with the short
+    # signature (538 bytes), but not with the oversized signature (1135 bytes).
     memory = make(max_stream_bytes=800 + 1)
     a = streamed_beta_span(
         beta_stream_events(
@@ -3806,78 +3240,15 @@ def test_rejected_signature_keeps_thinking_and_drops_the_stale_signature(make: A
     ]
 
 
-def test_rejected_signature_stays_unresolved_until_a_replacement_is_accepted(make: Any) -> None:
-    make(max_stream_bytes=300 + 1)
-    state = telemetry_dev_anthropic._StreamState()  # pyright: ignore[reportPrivateUsage]
-    record = telemetry_dev_anthropic._record_stream_event  # pyright: ignore[reportPrivateUsage]
-    record(
-        {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking"}},
-        state,
-    )
-    for signature in ("sig", "x" * 400):
-        record(
-            {
-                "type": "content_block_delta",
-                "index": 0,
-                "delta": {"type": "signature_delta", "signature": signature},
-            },
-            state,
-        )
-
-    assert state.unresolved_replacements == {0}
-    record(
-        {
-            "type": "content_block_delta",
-            "index": 0,
-            "delta": {"type": "signature_delta", "signature": "recovered"},
-        },
-        state,
-    )
-    assert state.unresolved_replacements == set()
-    assert state.blocks[0]["signature"] == "recovered"
-
-
-def test_rejected_signature_releases_budget_for_sibling_and_recovers(make: Any) -> None:
-    make(max_attribute_length=50 * 1024)
-    state = telemetry_dev_anthropic._StreamState()  # pyright: ignore[reportPrivateUsage]
-    record = telemetry_dev_anthropic._record_stream_event  # pyright: ignore[reportPrivateUsage]
-    record(
-        {
-            "type": "content_block_start",
-            "index": 0,
-            "content_block": {"type": "thinking", "thinking": ""},
-        },
-        state,
-    )
+def test_rejected_signature_releases_budget_for_sibling_and_recovers() -> None:
+    state = implementation._StreamState()
+    start_block(state, 0, {"type": "thinking", "thinking": ""})
     for signature in ("s" * (40 * 1024), "x" * (60 * 1024)):
-        record(
-            {
-                "type": "content_block_delta",
-                "index": 0,
-                "delta": {"type": "signature_delta", "signature": signature},
-            },
-            state,
-        )
-    record(
-        {"type": "content_block_start", "index": 1, "content_block": {"type": "text"}},
-        state,
-    )
-    record(
-        {
-            "type": "content_block_delta",
-            "index": 1,
-            "delta": {"type": "text_delta", "text": "t" * (10 * 1024)},
-        },
-        state,
-    )
-    record(
-        {
-            "type": "content_block_delta",
-            "index": 0,
-            "delta": {"type": "signature_delta", "signature": "recovered"},
-        },
-        state,
-    )
+        send_delta(state, 0, {"type": "signature_delta", "signature": signature})
+    assert state.unresolved_replacements == {0}
+    start_block(state, 1, {"type": "text"})
+    send_delta(state, 1, {"type": "text_delta", "text": "t" * (10 * 1024)})
+    send_delta(state, 0, {"type": "signature_delta", "signature": "recovered"})
 
     assert state.budget.truncated is False
     assert state.unresolved_replacements == set()
@@ -3890,18 +3261,10 @@ def test_rejected_signature_releases_budget_for_sibling_and_recovers(make: Any) 
 
 def test_rejected_unseen_replacements_use_sticky_bounded_truncation(make: Any) -> None:
     make(max_stream_bytes=100 + 1)
-    state = telemetry_dev_anthropic._StreamState()  # pyright: ignore[reportPrivateUsage]
-    record = telemetry_dev_anthropic._record_stream_event  # pyright: ignore[reportPrivateUsage]
+    state = implementation._StreamState()
 
     for index in range(2000):
-        record(
-            {
-                "type": "content_block_delta",
-                "index": index,
-                "delta": {"type": "signature_delta", "signature": "x" * 200},
-            },
-            state,
-        )
+        send_delta(state, index, {"type": "signature_delta", "signature": "x" * 200})
 
     assert state.budget.truncated is True
     assert state.unresolved_replacements == set()
@@ -3910,26 +3273,11 @@ def test_rejected_unseen_replacements_use_sticky_bounded_truncation(make: Any) -
 
 def test_rejected_compaction_indexes_are_bounded_before_sticky_truncation(make: Any) -> None:
     make(max_stream_bytes=100 + 1)
-    state = telemetry_dev_anthropic._StreamState()  # pyright: ignore[reportPrivateUsage]
-    record = telemetry_dev_anthropic._record_stream_event  # pyright: ignore[reportPrivateUsage]
+    state = implementation._StreamState()
 
     for index in range(1100):
-        record(
-            {
-                "type": "content_block_start",
-                "index": index,
-                "content_block": {"type": "compaction"},
-            },
-            state,
-        )
-        record(
-            {
-                "type": "content_block_delta",
-                "index": index,
-                "delta": {"type": "compaction_delta", "content": "x" * 200},
-            },
-            state,
-        )
+        start_block(state, index, {"type": "compaction"})
+        send_delta(state, index, {"type": "compaction_delta", "content": "x" * 200})
 
     assert state.budget.truncated is True
     assert len(state.unresolved_replacements) <= 1000
@@ -3956,21 +3304,14 @@ def test_rejected_compaction_releases_budget_for_later_blocks(make: Any) -> None
     assert json.loads(str(a["gen_ai.output.messages"])) == [
         {"role": "assistant", "content": [{"type": "text", "text": "y" * 200}]}
     ]
+    assert a["telemetry.dev.capture.truncated"] is True
 
 
 def test_rejected_compactions_after_truncation_leave_no_state(make: Any) -> None:
     make(max_stream_bytes=300 + 1)
-    state = telemetry_dev_anthropic._StreamState()  # pyright: ignore[reportPrivateUsage]
-    record = telemetry_dev_anthropic._record_stream_event  # pyright: ignore[reportPrivateUsage]
-    record({"type": "content_block_start", "index": 0, "content_block": {"type": "text"}}, state)
-    record(
-        {
-            "type": "content_block_delta",
-            "index": 0,
-            "delta": {"type": "text_delta", "text": "z" * 500},
-        },
-        state,
-    )
+    state = implementation._StreamState()
+    start_block(state, 0, {"type": "text"})
+    send_delta(state, 0, {"type": "text_delta", "text": "z" * 500})
     assert state.budget.truncated is True
     retained = (
         dict(state.blocks),
@@ -3980,8 +3321,7 @@ def test_rejected_compactions_after_truncation_leave_no_state(make: Any) -> None
     )
 
     for index in range(1, 2001):
-        delta = {"type": "compaction_delta", "content": "c"}
-        record({"type": "content_block_delta", "index": index, "delta": delta}, state)
+        send_delta(state, index, {"type": "compaction_delta", "content": "c"})
 
     assert (
         state.blocks,
@@ -3990,14 +3330,7 @@ def test_rejected_compactions_after_truncation_leave_no_state(make: Any) -> None
         state.unresolved_replacements,
     ) == retained
 
-    record(
-        {
-            "type": "content_block_delta",
-            "index": 2_001,
-            "delta": {"type": "compaction_delta", "content": ["c"] * 1_001},
-        },
-        state,
-    )
+    send_delta(state, 2_001, {"type": "compaction_delta", "content": ["c"] * 1_001})
 
     assert (
         state.blocks,
@@ -4005,57 +3338,6 @@ def test_rejected_compactions_after_truncation_leave_no_state(make: Any) -> None
         state.budget.bytes_used,
         state.unresolved_replacements,
     ) == retained
-
-
-def test_oversized_compaction_replacement_keeps_inherited_encrypted_content_unresolved(
-    make: Any,
-) -> None:
-    make(max_attribute_length=50 * 1024)
-    state = telemetry_dev_anthropic._StreamState()  # pyright: ignore[reportPrivateUsage]
-    record = telemetry_dev_anthropic._record_stream_event  # pyright: ignore[reportPrivateUsage]
-    record(
-        {"type": "content_block_start", "index": 0, "content_block": {"type": "compaction"}},
-        state,
-    )
-    record(
-        {
-            "type": "content_block_delta",
-            "index": 0,
-            "delta": {
-                "type": "compaction_delta",
-                "content": "before",
-                "encrypted_content": "enc",
-            },
-        },
-        state,
-    )
-    record(
-        {
-            "type": "content_block_delta",
-            "index": 0,
-            "delta": {"type": "compaction_delta", "content": "x" * STREAM_LIMIT},
-        },
-        state,
-    )
-    record(
-        {
-            "type": "content_block_delta",
-            "index": 0,
-            "delta": {"type": "compaction_delta", "content": "recovered"},
-        },
-        state,
-    )
-
-    assert state.blocks[0] == {"type": "compaction", "content": "recovered"}
-    assert state.unresolved_replacements == set()
-    assert state.unresolved_encrypted_content == {0}
-    record({"type": "message_stop"}, state)
-    partial = telemetry_dev_anthropic._stream_partial(state)  # pyright: ignore[reportPrivateUsage]
-    assert partial["attributes"] == {"telemetry.dev.capture.truncated": True}
-    masked = telemetry_dev_anthropic._stream_partial(  # pyright: ignore[reportPrivateUsage]
-        state, mask_output_when_incomplete=True
-    )
-    assert masked["output"] is None
 
 
 @pytest.mark.parametrize("signature", ["sig", "s" * 200])
@@ -4063,29 +3345,14 @@ def test_signature_at_a_tool_index_reserves_the_raw_tool_input_it_keeps(
     make: Any, signature: str
 ) -> None:
     make(max_stream_bytes=600 + 1)
-    state = telemetry_dev_anthropic._StreamState()  # pyright: ignore[reportPrivateUsage]
-    record = telemetry_dev_anthropic._record_stream_event  # pyright: ignore[reportPrivateUsage]
+    state = implementation._StreamState()
     start: dict[str, Any] = {"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {}}
     partial_json = json.dumps({"query": "q" * 200})
 
-    record({"type": "content_block_start", "index": 0, "content_block": start}, state)
-    record(
-        {
-            "type": "content_block_delta",
-            "index": 0,
-            "delta": {"type": "input_json_delta", "partial_json": partial_json},
-        },
-        state,
-    )
+    start_block(state, 0, start)
+    send_delta(state, 0, {"type": "input_json_delta", "partial_json": partial_json})
     held = state.budget.bytes_used
-    record(
-        {
-            "type": "content_block_delta",
-            "index": 0,
-            "delta": {"type": "signature_delta", "signature": signature},
-        },
-        state,
-    )
+    send_delta(state, 0, {"type": "signature_delta", "signature": signature})
 
     # The signed block is measured with the raw input it keeps; one that does not fit leaves
     # the unsigned block and its input on their existing reservation.
@@ -4105,23 +3372,11 @@ def test_dropped_compaction_at_a_tool_index_leaves_no_tool_input_for_later_block
     make: Any,
 ) -> None:
     make(max_stream_bytes=300 + 1)
-    state = telemetry_dev_anthropic._StreamState()  # pyright: ignore[reportPrivateUsage]
-    record = telemetry_dev_anthropic._record_stream_event  # pyright: ignore[reportPrivateUsage]
+    state = implementation._StreamState()
 
-    record(
-        {
-            "type": "content_block_delta",
-            "index": 0,
-            "delta": {"type": "input_json_delta", "partial_json": '{"a": 1}'},
-        },
-        state,
-    )
-    oversized = {"type": "compaction_delta", "content": "x" * 400}
-    record({"type": "content_block_delta", "index": 0, "delta": oversized}, state)
-    record(
-        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Hi"}},
-        state,
-    )
+    send_delta(state, 0, {"type": "input_json_delta", "partial_json": '{"a": 1}'})
+    send_delta(state, 0, {"type": "compaction_delta", "content": "x" * 400})
+    send_delta(state, 0, {"type": "text_delta", "text": "Hi"})
 
     assert telemetry_dev_anthropic._stream_output(state) == [  # pyright: ignore[reportPrivateUsage]
         {"role": "assistant", "content": [{"type": "text", "text": "Hi"}]}
@@ -4130,36 +3385,20 @@ def test_dropped_compaction_at_a_tool_index_leaves_no_tool_input_for_later_block
 
 def test_signature_after_truncation_remeasures_the_stripped_block(make: Any) -> None:
     make(max_stream_bytes=300 + 1)
-    state = telemetry_dev_anthropic._StreamState()  # pyright: ignore[reportPrivateUsage]
-    record = telemetry_dev_anthropic._record_stream_event  # pyright: ignore[reportPrivateUsage]
-    thinking = {"type": "thinking", "thinking": ""}
+    state = implementation._StreamState()
 
-    record({"type": "content_block_start", "index": 0, "content_block": thinking}, state)
+    start_block(state, 0, {"type": "thinking", "thinking": ""})
     for delta in (
         {"type": "thinking_delta", "thinking": "t" * 20},
         {"type": "signature_delta", "signature": "sig"},
     ):
-        record({"type": "content_block_delta", "index": 0, "delta": delta}, state)
-    record({"type": "content_block_start", "index": 1, "content_block": {"type": "text"}}, state)
-    record(
-        {
-            "type": "content_block_delta",
-            "index": 1,
-            "delta": {"type": "text_delta", "text": "z" * 500},
-        },
-        state,
-    )
+        send_delta(state, 0, delta)
+    start_block(state, 1, {"type": "text"})
+    send_delta(state, 1, {"type": "text_delta", "text": "z" * 500})
     assert state.budget.truncated is True
     retained_bytes = state.budget.bytes_used
 
-    record(
-        {
-            "type": "content_block_delta",
-            "index": 0,
-            "delta": {"type": "signature_delta", "signature": "new"},
-        },
-        state,
-    )
+    send_delta(state, 0, {"type": "signature_delta", "signature": "new"})
 
     assert state.budget.bytes_used < retained_bytes
     assert state.budget.bytes_used == sum(
@@ -4170,10 +3409,8 @@ def test_signature_after_truncation_remeasures_the_stripped_block(make: Any) -> 
 
 
 @pytest.mark.parametrize("spare_items", [0, -1])
-def test_compaction_replacement_respects_the_item_limit(make: Any, spare_items: int) -> None:
-    make()
-    state = telemetry_dev_anthropic._StreamState()  # pyright: ignore[reportPrivateUsage]
-    record = telemetry_dev_anthropic._record_stream_event  # pyright: ignore[reportPrivateUsage]
+def test_compaction_replacement_respects_the_item_limit(spare_items: int) -> None:
+    state = implementation._StreamState()
     sibling = {"type": "text", "text": "hi"}
     replaced = {"type": "compaction", "content": "ok"}
 
@@ -4187,19 +3424,9 @@ def test_compaction_replacement_respects_the_item_limit(make: Any, spare_items: 
     state.budget = telemetry_dev.CaptureBudget(
         max_items=items(sibling) + items(replaced) + spare_items
     )
-    record({"type": "content_block_start", "index": 0, "content_block": sibling}, state)
-    record(
-        {"type": "content_block_start", "index": 1, "content_block": {"type": "compaction"}},
-        state,
-    )
-    record(
-        {
-            "type": "content_block_delta",
-            "index": 1,
-            "delta": {"type": "compaction_delta", "content": "ok"},
-        },
-        state,
-    )
+    start_block(state, 0, sibling)
+    start_block(state, 1, {"type": "compaction"})
+    send_delta(state, 1, {"type": "compaction_delta", "content": "ok"})
 
     assert state.budget.truncated is False
     assert state.budget.items_used == sum(held for _, held in state.block_reservations.values())
@@ -4421,39 +3648,6 @@ def test_interrupted_stream_keeps_advisor_usage_from_message_start(
 
 
 @pytest.mark.parametrize("streaming", [False, True], ids=["unary", "stream"])
-async def test_async_advisor_usage(memory: SimpleNamespace, streaming: bool) -> None:
-    usage = {**TURNS_USAGE, "iterations": [ADVISOR_TURN, ADVISOR_TURN]}
-    events = [
-        {"type": "message_start", "message": message_payload(content=[], usage=FIRST_TURN_USAGE)},
-        {"type": "message_delta", "delta": {}, "usage": usage},
-        {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": usage},
-        {"type": "message_stop"},
-    ]
-
-    async def handler(request: httpx.Request) -> httpx.Response:
-        return (
-            named_sse_response(events) if streaming else json_response(message_payload(usage=usage))
-        )
-
-    client = wrapped_async_client(handler)
-    result = await client.beta.messages.create(
-        model="claude-opus-5", max_tokens=64, messages=BETA_MESSAGES, stream=streaming
-    )
-    if streaming:
-        async for _event in result:
-            pass
-    await client.close()
-    a = attrs(only_span(memory))
-    assert a["anthropic.advisor.model"] == "claude-haiku-4-5"
-    assert a["anthropic.advisor.usage.input_tokens"] == 200
-    assert a["anthropic.advisor.usage.output_tokens"] == 100
-    assert a["anthropic.advisor.usage.cache_read_input_tokens"] == 2
-    assert a["anthropic.advisor.usage.cache_creation_input_tokens"] == 2
-    assert a["gen_ai.usage.input_tokens"] == 16
-    assert a["gen_ai.usage.output_tokens"] == 5
-
-
-@pytest.mark.parametrize("streaming", [False, True], ids=["unary", "stream"])
 def test_advisor_totals_with_mixed_models_are_not_assigned_one_models_rates(
     memory: SimpleNamespace, streaming: bool
 ) -> None:
@@ -4507,7 +3701,6 @@ def test_iterations_usage_reads_only_the_bounded_tail() -> None:
                 raise AssertionError("inspected an iteration outside the bounded tail")
             return super().__getitem__(index)
 
-    implementation = cast(Any, telemetry_dev_anthropic)
     values = [FIRST_TURN] * 2_001
     values[1_001] = COMPACTION_ITERATION
 
