@@ -8,8 +8,7 @@ from typing import Any
 import pytest
 import telemetry_dev
 from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter
-from opentelemetry.sdk.metrics import Histogram
-from opentelemetry.sdk.metrics.export import AggregationTemporality, InMemoryMetricReader
+from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 # Tests that build a stream state without a client size the process-wide stream budget, which
@@ -60,14 +59,10 @@ MakeClient = Callable[..., SimpleNamespace]
 def make() -> MakeClient:
     def _make(**kwargs: Any) -> SimpleNamespace:
         span_exporter = InMemorySpanExporter()
-        metric_reader = InMemoryMetricReader(
-            preferred_temporality={Histogram: AggregationTemporality.DELTA}
-        )
-        log_exporter = InMemoryLogRecordExporter()
         options: dict[str, Any] = {
             "span_exporter": span_exporter,
-            "metric_reader": metric_reader,
-            "log_exporter": log_exporter,
+            "metric_reader": InMemoryMetricReader(),
+            "log_exporter": InMemoryLogRecordExporter(),
             "export_mode": "immediate",
             "service_name": "t",
             "environment": "test",
@@ -76,13 +71,8 @@ def make() -> MakeClient:
             "max_stream_bytes": STREAM_LIMIT + 1,
         }
         options.update(kwargs)
-        client = telemetry_dev.init(**options)
-        return SimpleNamespace(
-            client=client,
-            span_exporter=span_exporter,
-            metric_reader=metric_reader,
-            log_exporter=log_exporter,
-        )
+        telemetry_dev.init(**options)
+        return SimpleNamespace(span_exporter=span_exporter)
 
     return _make
 
