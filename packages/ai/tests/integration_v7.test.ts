@@ -1,5 +1,4 @@
 import {
-  type Attributes,
   type Context,
   context,
   ROOT_CONTEXT,
@@ -22,43 +21,44 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { expect, test, vi } from "vitest";
 
 import { telemetryDev } from "../src/index.ts";
+import {
+  baseOptions,
+  byOperation,
+  event,
+  makeCapture,
+  maskSecrets,
+  model,
+  spanId,
+  traceId,
+} from "./helpers.ts";
 
-interface MetricRecord {
-  metric: "duration" | "tokens";
-  tokenType?: "input" | "output";
-  value: number;
-  attributes: Attributes;
-}
+type V7Integration = ReturnType<typeof telemetryDev>;
 
-function makeCapture() {
-  const spanBatches: ReadableSpan[][] = [];
-  const metrics: MetricRecord[] = [];
+const claude = { provider: "anthropic", modelId: "claude-sonnet" } as const;
 
-  const overrides = {
-    sendSpans: async (spans: ReadableSpan[]) => {
-      spanBatches.push(spans);
-    },
-    recordDuration: (value: number, attributes: Attributes) => {
-      metrics.push({ metric: "duration", value, attributes });
-    },
-    recordTokens: (tokenType: "input" | "output", value: number, attributes: Attributes) => {
-      metrics.push({ metric: "tokens", tokenType, value, attributes });
-    },
-  };
+// These send the ai@7 events of a text generation. `fields` adds to the defaults or replaces them.
+const startCall = (integ: V7Integration, callId: string, fields: object = {}) =>
+  integ.onStart?.({ callId, operationId: "ai.generateText", ...model, ...fields });
 
-  return { spanBatches, metrics, overrides };
-}
+const endStep = (integ: V7Integration, callId: string, fields: object = {}) =>
+  integ.onStepEnd?.({
+    callId,
+    stepNumber: 0,
+    model,
+    text: "done",
+    finishReason: "stop",
+    usage: { inputTokens: 1, outputTokens: 1 },
+    ...fields,
+  });
 
-const model = { provider: "openai", modelId: "gpt-4o" } as const;
-const baseOptions = { apiKey: "td_live_test", environment: "test", serviceName: "svc" } as const;
-
-const spanId = (s: ReadableSpan) => s.spanContext().spanId;
-const traceId = (s: ReadableSpan) => s.spanContext().traceId;
-
-const byOperation = (spans: ReadableSpan[], operation: string) =>
-  spans.filter((s) => s.attributes["gen_ai.operation.name"] === operation);
-
-const event = (s: ReadableSpan, name: string) => s.events.find((ev) => ev.name === name);
+const endCall = (integ: V7Integration, callId: string, fields: object = {}) =>
+  integ.onEnd?.({
+    callId,
+    text: "done",
+    finishReason: "stop",
+    usage: { inputTokens: 1, outputTokens: 1 },
+    ...fields,
+  });
 
 test("single-step generateText flushes root+child with aggregated onEnd usage and responseTime duration", async () => {
   const { spanBatches, metrics, overrides } = makeCapture();
@@ -148,11 +148,7 @@ test("runtimeContext applies identity metadata to the root and conversation id t
   const callId = "call-runtime";
   const toolCall = { toolCallId: "rt-tool", toolName: "lookup", input: { q: "x" } };
 
-  integ.onStart?.({
-    callId,
-    operationId: "ai.generateText",
-    provider: "openai",
-    modelId: "gpt-4o",
+  startCall(integ, callId, {
     functionId: "runtime-test",
     messages: [{ role: "user", content: "hi" }],
     runtimeContext: { userId: "user-123", sessionId: "session-456", plan: "pro" },
@@ -164,21 +160,11 @@ test("runtimeContext applies identity metadata to the root and conversation id t
     toolExecutionMs: 25,
     toolOutput: { type: "tool-result", output: { ok: true } },
   });
-  integ.onStepEnd?.({
-    callId,
-    stepNumber: 0,
-    model,
-    text: "done",
-    finishReason: "stop",
+  endStep(integ, callId, {
     response: { id: "runtime-response", modelId: "gpt-4o" },
     usage: { inputTokens: 2, outputTokens: 1 },
   });
-  await integ.onEnd?.({
-    callId,
-    text: "done",
-    finishReason: "stop",
-    usage: { inputTokens: 2, outputTokens: 1 },
-  });
+  await endCall(integ, callId, { usage: { inputTokens: 2, outputTokens: 1 } });
 
   const spans = spanBatches[0]!;
   const root = spans.find((s) => s.name === "runtime-test")!;
@@ -202,11 +188,7 @@ test("runtimeContext refreshes user metadata but keeps the starting session", as
   const integ = telemetryDev(baseOptions, overrides);
   const callId = "call-runtime-refresh";
 
-  integ.onStart?.({
-    callId,
-    operationId: "ai.generateText",
-    provider: "openai",
-    modelId: "gpt-4o",
+  startCall(integ, callId, {
     functionId: "runtime-refresh-test",
     messages: [{ role: "user", content: "hi" }],
     runtimeContext: { userId: "user-start", sessionId: "session-start", plan: "starter" },
@@ -216,21 +198,11 @@ test("runtimeContext refreshes user metadata but keeps the starting session", as
     stepNumber: 0,
     runtimeContext: { userId: "user-step", sessionId: "session-step", plan: "pro" },
   });
-  integ.onStepEnd?.({
-    callId,
-    stepNumber: 0,
-    model,
-    text: "done",
-    finishReason: "stop",
+  endStep(integ, callId, {
     response: { id: "runtime-refresh-response", modelId: "gpt-4o" },
     usage: { inputTokens: 2, outputTokens: 1 },
   });
-  await integ.onEnd?.({
-    callId,
-    text: "done",
-    finishReason: "stop",
-    usage: { inputTokens: 2, outputTokens: 1 },
-  });
+  await endCall(integ, callId, { usage: { inputTokens: 2, outputTokens: 1 } });
 
   const spans = spanBatches[0]!;
   const root = spans.find((s) => s.name === "runtime-refresh-test")!;
@@ -259,16 +231,7 @@ test("missing or empty runtimeContext emits no identity or metadata attributes",
   for (const { callId, runtimeContext } of cases) {
     const toolCall = { toolCallId: `${callId}-tool`, toolName: "lookup", input: { q: callId } };
 
-    const startEvent = {
-      callId,
-      operationId: "ai.generateText",
-      provider: "openai",
-      modelId: "gpt-4o",
-      messages: [{ role: "user", content: callId }],
-      runtimeContext,
-    };
-
-    integ.onStart?.(startEvent);
+    startCall(integ, callId, { messages: [{ role: "user", content: callId }], runtimeContext });
     integ.onStepStart?.({ callId, stepNumber: 0 });
     integ.onToolExecutionEnd?.({
       callId,
@@ -276,21 +239,8 @@ test("missing or empty runtimeContext emits no identity or metadata attributes",
       toolExecutionMs: 10,
       toolOutput: { type: "tool-result", output: { ok: true } },
     });
-    integ.onStepEnd?.({
-      callId,
-      stepNumber: 0,
-      model,
-      text: "done",
-      finishReason: "stop",
-      response: { id: `${callId}-response`, modelId: "gpt-4o" },
-      usage: { inputTokens: 1, outputTokens: 1 },
-    });
-    await integ.onEnd?.({
-      callId,
-      text: "done",
-      finishReason: "stop",
-      usage: { inputTokens: 1, outputTokens: 1 },
-    });
+    endStep(integ, callId, { response: { id: `${callId}-response`, modelId: "gpt-4o" } });
+    await endCall(integ, callId);
   }
 
   expect(spanBatches).toHaveLength(2);
@@ -416,28 +366,10 @@ test("no apiKey is a complete no-op that warns once (transport never invoked)", 
 
     const callId = "no-key";
 
-    integ.onStart?.({
-      callId,
-      operationId: "ai.generateText",
-      provider: "openai",
-      modelId: "gpt-4o",
-      messages: [{ role: "user", content: "x" }],
-    });
+    startCall(integ, callId, { messages: [{ role: "user", content: "x" }] });
     integ.onStepStart?.({ callId, stepNumber: 0 });
-    integ.onStepEnd?.({
-      callId,
-      stepNumber: 0,
-      model,
-      text: "y",
-      finishReason: "stop",
-      usage: { inputTokens: 1, outputTokens: 1 },
-    });
-    await integ.onEnd?.({
-      callId,
-      text: "y",
-      finishReason: "stop",
-      usage: { inputTokens: 1, outputTokens: 1 },
-    });
+    endStep(integ, callId, { text: "y" });
+    await endCall(integ, callId, { text: "y" });
 
     expect(calls).toBe(0);
     expect(warned.mock.calls).toEqual([
@@ -458,44 +390,14 @@ test("two interleaved callIds on one integration produce disjoint traces per flu
   const callA = "call-a";
   const callB = "call-b";
 
-  const start = (callId: string, fn: string) =>
-    integ.onStart?.({
-      callId,
-      operationId: "ai.generateText",
-      provider: "openai",
-      modelId: "gpt-4o",
-      functionId: fn,
-    });
-
-  const stepStart = (callId: string) => integ.onStepStart?.({ callId, stepNumber: 0 });
-
-  const stepEnd = (callId: string, text: string) =>
-    integ.onStepEnd?.({
-      callId,
-      stepNumber: 0,
-      model,
-      text,
-      finishReason: "stop",
-      response: { id: `resp-${callId}`, modelId: "gpt-4o" },
-      usage: { inputTokens: 1, outputTokens: 1 },
-    });
-
-  const end = (callId: string, text: string) =>
-    integ.onEnd?.({
-      callId,
-      text,
-      finishReason: "stop",
-      usage: { inputTokens: 1, outputTokens: 1 },
-    });
-
-  start(callA, "trace-a");
-  start(callB, "trace-b");
-  stepStart(callA);
-  stepStart(callB);
-  stepEnd(callB, "b");
-  stepEnd(callA, "a");
-  await end(callB, "b");
-  await end(callA, "a");
+  startCall(integ, callA, { functionId: "trace-a" });
+  startCall(integ, callB, { functionId: "trace-b" });
+  integ.onStepStart?.({ callId: callA, stepNumber: 0 });
+  integ.onStepStart?.({ callId: callB, stepNumber: 0 });
+  endStep(integ, callB, { text: "b", response: { id: "resp-call-b", modelId: "gpt-4o" } });
+  endStep(integ, callA, { text: "a", response: { id: "resp-call-a", modelId: "gpt-4o" } });
+  await endCall(integ, callB, { text: "b" });
+  await endCall(integ, callA, { text: "a" });
 
   expect(spanBatches).toHaveLength(2);
 
@@ -511,8 +413,6 @@ test("two interleaved callIds on one integration produce disjoint traces per flu
   const batchB = batchFor("trace-b");
   expect(batchA.every((s) => s.name === "trace-a" || s.name === "chat")).toBe(true);
   expect(batchB.every((s) => s.name === "trace-b" || s.name === "chat")).toBe(true);
-  expect(batchA.some((s) => s.name === "trace-b")).toBe(false);
-  expect(batchB.some((s) => s.name === "trace-a")).toBe(false);
 
   const traceA = traceId(batchA[0]!);
   const traceB = traceId(batchB[0]!);
@@ -528,30 +428,13 @@ test("calls that share a sessionId share one trace under the session parent", as
   const integ = telemetryDev(baseOptions, overrides);
 
   const run = async (callId: string, sessionId?: string) => {
-    integ.onStart?.({
-      callId,
-      operationId: "ai.generateText",
-      provider: "openai",
-      modelId: "gpt-4o",
+    startCall(integ, callId, {
       functionId: callId,
       runtimeContext: sessionId ? { sessionId } : undefined,
     });
     integ.onStepStart?.({ callId, stepNumber: 0 });
-    integ.onStepEnd?.({
-      callId,
-      stepNumber: 0,
-      model,
-      text: "ok",
-      finishReason: "stop",
-      response: { id: `resp-${callId}`, modelId: "gpt-4o" },
-      usage: { inputTokens: 1, outputTokens: 1 },
-    });
-    await integ.onEnd?.({
-      callId,
-      text: "ok",
-      finishReason: "stop",
-      usage: { inputTokens: 1, outputTokens: 1 },
-    });
+    endStep(integ, callId, { text: "ok", response: { id: `resp-${callId}`, modelId: "gpt-4o" } });
+    await endCall(integ, callId, { text: "ok" });
   };
 
   await run("turn-1", "s1");
@@ -578,50 +461,15 @@ test("timeToFirstOutputMs maps to gen_ai.client.operation.time_to_first_chunk in
   const withTtft = "call-ttft";
   const withoutTtft = "call-no-ttft";
 
-  integ.onStart?.({
-    callId: withTtft,
-    operationId: "ai.generateText",
-    provider: "openai",
-    modelId: "gpt-4o",
-  });
+  startCall(integ, withTtft);
   integ.onStepStart?.({ callId: withTtft, stepNumber: 0 });
-  integ.onStepEnd?.({
-    callId: withTtft,
-    stepNumber: 0,
-    model,
-    text: "fast",
-    finishReason: "stop",
-    usage: { inputTokens: 1, outputTokens: 1 },
-    performance: { timeToFirstOutputMs: 125 },
-  });
-  await integ.onEnd?.({
-    callId: withTtft,
-    text: "fast",
-    finishReason: "stop",
-    usage: { inputTokens: 1, outputTokens: 1 },
-  });
+  endStep(integ, withTtft, { text: "fast", performance: { timeToFirstOutputMs: 125 } });
+  await endCall(integ, withTtft, { text: "fast" });
 
-  integ.onStart?.({
-    callId: withoutTtft,
-    operationId: "ai.generateText",
-    provider: "openai",
-    modelId: "gpt-4o",
-  });
+  startCall(integ, withoutTtft);
   integ.onStepStart?.({ callId: withoutTtft, stepNumber: 0 });
-  integ.onStepEnd?.({
-    callId: withoutTtft,
-    stepNumber: 0,
-    model,
-    text: "slow",
-    finishReason: "stop",
-    usage: { inputTokens: 1, outputTokens: 1 },
-  });
-  await integ.onEnd?.({
-    callId: withoutTtft,
-    text: "slow",
-    finishReason: "stop",
-    usage: { inputTokens: 1, outputTokens: 1 },
-  });
+  endStep(integ, withoutTtft, { text: "slow" });
+  await endCall(integ, withoutTtft, { text: "slow" });
 
   const ttftChild = spanBatches[0]!.find((s) => s.kind === SpanKind.CLIENT)!;
   expect(ttftChild.attributes["gen_ai.client.operation.time_to_first_chunk"]).toBe(0.125);
@@ -634,99 +482,74 @@ test("tool success and tool error spans parent to the open step with execute_too
   const { spanBatches, metrics, overrides } = makeCapture();
   const integ = telemetryDev(baseOptions, overrides);
   const callId = "call-tools";
-  const okTool = { toolCallId: "t-ok", toolName: "lookup", input: { q: "x" } };
-  const badTool = { toolCallId: "t-bad", toolName: "lookup", input: { q: "y" } };
-  const privateTool = { toolCallId: "t-private", toolName: "lookup", input: { q: "z" } };
-  const arrayTool = { toolCallId: "t-array", toolName: "lookup", input: { q: "a" } };
-  const customTool = { toolCallId: "t-custom", toolName: "lookup", input: { q: "c" } };
-  const emptyErrorTool = { toolCallId: "t-empty", toolName: "lookup", input: { q: "e" } };
-  const primitiveErrorTool = { toolCallId: "t-primitive", toolName: "lookup", input: { q: "p" } };
   let customToStringCalls = 0;
 
-  integ.onStart?.({
-    callId,
-    operationId: "ai.generateText",
-    provider: "openai",
-    modelId: "gpt-4o",
-    messages: [{ role: "user", content: "go" }],
-  });
-  integ.onStepStart?.({ callId, stepNumber: 0 });
-  integ.onToolExecutionStart?.({ callId, toolCall: okTool });
-  integ.onToolExecutionEnd?.({
-    callId,
-    toolCall: okTool,
-    toolExecutionMs: 800,
-    toolOutput: { type: "tool-result", output: { ok: true } },
-  });
-  integ.onToolExecutionStart?.({ callId, toolCall: badTool });
-  integ.onToolExecutionEnd?.({
-    callId,
-    toolCall: badTool,
-    toolExecutionMs: 400,
-    toolOutput: { type: "tool-error", error: new Error("tool blew up") },
-  });
-  integ.onToolExecutionStart?.({ callId, toolCall: privateTool });
-  integ.onToolExecutionEnd?.({
-    callId,
-    toolCall: privateTool,
-    toolExecutionMs: 200,
-    toolOutput: { type: "tool-error", error: { code: "tool_failed", secret: "private" } },
-  });
-  integ.onToolExecutionStart?.({ callId, toolCall: arrayTool });
-  integ.onToolExecutionEnd?.({
-    callId,
-    toolCall: arrayTool,
-    toolExecutionMs: 150,
-    toolOutput: { type: "tool-error", error: ["private-array"] },
-  });
-  integ.onToolExecutionStart?.({ callId, toolCall: customTool });
-  integ.onToolExecutionEnd?.({
-    callId,
-    toolCall: customTool,
-    toolExecutionMs: 100,
-    toolOutput: {
-      type: "tool-error",
-      error: {
-        get message() {
-          throw new Error("poisoned getter");
-        },
-        toString() {
-          customToStringCalls += 1;
+  const executions: { toolCallId: string; toolExecutionMs: number; toolOutput: object }[] = [
+    {
+      toolCallId: "t-ok",
+      toolExecutionMs: 800,
+      toolOutput: { type: "tool-result", output: { ok: true } },
+    },
+    {
+      toolCallId: "t-bad",
+      toolExecutionMs: 400,
+      toolOutput: { type: "tool-error", error: new Error("tool blew up") },
+    },
+    {
+      toolCallId: "t-private",
+      toolExecutionMs: 200,
+      toolOutput: { type: "tool-error", error: { code: "tool_failed", secret: "private" } },
+    },
+    {
+      toolCallId: "t-array",
+      toolExecutionMs: 150,
+      toolOutput: { type: "tool-error", error: ["private-array"] },
+    },
+    {
+      toolCallId: "t-custom",
+      toolExecutionMs: 100,
+      toolOutput: {
+        type: "tool-error",
+        error: {
+          get message() {
+            throw new Error("poisoned getter");
+          },
+          toString() {
+            customToStringCalls += 1;
 
-          return "private-custom";
+            return "private-custom";
+          },
         },
       },
     },
-  });
-  integ.onToolExecutionStart?.({ callId, toolCall: emptyErrorTool });
-  integ.onToolExecutionEnd?.({
-    callId,
-    toolCall: emptyErrorTool,
-    toolExecutionMs: 50,
-    toolOutput: { type: "tool-error", error: new Error() },
-  });
-  integ.onToolExecutionStart?.({ callId, toolCall: primitiveErrorTool });
-  integ.onToolExecutionEnd?.({
-    callId,
-    toolCall: primitiveErrorTool,
-    toolExecutionMs: 25,
-    toolOutput: { type: "tool-error", error: 404 },
-  });
-  integ.onStepEnd?.({
-    callId,
-    stepNumber: 0,
-    model,
+    {
+      toolCallId: "t-empty",
+      toolExecutionMs: 50,
+      toolOutput: { type: "tool-error", error: new Error() },
+    },
+    {
+      toolCallId: "t-primitive",
+      toolExecutionMs: 25,
+      toolOutput: { type: "tool-error", error: 404 },
+    },
+  ];
+
+  startCall(integ, callId, { messages: [{ role: "user", content: "go" }] });
+  integ.onStepStart?.({ callId, stepNumber: 0 });
+
+  for (const { toolCallId, ...execution } of executions) {
+    const toolCall = { toolCallId, toolName: "lookup", input: { q: toolCallId } };
+    integ.onToolExecutionStart?.({ callId, toolCall });
+    integ.onToolExecutionEnd?.({ callId, toolCall, ...execution });
+  }
+
+  endStep(integ, callId, {
     text: "",
     finishReason: "tool-calls",
     response: { id: "r-tools", modelId: "gpt-4o" },
     usage: { inputTokens: 3, outputTokens: 1 },
   });
-  await integ.onEnd?.({
-    callId,
-    text: "done",
-    finishReason: "stop",
-    usage: { inputTokens: 3, outputTokens: 1 },
-  });
+  await endCall(integ, callId, { usage: { inputTokens: 3, outputTokens: 1 } });
 
   const spans = spanBatches[0]!;
   const step = byOperation(spans, "chat").find((s) => s.kind === SpanKind.CLIENT)!;
@@ -777,13 +600,7 @@ test("provider-executed tools use the last normalized result for extension spans
   const integ = telemetryDev(baseOptions, overrides);
   const callId = "call-provider-tools";
 
-  integ.onStart?.({
-    callId,
-    operationId: "ai.generateText",
-    provider: "openai",
-    modelId: "gpt-4o",
-    messages: [{ role: "user", content: "search" }],
-  });
+  startCall(integ, callId, { messages: [{ role: "user", content: "search" }] });
   integ.onStepStart?.({ callId, stepNumber: 0 });
   integ.onLanguageModelCallEnd?.({
     callId,
@@ -843,20 +660,12 @@ test("provider-executed tools use the last normalized result for extension spans
       },
     ],
   });
-  integ.onStepEnd?.({
-    callId,
-    stepNumber: 0,
-    model,
+  endStep(integ, callId, {
     text: "",
     finishReason: "tool-calls",
     usage: { inputTokens: 3, outputTokens: 1 },
   });
-  await integ.onEnd?.({
-    callId,
-    text: "done",
-    finishReason: "stop",
-    usage: { inputTokens: 3, outputTokens: 1 },
-  });
+  await endCall(integ, callId, { usage: { inputTokens: 3, outputTokens: 1 } });
 
   const spans = spanBatches[0]!;
   const root = spans.find((s) => s.kind === SpanKind.INTERNAL && s.name !== "execute_tool")!;
@@ -910,12 +719,7 @@ test("provider tool observations snapshot callback payloads", async () => {
     providerExecuted: true,
   };
 
-  integ.onStart?.({
-    callId,
-    operationId: "ai.generateText",
-    provider: "openai",
-    modelId: "gpt-4o",
-  });
+  startCall(integ, callId);
   integ.onStepStart?.({ callId, stepNumber: 0 });
   integ.onLanguageModelCallEnd?.({ callId, content: [toolCall, toolResult] });
 
@@ -926,20 +730,8 @@ test("provider tool observations snapshot callback payloads", async () => {
   toolResult.toolName = "mutated_tool";
   toolResult.output.result = "mutated";
 
-  integ.onStepEnd?.({
-    callId,
-    stepNumber: 0,
-    model,
-    text: "",
-    finishReason: "tool-calls",
-    usage: { inputTokens: 1, outputTokens: 1 },
-  });
-  await integ.onEnd?.({
-    callId,
-    text: "done",
-    finishReason: "stop",
-    usage: { inputTokens: 1, outputTokens: 1 },
-  });
+  endStep(integ, callId, { text: "", finishReason: "tool-calls" });
+  await endCall(integ, callId);
 
   const tool = byOperation(spanBatches[0]!, "execute_tool")[0]!;
 
@@ -954,12 +746,7 @@ test("provider-executed tools preserve structured errors and classify invalid MC
   const integ = telemetryDev(baseOptions, overrides);
   const callId = "call-provider-error-shapes";
 
-  integ.onStart?.({
-    callId,
-    operationId: "ai.generateText",
-    provider: "openai",
-    modelId: "gpt-4o",
-  });
+  startCall(integ, callId);
   integ.onStepStart?.({ callId, stepNumber: 0 });
   integ.onLanguageModelCallEnd?.({
     callId,
@@ -1025,16 +812,12 @@ test("provider-executed tools preserve structured errors and classify invalid MC
       },
     ],
   });
-  integ.onStepEnd?.({
-    callId,
-    stepNumber: 0,
-    model,
+  endStep(integ, callId, {
     text: "",
     finishReason: "tool-calls",
     usage: { inputTokens: 3, outputTokens: 1 },
   });
-  await integ.onEnd?.({
-    callId,
+  await endCall(integ, callId, {
     text: "",
     finishReason: "tool-calls",
     usage: { inputTokens: 3, outputTokens: 1 },
@@ -1076,12 +859,7 @@ test("provider-executed tools correlate deferred final results across model call
   const integ = telemetryDev(baseOptions, overrides);
   const callId = "call-provider-deferred";
 
-  integ.onStart?.({
-    callId,
-    operationId: "ai.generateText",
-    provider: "anthropic",
-    modelId: "claude-sonnet",
-  });
+  startCall(integ, callId, claude);
   integ.onStepStart?.({ callId, stepNumber: 0 });
   integ.onLanguageModelCallEnd?.({
     callId,
@@ -1095,14 +873,7 @@ test("provider-executed tools correlate deferred final results across model call
       },
     ],
   });
-  integ.onStepEnd?.({
-    callId,
-    stepNumber: 0,
-    model: { provider: "anthropic", modelId: "claude-sonnet" },
-    text: "",
-    finishReason: "tool-calls",
-    usage: { inputTokens: 1, outputTokens: 1 },
-  });
+  endStep(integ, callId, { model: claude, text: "", finishReason: "tool-calls" });
   integ.onStepStart?.({ callId, stepNumber: 1 });
   integ.onLanguageModelCallEnd?.({
     callId,
@@ -1131,20 +902,12 @@ test("provider-executed tools correlate deferred final results across model call
       },
     ],
   });
-  integ.onStepEnd?.({
-    callId,
+  endStep(integ, callId, {
     stepNumber: 1,
-    model: { provider: "anthropic", modelId: "claude-sonnet" },
-    text: "done",
-    finishReason: "stop",
+    model: claude,
     usage: { inputTokens: 2, outputTokens: 1 },
   });
-  await integ.onEnd?.({
-    callId,
-    text: "done",
-    finishReason: "stop",
-    usage: { inputTokens: 2, outputTokens: 1 },
-  });
+  await endCall(integ, callId, { usage: { inputTokens: 2, outputTokens: 1 } });
 
   const spans = spanBatches[0]!;
   const steps = byOperation(spans, "chat").filter((span) => span.kind === SpanKind.CLIENT);
@@ -1153,7 +916,6 @@ test("provider-executed tools correlate deferred final results across model call
   expect(steps).toHaveLength(2);
   expect(tools).toHaveLength(1);
   expect(tools[0]!.parentSpanContext?.spanId).toBe(spanId(steps[0]!));
-  expect(tools[0]!.parentSpanContext?.spanId).not.toBe(spanId(steps[1]!));
   expect(tools[0]!.attributes["gen_ai.tool.call.arguments"]).toBe(
     JSON.stringify({ code: "print(1)" }),
   );
@@ -1164,8 +926,7 @@ test("provider-executed tools correlate deferred final results across model call
 test("provider results recover the latest matching input from a later generation history", async () => {
   const { spanBatches, overrides } = makeCapture();
   const integ = telemetryDev(baseOptions, overrides);
-  const firstCallId = "call-provider-history-source";
-  const secondCallId = "call-provider-history-result";
+  const callId = "call-provider-history-result";
 
   const providerCall = {
     type: "tool-call",
@@ -1174,30 +935,6 @@ test("provider results recover the latest matching input from a later generation
     input: { query: "latest" },
     providerExecuted: true,
   };
-
-  integ.onStart?.({
-    callId: firstCallId,
-    operationId: "ai.generateText",
-    provider: "openai",
-    modelId: "gpt-4o",
-  });
-  integ.onStepStart?.({ callId: firstCallId, stepNumber: 0 });
-  integ.onLanguageModelCallEnd?.({ callId: firstCallId, content: [providerCall] });
-  integ.onStepEnd?.({
-    callId: firstCallId,
-    stepNumber: 0,
-    model,
-    content: [providerCall],
-    text: "",
-    finishReason: "tool-calls",
-    usage: { inputTokens: 1, outputTokens: 1 },
-  });
-  await integ.onEnd?.({
-    callId: firstCallId,
-    text: "",
-    finishReason: "tool-calls",
-    usage: { inputTokens: 1, outputTokens: 1 },
-  });
 
   const messages = [
     {
@@ -1220,34 +957,16 @@ test("provider results recover the latest matching input from a later generation
     providerExecuted: true,
   };
 
-  integ.onStart?.({
-    callId: secondCallId,
-    operationId: "ai.generateText",
-    provider: "openai",
-    modelId: "gpt-4o",
-    messages,
-  });
-  integ.onStepStart?.({ callId: secondCallId, stepNumber: 0, messages });
-  integ.onLanguageModelCallEnd?.({ callId: secondCallId, content: [providerResult] });
-  integ.onStepEnd?.({
-    callId: secondCallId,
-    stepNumber: 0,
-    model,
+  startCall(integ, callId, { messages });
+  integ.onStepStart?.({ callId, stepNumber: 0, messages });
+  integ.onLanguageModelCallEnd?.({ callId, content: [providerResult] });
+  endStep(integ, callId, {
     content: [providerResult],
-    text: "done",
-    finishReason: "stop",
     usage: { inputTokens: 2, outputTokens: 1 },
   });
-  await integ.onEnd?.({
-    callId: secondCallId,
-    text: "done",
-    finishReason: "stop",
-    usage: { inputTokens: 2, outputTokens: 1 },
-  });
+  await endCall(integ, callId, { usage: { inputTokens: 2, outputTokens: 1 } });
 
-  const resultTool = byOperation(spanBatches.flat(), "execute_tool").find(
-    (span) => span.attributes["gen_ai.tool.call.result"] !== undefined,
-  )!;
+  const resultTool = byOperation(spanBatches[0]!, "execute_tool")[0]!;
 
   expect(resultTool.attributes["gen_ai.tool.call.arguments"]).toBe(
     JSON.stringify({ query: "latest" }),
@@ -1295,31 +1014,12 @@ test.each([
     providerExecuted: true,
   };
 
-  integ.onStart?.({
-    callId,
-    operationId: "ai.generateText",
-    provider: "openai",
-    modelId: "gpt-4o",
-    messages,
-  });
+  startCall(integ, callId, { messages });
   mutate(providerCall);
   integ.onStepStart?.({ callId, stepNumber: 0, messages });
   integ.onLanguageModelCallEnd?.({ callId, content: [providerResult] });
-  integ.onStepEnd?.({
-    callId,
-    stepNumber: 0,
-    model,
-    content: [providerResult],
-    text: "done",
-    finishReason: "stop",
-    usage: { inputTokens: 1, outputTokens: 1 },
-  });
-  await integ.onEnd?.({
-    callId,
-    text: "done",
-    finishReason: "stop",
-    usage: { inputTokens: 1, outputTokens: 1 },
-  });
+  endStep(integ, callId, { content: [providerResult] });
+  await endCall(integ, callId);
 
   const tools = byOperation(spanBatches[0]!, "execute_tool");
 
@@ -1358,32 +1058,11 @@ test("provider result history is not inspected when input recording is disabled"
     providerExecuted: true,
   };
 
-  integ.onStart?.({
-    callId,
-    operationId: "ai.generateText",
-    provider: "openai",
-    modelId: "gpt-4o",
-    instructions: "secret instructions",
-    messages,
-    recordInputs: false,
-  });
+  startCall(integ, callId, { instructions: "secret instructions", messages, recordInputs: false });
   integ.onStepStart?.({ callId, stepNumber: 0, instructions: "secret instructions", messages });
   integ.onLanguageModelCallEnd?.({ callId, content: [providerResult] });
-  integ.onStepEnd?.({
-    callId,
-    stepNumber: 0,
-    model,
-    content: [providerResult],
-    text: "done",
-    finishReason: "stop",
-    usage: { inputTokens: 1, outputTokens: 1 },
-  });
-  await integ.onEnd?.({
-    callId,
-    text: "done",
-    finishReason: "stop",
-    usage: { inputTokens: 1, outputTokens: 1 },
-  });
+  endStep(integ, callId, { content: [providerResult] });
+  await endCall(integ, callId);
 
   const tools = byOperation(spanBatches[0]!, "execute_tool");
 
@@ -1434,30 +1113,11 @@ test("a poisoned latest history input does not reuse stale provider-tool argumen
     providerExecuted: true,
   };
 
-  integ.onStart?.({
-    callId,
-    operationId: "ai.generateText",
-    provider: "openai",
-    modelId: "gpt-4o",
-    messages,
-  });
+  startCall(integ, callId, { messages });
   integ.onStepStart?.({ callId, stepNumber: 0 });
   integ.onLanguageModelCallEnd?.({ callId, content: [providerResult] });
-  integ.onStepEnd?.({
-    callId,
-    stepNumber: 0,
-    model,
-    content: [providerResult],
-    text: "done",
-    finishReason: "stop",
-    usage: { inputTokens: 1, outputTokens: 1 },
-  });
-  await integ.onEnd?.({
-    callId,
-    text: "done",
-    finishReason: "stop",
-    usage: { inputTokens: 1, outputTokens: 1 },
-  });
+  endStep(integ, callId, { content: [providerResult] });
+  await endCall(integ, callId);
 
   const tools = byOperation(spanBatches[0]!, "execute_tool");
 
@@ -1469,59 +1129,43 @@ test("a poisoned latest history input does not reuse stale provider-tool argumen
   );
 });
 
+const reusedIdCall = (query: string) => ({
+  type: "tool-call",
+  toolCallId: "reused-id",
+  toolName: "web_search",
+  input: { query },
+  providerExecuted: true,
+});
+
+const reusedIdResult = (result: string) => ({
+  type: "tool-result",
+  toolCallId: "reused-id",
+  toolName: "web_search",
+  output: { result },
+  providerExecuted: true,
+});
+
 test("provider-executed tools keep repeated call ids distinct across steps", async () => {
   const { spanBatches, overrides } = makeCapture();
   const integ = telemetryDev(baseOptions, overrides);
   const callId = "call-provider-repeated-id";
 
-  integ.onStart?.({
-    callId,
-    operationId: "ai.generateText",
-    provider: "openai",
-    modelId: "gpt-4o",
-  });
+  startCall(integ, callId);
 
   for (let stepNumber = 0; stepNumber < 2; stepNumber++) {
-    const input = { query: `query-${stepNumber}` };
-    const output = { result: `result-${stepNumber}` };
-
     integ.onStepStart?.({ callId, stepNumber });
     integ.onLanguageModelCallEnd?.({
       callId,
-      content: [
-        {
-          type: "tool-call",
-          toolCallId: "reused-id",
-          toolName: "web_search",
-          input,
-          providerExecuted: true,
-        },
-        {
-          type: "tool-result",
-          toolCallId: "reused-id",
-          toolName: "web_search",
-          output,
-          providerExecuted: true,
-        },
-      ],
+      content: [reusedIdCall(`query-${stepNumber}`), reusedIdResult(`result-${stepNumber}`)],
     });
-    integ.onStepEnd?.({
-      callId,
+    endStep(integ, callId, {
       stepNumber,
-      model,
       text: "",
       finishReason: stepNumber === 0 ? "tool-calls" : "stop",
-      usage: { inputTokens: 1, outputTokens: 1 },
     });
   }
 
-  const approvalToolCall = {
-    type: "tool-call",
-    toolCallId: "reused-id",
-    toolName: "web_search",
-    input: { query: "requires-approval" },
-    providerExecuted: true,
-  };
+  const approvalToolCall = reusedIdCall("requires-approval");
 
   const approvalRequest = {
     type: "tool-approval-request",
@@ -1534,22 +1178,14 @@ test("provider-executed tools keep repeated call ids distinct across steps", asy
     callId,
     content: [approvalToolCall, approvalRequest],
   });
-  integ.onStepEnd?.({
-    callId,
+  endStep(integ, callId, {
     stepNumber: 2,
-    model,
     content: [approvalToolCall, approvalRequest],
     text: "",
     finishReason: "tool-calls",
-    usage: { inputTokens: 1, outputTokens: 1 },
   });
 
-  await integ.onEnd?.({
-    callId,
-    text: "done",
-    finishReason: "stop",
-    usage: { inputTokens: 2, outputTokens: 2 },
-  });
+  await endCall(integ, callId, { usage: { inputTokens: 2, outputTokens: 2 } });
 
   const spans = spanBatches[0]!;
   const steps = byOperation(spans, "chat").filter((span) => span.kind === SpanKind.CLIENT);
@@ -1578,64 +1214,23 @@ test("provider results preceding reused calls stay with the older invocation", a
   const integ = telemetryDev(baseOptions, overrides);
   const callId = "call-provider-result-before-reuse";
 
-  const oldCall = {
-    type: "tool-call",
-    toolCallId: "reused-id",
-    toolName: "web_search",
-    input: { query: "old" },
-    providerExecuted: true,
-  };
+  const oldCall = reusedIdCall("old");
+  const oldResult = reusedIdResult("old result");
+  const newCall = reusedIdCall("new");
 
-  const oldResult = {
-    type: "tool-result",
-    toolCallId: "reused-id",
-    toolName: "web_search",
-    output: { result: "old result" },
-    providerExecuted: true,
-  };
-
-  const newCall = {
-    type: "tool-call",
-    toolCallId: "reused-id",
-    toolName: "web_search",
-    input: { query: "new" },
-    providerExecuted: true,
-  };
-
-  integ.onStart?.({
-    callId,
-    operationId: "ai.generateText",
-    provider: "openai",
-    modelId: "gpt-4o",
-  });
+  startCall(integ, callId);
   integ.onStepStart?.({ callId, stepNumber: 0 });
   integ.onLanguageModelCallEnd?.({ callId, content: [oldCall] });
-  integ.onStepEnd?.({
-    callId,
-    stepNumber: 0,
-    model,
-    content: [oldCall],
-    text: "",
-    finishReason: "tool-calls",
-    usage: { inputTokens: 1, outputTokens: 1 },
-  });
+  endStep(integ, callId, { content: [oldCall], text: "", finishReason: "tool-calls" });
   integ.onStepStart?.({ callId, stepNumber: 1 });
   integ.onLanguageModelCallEnd?.({ callId, content: [oldResult, newCall] });
-  integ.onStepEnd?.({
-    callId,
+  endStep(integ, callId, {
     stepNumber: 1,
-    model,
     content: [oldResult, newCall],
     text: "",
     finishReason: "tool-calls",
-    usage: { inputTokens: 1, outputTokens: 1 },
   });
-  await integ.onEnd?.({
-    callId,
-    text: "done",
-    finishReason: "stop",
-    usage: { inputTokens: 2, outputTokens: 2 },
-  });
+  await endCall(integ, callId, { usage: { inputTokens: 2, outputTokens: 2 } });
 
   const tools = byOperation(spanBatches[0]!, "execute_tool");
 
@@ -1662,59 +1257,17 @@ test("provider call and result pairs with reused ids remain distinct in one mode
   const callId = "call-provider-pairs-reused-id";
 
   const content = [
-    {
-      type: "tool-call",
-      toolCallId: "reused-id",
-      toolName: "web_search",
-      input: { query: "first" },
-      providerExecuted: true,
-    },
-    {
-      type: "tool-result",
-      toolCallId: "reused-id",
-      toolName: "web_search",
-      output: { result: "first result" },
-      providerExecuted: true,
-    },
-    {
-      type: "tool-call",
-      toolCallId: "reused-id",
-      toolName: "web_search",
-      input: { query: "second" },
-      providerExecuted: true,
-    },
-    {
-      type: "tool-result",
-      toolCallId: "reused-id",
-      toolName: "web_search",
-      output: { result: "second result" },
-      providerExecuted: true,
-    },
+    reusedIdCall("first"),
+    reusedIdResult("first result"),
+    reusedIdCall("second"),
+    reusedIdResult("second result"),
   ];
 
-  integ.onStart?.({
-    callId,
-    operationId: "ai.generateText",
-    provider: "openai",
-    modelId: "gpt-4o",
-  });
+  startCall(integ, callId);
   integ.onStepStart?.({ callId, stepNumber: 0 });
   integ.onLanguageModelCallEnd?.({ callId, content });
-  integ.onStepEnd?.({
-    callId,
-    stepNumber: 0,
-    model,
-    content,
-    text: "",
-    finishReason: "stop",
-    usage: { inputTokens: 1, outputTokens: 1 },
-  });
-  await integ.onEnd?.({
-    callId,
-    text: "done",
-    finishReason: "stop",
-    usage: { inputTokens: 1, outputTokens: 1 },
-  });
+  endStep(integ, callId, { content, text: "" });
+  await endCall(integ, callId);
 
   const tools = byOperation(spanBatches[0]!, "execute_tool");
 
@@ -1737,29 +1290,9 @@ test("approval fallback omits only the blocked occurrence when ids are reused", 
   const integ = telemetryDev(baseOptions, overrides);
   const callId = "call-provider-reused-approval-fallback";
 
-  const completedCall = {
-    type: "tool-call",
-    toolCallId: "reused-id",
-    toolName: "web_search",
-    input: { query: "completed" },
-    providerExecuted: true,
-  };
-
-  const completedResult = {
-    type: "tool-result",
-    toolCallId: "reused-id",
-    toolName: "web_search",
-    output: { result: "completed result" },
-    providerExecuted: true,
-  };
-
-  const blockedCall = {
-    type: "tool-call",
-    toolCallId: "reused-id",
-    toolName: "web_search",
-    input: { query: "blocked" },
-    providerExecuted: true,
-  };
+  const completedCall = reusedIdCall("completed");
+  const completedResult = reusedIdResult("completed result");
+  const blockedCall = reusedIdCall("blocked");
 
   const content = [
     completedCall,
@@ -1772,29 +1305,11 @@ test("approval fallback omits only the blocked occurrence when ids are reused", 
     },
   ];
 
-  integ.onStart?.({
-    callId,
-    operationId: "ai.generateText",
-    provider: "openai",
-    modelId: "gpt-4o",
-  });
+  startCall(integ, callId);
   integ.onStepStart?.({ callId, stepNumber: 0 });
   integ.onLanguageModelCallEnd?.({ callId, content });
-  integ.onStepEnd?.({
-    callId,
-    stepNumber: 0,
-    model,
-    content,
-    text: "",
-    finishReason: "tool-calls",
-    usage: { inputTokens: 1, outputTokens: 1 },
-  });
-  await integ.onEnd?.({
-    callId,
-    text: "done",
-    finishReason: "stop",
-    usage: { inputTokens: 1, outputTokens: 1 },
-  });
+  endStep(integ, callId, { content, text: "", finishReason: "tool-calls" });
+  await endCall(integ, callId);
 
   const tools = byOperation(spanBatches[0]!, "execute_tool");
 
@@ -1813,21 +1328,8 @@ test("approval cleanup preserves an unresolved same-step occurrence with a reuse
   const integ = telemetryDev(baseOptions, overrides);
   const callId = "call-provider-reused-approval-same-step";
 
-  const unresolvedCall = {
-    type: "tool-call",
-    toolCallId: "reused-id",
-    toolName: "web_search",
-    input: { query: "unresolved" },
-    providerExecuted: true,
-  };
-
-  const blockedCall = {
-    type: "tool-call",
-    toolCallId: "reused-id",
-    toolName: "web_search",
-    input: { query: "blocked" },
-    providerExecuted: true,
-  };
+  const unresolvedCall = reusedIdCall("unresolved");
+  const blockedCall = reusedIdCall("blocked");
 
   const content = [
     unresolvedCall,
@@ -1839,29 +1341,11 @@ test("approval cleanup preserves an unresolved same-step occurrence with a reuse
     },
   ];
 
-  integ.onStart?.({
-    callId,
-    operationId: "ai.generateText",
-    provider: "openai",
-    modelId: "gpt-4o",
-  });
+  startCall(integ, callId);
   integ.onStepStart?.({ callId, stepNumber: 0 });
   integ.onLanguageModelCallEnd?.({ callId, content });
-  integ.onStepEnd?.({
-    callId,
-    stepNumber: 0,
-    model,
-    content,
-    text: "",
-    finishReason: "tool-calls",
-    usage: { inputTokens: 1, outputTokens: 1 },
-  });
-  await integ.onEnd?.({
-    callId,
-    text: "done",
-    finishReason: "stop",
-    usage: { inputTokens: 1, outputTokens: 1 },
-  });
+  endStep(integ, callId, { content, text: "", finishReason: "tool-calls" });
+  await endCall(integ, callId);
 
   const tools = byOperation(spanBatches[0]!, "execute_tool");
 
@@ -1878,29 +1362,9 @@ test("mixed blocked and approved requests bind to reused tool-call occurrences",
   const integ = telemetryDev(baseOptions, overrides);
   const callId = "call-provider-mixed-approval";
 
-  const blockedCall = {
-    type: "tool-call",
-    toolCallId: "reused-id",
-    toolName: "web_search",
-    input: { query: "blocked" },
-    providerExecuted: true,
-  };
-
-  const approvedCall = {
-    type: "tool-call",
-    toolCallId: "reused-id",
-    toolName: "web_search",
-    input: { query: "approved" },
-    providerExecuted: true,
-  };
-
-  const approvedResult = {
-    type: "tool-result",
-    toolCallId: "reused-id",
-    toolName: "web_search",
-    output: { result: "approved result" },
-    providerExecuted: true,
-  };
+  const blockedCall = reusedIdCall("blocked");
+  const approvedCall = reusedIdCall("approved");
+  const approvedResult = reusedIdResult("approved result");
 
   const modelContent = [blockedCall, approvedCall, approvedResult];
   const blockedRequestCall = { ...blockedCall };
@@ -1928,29 +1392,11 @@ test("mixed blocked and approved requests bind to reused tool-call occurrences",
     },
   ];
 
-  integ.onStart?.({
-    callId,
-    operationId: "ai.generateText",
-    provider: "openai",
-    modelId: "gpt-4o",
-  });
+  startCall(integ, callId);
   integ.onStepStart?.({ callId, stepNumber: 0 });
   integ.onLanguageModelCallEnd?.({ callId, content: modelContent });
-  integ.onStepEnd?.({
-    callId,
-    stepNumber: 0,
-    model,
-    content,
-    text: "done",
-    finishReason: "stop",
-    usage: { inputTokens: 1, outputTokens: 1 },
-  });
-  await integ.onEnd?.({
-    callId,
-    text: "done",
-    finishReason: "stop",
-    usage: { inputTokens: 1, outputTokens: 1 },
-  });
+  endStep(integ, callId, { content });
+  await endCall(integ, callId);
 
   const tools = byOperation(spanBatches[0]!, "execute_tool");
 
@@ -1968,29 +1414,9 @@ test("automatic approval responses are consumed once when approval ids are reuse
   const integ = telemetryDev(baseOptions, overrides);
   const callId = "call-provider-reused-approval-id";
 
-  const deniedCall = {
-    type: "tool-call",
-    toolCallId: "reused-id",
-    toolName: "web_search",
-    input: { query: "denied" },
-    providerExecuted: true,
-  };
-
-  const approvedCall = {
-    type: "tool-call",
-    toolCallId: "reused-id",
-    toolName: "web_search",
-    input: { query: "approved" },
-    providerExecuted: true,
-  };
-
-  const approvedResult = {
-    type: "tool-result",
-    toolCallId: "reused-id",
-    toolName: "web_search",
-    output: { result: "approved result" },
-    providerExecuted: true,
-  };
+  const deniedCall = reusedIdCall("denied");
+  const approvedCall = reusedIdCall("approved");
+  const approvedResult = reusedIdResult("approved result");
 
   const modelContent = [deniedCall, approvedCall, approvedResult];
 
@@ -2024,29 +1450,11 @@ test("automatic approval responses are consumed once when approval ids are reuse
     },
   ];
 
-  integ.onStart?.({
-    callId,
-    operationId: "ai.generateText",
-    provider: "openai",
-    modelId: "gpt-4o",
-  });
+  startCall(integ, callId);
   integ.onStepStart?.({ callId, stepNumber: 0 });
   integ.onLanguageModelCallEnd?.({ callId, content: modelContent });
-  integ.onStepEnd?.({
-    callId,
-    stepNumber: 0,
-    model,
-    content,
-    text: "done",
-    finishReason: "stop",
-    usage: { inputTokens: 1, outputTokens: 1 },
-  });
-  await integ.onEnd?.({
-    callId,
-    text: "done",
-    finishReason: "stop",
-    usage: { inputTokens: 1, outputTokens: 1 },
-  });
+  endStep(integ, callId, { content });
+  await endCall(integ, callId);
 
   const tools = byOperation(spanBatches[0]!, "execute_tool");
 
@@ -2080,29 +1488,20 @@ test("approval cleanup preserves older unresolved calls with reused ids", async 
     providerExecuted: true,
   };
 
-  integ.onStart?.({
-    callId,
-    operationId: "ai.generateText",
-    provider: "anthropic",
-    modelId: "claude-sonnet",
-  });
+  startCall(integ, callId, claude);
   integ.onStepStart?.({ callId, stepNumber: 0 });
   integ.onLanguageModelCallEnd?.({ callId, content: [unresolved] });
-  integ.onStepEnd?.({
-    callId,
-    stepNumber: 0,
-    model: { provider: "anthropic", modelId: "claude-sonnet" },
+  endStep(integ, callId, {
+    model: claude,
     content: [unresolved],
     text: "",
     finishReason: "tool-calls",
-    usage: { inputTokens: 1, outputTokens: 1 },
   });
   integ.onStepStart?.({ callId, stepNumber: 1 });
   integ.onLanguageModelCallEnd?.({ callId, content: [awaitingApproval] });
-  integ.onStepEnd?.({
-    callId,
+  endStep(integ, callId, {
     stepNumber: 1,
-    model: { provider: "anthropic", modelId: "claude-sonnet" },
+    model: claude,
     content: [
       awaitingApproval,
       {
@@ -2113,10 +1512,8 @@ test("approval cleanup preserves older unresolved calls with reused ids", async 
     ],
     text: "",
     finishReason: "tool-calls",
-    usage: { inputTokens: 1, outputTokens: 1 },
   });
-  await integ.onEnd?.({
-    callId,
+  await endCall(integ, callId, {
     text: "",
     finishReason: "tool-calls",
     usage: { inputTokens: 2, outputTokens: 2 },
@@ -2153,24 +1550,16 @@ test("provider results match tool names when call ids are reused", async () => {
     providerExecuted: true,
   };
 
-  integ.onStart?.({
-    callId,
-    operationId: "ai.generateText",
-    provider: "openai",
-    modelId: "gpt-4o",
-  });
+  startCall(integ, callId);
 
   for (const [stepNumber, toolCall] of [codeCall, searchCall].entries()) {
     integ.onStepStart?.({ callId, stepNumber });
     integ.onLanguageModelCallEnd?.({ callId, content: [toolCall] });
-    integ.onStepEnd?.({
-      callId,
+    endStep(integ, callId, {
       stepNumber,
-      model,
       content: [toolCall],
       text: "",
       finishReason: "tool-calls",
-      usage: { inputTokens: 1, outputTokens: 1 },
     });
   }
 
@@ -2187,20 +1576,8 @@ test("provider results match tool names when call ids are reused", async () => {
       },
     ],
   });
-  integ.onStepEnd?.({
-    callId,
-    stepNumber: 2,
-    model,
-    text: "done",
-    finishReason: "stop",
-    usage: { inputTokens: 1, outputTokens: 1 },
-  });
-  await integ.onEnd?.({
-    callId,
-    text: "done",
-    finishReason: "stop",
-    usage: { inputTokens: 3, outputTokens: 3 },
-  });
+  endStep(integ, callId, { stepNumber: 2 });
+  await endCall(integ, callId, { usage: { inputTokens: 3, outputTokens: 3 } });
 
   const spans = spanBatches[0]!;
   const steps = byOperation(spans, "chat").filter((span) => span.kind === SpanKind.CLIENT);
@@ -2237,21 +1614,14 @@ test("provider tools awaiting approval are not recorded as failed executions", a
     providerExecuted: true,
   };
 
-  integ.onStart?.({
-    callId,
-    operationId: "ai.generateText",
-    provider: "anthropic",
-    modelId: "claude-sonnet",
-  });
+  startCall(integ, callId, claude);
   integ.onStepStart?.({ callId, stepNumber: 0 });
   integ.onLanguageModelCallEnd?.({
     callId,
     content: [toolCall, deniedToolCall],
   });
-  integ.onStepEnd?.({
-    callId,
-    stepNumber: 0,
-    model: { provider: "anthropic", modelId: "claude-sonnet" },
+  endStep(integ, callId, {
+    model: claude,
     content: [
       toolCall,
       {
@@ -2276,14 +1646,8 @@ test("provider tools awaiting approval are not recorded as failed executions", a
     ],
     text: "",
     finishReason: "tool-calls",
-    usage: { inputTokens: 1, outputTokens: 1 },
   });
-  await integ.onEnd?.({
-    callId,
-    text: "",
-    finishReason: "tool-calls",
-    usage: { inputTokens: 1, outputTokens: 1 },
-  });
+  await endCall(integ, callId, { text: "", finishReason: "tool-calls" });
 
   const spans = spanBatches[0]!;
   const root = spans.find((span) => span.kind === SpanKind.INTERNAL)!;
@@ -2328,39 +1692,25 @@ test("automatically approved provider tools retain deferred results", async () =
     providerExecuted: true,
   };
 
-  integ.onStart?.({
-    callId,
-    operationId: "ai.generateText",
-    provider: "anthropic",
-    modelId: "claude-sonnet",
-  });
+  startCall(integ, callId, claude);
   integ.onStepStart?.({ callId, stepNumber: 0 });
   integ.onLanguageModelCallEnd?.({ callId, content: [toolCall] });
-  integ.onStepEnd?.({
-    callId,
-    stepNumber: 0,
-    model: { provider: "anthropic", modelId: "claude-sonnet" },
+  endStep(integ, callId, {
+    model: claude,
     content: [toolCall, approvalRequest, approvalResponse],
     text: "",
     finishReason: "tool-calls",
-    usage: { inputTokens: 1, outputTokens: 1 },
   });
   integ.onStepStart?.({ callId, stepNumber: 1 });
   integ.onLanguageModelCallEnd?.({ callId, content: [toolResult] });
-  integ.onStepEnd?.({
-    callId,
+  endStep(integ, callId, {
     stepNumber: 1,
-    model: { provider: "anthropic", modelId: "claude-sonnet" },
+    model: claude,
     content: [toolResult],
-    text: "done",
-    finishReason: "stop",
     usage: { inputTokens: 2, outputTokens: 1 },
   });
-  await integ.onEnd?.({
-    callId,
+  await endCall(integ, callId, {
     content: [toolCall, approvalRequest, approvalResponse, toolResult],
-    text: "done",
-    finishReason: "stop",
     usage: { inputTokens: 3, outputTokens: 2 },
   });
 
@@ -2385,12 +1735,7 @@ test("invalid provider tool calls remain observable and retain deferred results"
   const integ = telemetryDev(baseOptions, overrides);
   const callId = "call-provider-invalid";
 
-  integ.onStart?.({
-    callId,
-    operationId: "ai.generateText",
-    provider: "openai",
-    modelId: "gpt-4o",
-  });
+  startCall(integ, callId);
   integ.onStepStart?.({ callId, stepNumber: 0 });
   integ.onLanguageModelCallEnd?.({
     callId,
@@ -2415,14 +1760,7 @@ test("invalid provider tool calls remain observable and retain deferred results"
       },
     ],
   });
-  integ.onStepEnd?.({
-    callId,
-    stepNumber: 0,
-    model: { provider: "openai", modelId: "gpt-4o" },
-    text: "",
-    finishReason: "error",
-    usage: { inputTokens: 1, outputTokens: 1 },
-  });
+  endStep(integ, callId, { text: "", finishReason: "error" });
   integ.onStepStart?.({ callId, stepNumber: 1 });
   integ.onLanguageModelCallEnd?.({
     callId,
@@ -2437,20 +1775,8 @@ test("invalid provider tool calls remain observable and retain deferred results"
       },
     ],
   });
-  integ.onStepEnd?.({
-    callId,
-    stepNumber: 1,
-    model: { provider: "openai", modelId: "gpt-4o" },
-    text: "done",
-    finishReason: "stop",
-    usage: { inputTokens: 2, outputTokens: 1 },
-  });
-  await integ.onEnd?.({
-    callId,
-    text: "done",
-    finishReason: "stop",
-    usage: { inputTokens: 2, outputTokens: 1 },
-  });
+  endStep(integ, callId, { stepNumber: 1, usage: { inputTokens: 2, outputTokens: 1 } });
+  await endCall(integ, callId, { usage: { inputTokens: 2, outputTokens: 1 } });
 
   const spans = spanBatches[0]!;
   const root = spans.find((span) => span.kind === SpanKind.INTERNAL)!;
@@ -2486,13 +1812,7 @@ test("invalid provider tool details honor disabled input capture", async () => {
   const integ = telemetryDev(baseOptions, overrides);
   const callId = "call-provider-invalid-redacted";
 
-  integ.onStart?.({
-    callId,
-    operationId: "ai.generateText",
-    provider: "openai",
-    modelId: "gpt-4o",
-    recordInputs: false,
-  });
+  startCall(integ, callId, { recordInputs: false });
   integ.onStepStart?.({ callId, stepNumber: 0 });
   integ.onLanguageModelCallEnd?.({
     callId,
@@ -2508,78 +1828,15 @@ test("invalid provider tool details honor disabled input capture", async () => {
       },
     ],
   });
-  integ.onStepEnd?.({
-    callId,
-    stepNumber: 0,
-    model,
-    text: "",
-    finishReason: "tool-calls",
-    usage: { inputTokens: 1, outputTokens: 1 },
-  });
-  await integ.onEnd?.({
-    callId,
-    text: "",
-    finishReason: "tool-calls",
-    usage: { inputTokens: 1, outputTokens: 1 },
-  });
+  endStep(integ, callId, { text: "", finishReason: "tool-calls" });
+  await endCall(integ, callId, { text: "", finishReason: "tool-calls" });
 
   const tool = byOperation(spanBatches[0]!, "execute_tool")[0]!;
 
   expect(tool.attributes["gen_ai.tool.call.arguments"]).toBeUndefined();
   expect(tool.attributes["error.type"]).toBe("Error");
   expect(event(tool, "exception")?.attributes?.["exception.message"]).toBe("Tool execution failed");
-  expect(JSON.stringify({ attributes: tool.attributes, events: tool.events })).not.toContain(
-    "private rejected input",
-  );
-});
-
-test("pending provider tools remain incomplete when a call ends without a final result", async () => {
-  const { spanBatches, overrides } = makeCapture();
-  const integ = telemetryDev(baseOptions, overrides);
-  const callId = "call-provider-unresolved";
-
-  integ.onStart?.({
-    callId,
-    operationId: "ai.generateText",
-    provider: "anthropic",
-    modelId: "claude-sonnet",
-  });
-  integ.onStepStart?.({ callId, stepNumber: 0 });
-  integ.onLanguageModelCallEnd?.({
-    callId,
-    content: [
-      {
-        type: "tool-call",
-        toolCallId: "pending-result",
-        toolName: "code_execution",
-        input: { code: "wait()" },
-        providerExecuted: true,
-      },
-    ],
-  });
-  integ.onStepEnd?.({
-    callId,
-    stepNumber: 0,
-    model: { provider: "anthropic", modelId: "claude-sonnet" },
-    text: "",
-    finishReason: "stop",
-    usage: { inputTokens: 1, outputTokens: 1 },
-  });
-  await integ.onEnd?.({
-    callId,
-    text: "",
-    finishReason: "stop",
-    usage: { inputTokens: 1, outputTokens: 1 },
-  });
-
-  const tool = byOperation(spanBatches[0]!, "execute_tool")[0]!;
-
-  expect(tool.status.code).toBe(SpanStatusCode.UNSET);
-  expect(tool.attributes["error.type"]).toBeUndefined();
-  expect(event(tool, "exception")).toBeUndefined();
-  expect(event(tool, "tool.result_unobserved")?.attributes?.["log.message"]).toBe(
-    "Provider tool result was not observed",
-  );
+  expect(exported([tool])).not.toContain("private rejected input");
 });
 
 test("terminal errors retain concrete provider results and suppress provisional calls", async () => {
@@ -2587,12 +1844,7 @@ test("terminal errors retain concrete provider results and suppress provisional 
   const integ = telemetryDev(baseOptions, overrides);
   const callId = "call-provider-approval-error";
 
-  integ.onStart?.({
-    callId,
-    operationId: "ai.generateText",
-    provider: "anthropic",
-    modelId: "claude-sonnet",
-  });
+  startCall(integ, callId, claude);
   integ.onStepStart?.({ callId, stepNumber: 0 });
   integ.onLanguageModelCallEnd?.({
     callId,
@@ -2631,9 +1883,6 @@ test("terminal errors retain concrete provider results and suppress provisional 
   const tools = byOperation(spans, "execute_tool");
 
   expect(tools).toHaveLength(1);
-  expect(
-    tools.find((span) => span.attributes["gen_ai.tool.call.id"] === "approval-pending"),
-  ).toBeUndefined();
 
   const completed = tools.find(
     (span) => span.attributes["gen_ai.tool.call.id"] === "provider-completed",
@@ -2643,129 +1892,83 @@ test("terminal errors retain concrete provider results and suppress provisional 
   expect(root.attributes["gen_ai.operation.name"]).toBe("invoke_agent");
 });
 
-test("confirmed pending provider tools survive error and abort termination", async () => {
-  const errorCapture = makeCapture();
-  const errorInteg = telemetryDev(baseOptions, errorCapture.overrides);
-  const errorCallId = "call-provider-pending-error";
+test.each([
+  {
+    name: "ends",
+    start: {},
+    finish: endCall,
+    rootStatus: SpanStatusCode.UNSET,
+  },
+  {
+    name: "fails",
+    start: { recordOutputs: false },
+    finish: (integ: V7Integration, callId: string) =>
+      integ.onError?.({ callId, error: new Error("secret failure") }),
+    rootStatus: SpanStatusCode.ERROR,
+    rootMessage: "Generation failed",
+  },
+  {
+    name: "aborts",
+    start: { operationId: "ai.streamText" },
+    finish: (integ: V7Integration, callId: string) => integ.onAbort?.({ callId }),
+    rootStatus: SpanStatusCode.UNSET,
+  },
+])(
+  "confirmed pending provider tools remain incomplete when the call $name",
+  async ({ start, finish, rootStatus, rootMessage }) => {
+    const { spanBatches, overrides } = makeCapture();
+    const integ = telemetryDev(baseOptions, overrides);
+    const callId = "call-provider-pending";
 
-  const errorToolCall = {
-    type: "tool-call",
-    toolCallId: "pending-error",
-    toolName: "code_execution",
-    input: { code: "fail()" },
-    providerExecuted: true,
-  };
+    const toolCall = {
+      type: "tool-call",
+      toolCallId: "pending-result",
+      toolName: "code_execution",
+      input: { code: "wait()" },
+      providerExecuted: true,
+    };
 
-  errorInteg.onStart?.({
-    callId: errorCallId,
-    operationId: "ai.generateText",
-    provider: "anthropic",
-    modelId: "claude-sonnet",
-    recordOutputs: false,
-  });
-  errorInteg.onStepStart?.({ callId: errorCallId, stepNumber: 0 });
-  errorInteg.onLanguageModelCallEnd?.({
-    callId: errorCallId,
-    content: [errorToolCall],
-  });
-  errorInteg.onStepEnd?.({
-    callId: errorCallId,
-    stepNumber: 0,
-    model: { provider: "anthropic", modelId: "claude-sonnet" },
-    content: [errorToolCall],
-    text: "",
-    finishReason: "tool-calls",
-    usage: { inputTokens: 1, outputTokens: 1 },
-  });
-  await errorInteg.onError?.({ callId: errorCallId, error: new Error("secret failure") });
+    startCall(integ, callId, { ...claude, ...start });
+    integ.onStepStart?.({ callId, stepNumber: 0 });
+    integ.onLanguageModelCallEnd?.({ callId, content: [toolCall] });
+    endStep(integ, callId, {
+      model: claude,
+      content: [toolCall],
+      text: "",
+      finishReason: "tool-calls",
+    });
+    await finish(integ, callId);
 
-  const errorSpans = errorCapture.spanBatches[0]!;
+    const spans = spanBatches[0]!;
 
-  const errorRoot = errorSpans.find(
-    (span) => span.kind === SpanKind.INTERNAL && span.name !== "execute_tool",
-  )!;
+    const root = spans.find(
+      (span) => span.kind === SpanKind.INTERNAL && span.name !== "execute_tool",
+    )!;
 
-  const errorStep = byOperation(errorSpans, "chat").find((span) => span.kind === SpanKind.CLIENT)!;
-  const incompleteTool = byOperation(errorSpans, "execute_tool")[0]!;
+    const step = byOperation(spans, "chat").find((span) => span.kind === SpanKind.CLIENT)!;
+    const tool = byOperation(spans, "execute_tool")[0]!;
 
-  expect(errorRoot.attributes["gen_ai.operation.name"]).toBe("invoke_agent");
-  expect(event(errorRoot, "exception")?.attributes?.["exception.message"]).toBe(
-    "Generation failed",
-  );
-  expect(incompleteTool.parentSpanContext?.spanId).toBe(spanId(errorStep));
-  expect(incompleteTool.status.code).toBe(SpanStatusCode.UNSET);
-  expect(incompleteTool.attributes["error.type"]).toBeUndefined();
-  expect(event(incompleteTool, "exception")).toBeUndefined();
-  expect(event(incompleteTool, "tool.result_unobserved")?.attributes?.["log.message"]).toBe(
-    "Provider tool result was not observed",
-  );
-  expect(JSON.stringify(errorSpans.map((span) => span.events))).not.toContain("secret failure");
-
-  const abortCapture = makeCapture();
-  const abortInteg = telemetryDev(baseOptions, abortCapture.overrides);
-  const abortCallId = "call-provider-pending-abort";
-
-  const abortToolCall = {
-    type: "tool-call",
-    toolCallId: "pending-abort",
-    toolName: "code_execution",
-    input: { code: "wait()" },
-    providerExecuted: true,
-  };
-
-  abortInteg.onStart?.({
-    callId: abortCallId,
-    operationId: "ai.streamText",
-    provider: "anthropic",
-    modelId: "claude-sonnet",
-  });
-  abortInteg.onStepStart?.({ callId: abortCallId, stepNumber: 0 });
-  abortInteg.onLanguageModelCallEnd?.({
-    callId: abortCallId,
-    content: [abortToolCall],
-  });
-  abortInteg.onStepEnd?.({
-    callId: abortCallId,
-    stepNumber: 0,
-    model: { provider: "anthropic", modelId: "claude-sonnet" },
-    content: [abortToolCall],
-    text: "",
-    finishReason: "tool-calls",
-    usage: { inputTokens: 1, outputTokens: 1 },
-  });
-  await abortInteg.onAbort?.({ callId: abortCallId });
-
-  const abortSpans = abortCapture.spanBatches[0]!;
-
-  const abortRoot = abortSpans.find(
-    (span) => span.kind === SpanKind.INTERNAL && span.name !== "execute_tool",
-  )!;
-
-  const abortStep = byOperation(abortSpans, "chat").find((span) => span.kind === SpanKind.CLIENT)!;
-  const abortedTool = byOperation(abortSpans, "execute_tool")[0]!;
-
-  expect(abortRoot.attributes["gen_ai.operation.name"]).toBe("invoke_agent");
-  expect(abortedTool.parentSpanContext?.spanId).toBe(spanId(abortStep));
-  expect(abortedTool.status.code).toBe(SpanStatusCode.UNSET);
-  expect(abortedTool.attributes["error.type"]).toBeUndefined();
-  expect(event(abortedTool, "exception")).toBeUndefined();
-  expect(event(abortedTool, "tool.result_unobserved")?.attributes?.["log.message"]).toBe(
-    "Provider tool result was not observed",
-  );
-  expect(abortSpans.every((span) => span.status.code !== SpanStatusCode.ERROR)).toBe(true);
-});
+    expect(root.attributes["gen_ai.operation.name"]).toBe("invoke_agent");
+    expect(root.status.code).toBe(rootStatus);
+    expect(event(root, "exception")?.attributes?.["exception.message"]).toBe(rootMessage);
+    expect(step.status.code).toBe(SpanStatusCode.UNSET);
+    expect(tool.parentSpanContext?.spanId).toBe(spanId(step));
+    expect(tool.status.code).toBe(SpanStatusCode.UNSET);
+    expect(tool.attributes["error.type"]).toBeUndefined();
+    expect(event(tool, "exception")).toBeUndefined();
+    expect(event(tool, "tool.result_unobserved")?.attributes?.["log.message"]).toBe(
+      "Provider tool result was not observed",
+    );
+    expect(exported(spans)).not.toContain("secret failure");
+  },
+);
 
 test("abort before step confirmation omits provisional provider calls", async () => {
   const { spanBatches, overrides } = makeCapture();
   const integ = telemetryDev(baseOptions, overrides);
   const callId = "call-provider-provisional-abort";
 
-  integ.onStart?.({
-    callId,
-    operationId: "ai.streamText",
-    provider: "anthropic",
-    modelId: "claude-sonnet",
-  });
+  startCall(integ, callId, { operationId: "ai.streamText", ...claude });
   integ.onStepStart?.({ callId, stepNumber: 0 });
   integ.onLanguageModelCallEnd?.({
     callId,
@@ -2793,20 +1996,10 @@ test("onError marks root and open step failed and a later onEnd for the same cal
   const integ = telemetryDev(baseOptions, overrides);
   const callId = "call-err";
 
-  integ.onStart?.({
-    callId,
-    operationId: "ai.generateText",
-    provider: "openai",
-    modelId: "gpt-4o",
-  });
+  startCall(integ, callId);
   integ.onStepStart?.({ callId, provider: "openai", modelId: "gpt-4o", stepNumber: 0 });
   await integ.onError?.({ callId, error: new Error("stream died") });
-  await integ.onEnd?.({
-    callId,
-    text: "ignored",
-    finishReason: "stop",
-    usage: { inputTokens: 1, outputTokens: 1 },
-  });
+  await endCall(integ, callId, { text: "ignored" });
 
   expect(spanBatches).toHaveLength(1);
   const spans = spanBatches[0]!;
@@ -2862,12 +2055,7 @@ test.each([
   const integ = telemetryDev(baseOptions, overrides);
   const callId = "call-provider-error";
 
-  integ.onStart?.({
-    callId,
-    operationId: "ai.generateText",
-    provider: "openai",
-    modelId: "gpt-4o",
-  });
+  startCall(integ, callId);
   integ.onStepStart?.({ callId, provider: "openai", modelId: "gpt-4o", stepNumber: 0 });
   await integ.onError?.({ callId, error });
 
@@ -2881,12 +2069,7 @@ test("onAbort ends the open step, keeps root UNSET, and emits generation.summary
   const integ = telemetryDev(baseOptions, overrides);
   const callId = "call-abort";
 
-  integ.onStart?.({
-    callId,
-    operationId: "ai.generateText",
-    provider: "openai",
-    modelId: "gpt-4o",
-  });
+  startCall(integ, callId);
   integ.onStepStart?.({ callId, provider: "openai", modelId: "gpt-4o", stepNumber: 0 });
   await integ.onAbort?.({ callId, steps: [] });
 
@@ -2894,7 +2077,6 @@ test("onAbort ends the open step, keeps root UNSET, and emits generation.summary
   const spans = spanBatches[0]!;
   const root = spans.find((s) => s.kind === SpanKind.INTERNAL)!;
   const step = spans.find((s) => s.kind === SpanKind.CLIENT)!;
-  expect(step).toBeDefined();
   expect(step.attributes["gen_ai.operation.name"]).toBe("chat");
   expect(step.attributes["gen_ai.provider.name"]).toBe("openai");
   expect(step.attributes["gen_ai.request.model"]).toBe("gpt-4o");
@@ -3028,7 +2210,6 @@ test("embedMany records usage only on provider-call children", async () => {
   for (const child of children) {
     expect(child.name).toBe("embeddings");
     expect(child.attributes["gen_ai.operation.name"]).toBe("embeddings");
-    expect(child.attributes["gen_ai.usage.input_tokens"]).toBeDefined();
   }
 
   expect(
@@ -3125,56 +2306,6 @@ test("rerank onError preserves rerank root operation and fails the open rerank c
   expect(rerank.attributes["gen_ai.request.model"]).toBe("rerank-english-v3.0");
 });
 
-test("onError preserves open object and embed child classification attrs", async () => {
-  const objectCapture = makeCapture();
-  const objectInteg = telemetryDev(baseOptions, objectCapture.overrides);
-  objectInteg.onStart?.({
-    callId: "call-object-error",
-    operationId: "ai.generateObject",
-    provider: "openai",
-    modelId: "gpt-4o",
-  });
-  objectInteg.onObjectStepStart?.({
-    callId: "call-object-error",
-    provider: "openai",
-    modelId: "gpt-4o",
-  });
-  await objectInteg.onError?.({
-    callId: "call-object-error",
-    error: new Error("object died"),
-  });
-  const objectChild = objectCapture.spanBatches[0]!.find((s) => s.kind === SpanKind.CLIENT)!;
-  expect(objectChild.status.code).toBe(SpanStatusCode.ERROR);
-  expect(objectChild.attributes["gen_ai.operation.name"]).toBe("chat");
-  expect(objectChild.attributes["gen_ai.provider.name"]).toBe("openai");
-  expect(objectChild.attributes["gen_ai.request.model"]).toBe("gpt-4o");
-  expect(objectChild.attributes["gen_ai.output.type"]).toBe("json");
-
-  const embedCapture = makeCapture();
-  const embedInteg = telemetryDev(baseOptions, embedCapture.overrides);
-  embedInteg.onStart?.({
-    callId: "call-embed-error",
-    operationId: "ai.embed",
-    provider: "openai",
-    modelId: "text-embedding-3-small",
-  });
-  embedInteg.onEmbedStart?.({
-    callId: "call-embed-error",
-    embedCallId: "embed-err",
-    provider: "openai",
-    modelId: "text-embedding-3-small",
-  });
-  await embedInteg.onError?.({
-    callId: "call-embed-error",
-    error: new Error("embed died"),
-  });
-  const embedChild = embedCapture.spanBatches[0]!.find((s) => s.kind === SpanKind.CLIENT)!;
-  expect(embedChild.status.code).toBe(SpanStatusCode.ERROR);
-  expect(embedChild.attributes["gen_ai.operation.name"]).toBe("embeddings");
-  expect(embedChild.attributes["gen_ai.provider.name"]).toBe("openai");
-  expect(embedChild.attributes["gen_ai.request.model"]).toBe("text-embedding-3-small");
-});
-
 test("model warning details are redacted when payload capture is disabled", async () => {
   const { spanBatches, overrides } = makeCapture();
   const integ = telemetryDev(baseOptions, overrides);
@@ -3190,30 +2321,10 @@ test("model warning details are redacted when payload capture is disabled", asyn
     ["call-warning-inputs-off", false, true],
     ["call-warning-outputs-off", true, false],
   ] as const) {
-    integ.onStart?.({
-      callId,
-      operationId: "ai.generateText",
-      provider: "openai",
-      modelId: "gpt-4o",
-      recordInputs,
-      recordOutputs,
-    });
+    startCall(integ, callId, { recordInputs, recordOutputs });
     integ.onStepStart?.({ callId, stepNumber: 0 });
-    integ.onStepEnd?.({
-      callId,
-      stepNumber: 0,
-      model,
-      text: "done",
-      finishReason: "stop",
-      usage: { inputTokens: 1, outputTokens: 1 },
-      warnings,
-    });
-    await integ.onEnd?.({
-      callId,
-      text: "done",
-      finishReason: "stop",
-      usage: { inputTokens: 1, outputTokens: 1 },
-    });
+    endStep(integ, callId, { warnings });
+    await endCall(integ, callId);
   }
 
   const redactedStep = spanBatches[0]!.find((span) => span.kind === SpanKind.CLIENT)!;
@@ -3268,11 +2379,8 @@ test("recordInputs and recordOutputs false omit message and tool payload attrs b
     input: { q: "local-error-secret-in" },
   };
 
-  integ.onStart?.({
-    callId,
-    operationId: "ai.generateText",
+  startCall(integ, callId, {
     provider: "openai",
-    modelId: "gpt-4o",
     messages: [{ role: "user", content: "secret root in" }],
     recordInputs: false,
     recordOutputs: false,
@@ -3365,19 +2473,13 @@ test("recordInputs and recordOutputs false omit message and tool payload attrs b
     toolExecutionMs: 25,
     toolOutput: { type: "tool-error", error: new Error("local-error-secret-out") },
   });
-  integ.onStepEnd?.({
-    callId,
-    stepNumber: 0,
-    model,
+  endStep(integ, callId, {
     text: "secret step out",
-    finishReason: "stop",
     response: { id: "redact-r", modelId: "gpt-4o" },
     usage: { inputTokens: 9, outputTokens: 4 },
   });
-  await integ.onEnd?.({
-    callId,
+  await endCall(integ, callId, {
     text: "secret root out",
-    finishReason: "stop",
     usage: { inputTokens: 9, outputTokens: 4 },
   });
 
@@ -3413,9 +2515,7 @@ test("recordInputs and recordOutputs false omit message and tool payload attrs b
     );
   }
 
-  expect(
-    JSON.stringify(spans.map((span) => ({ attributes: span.attributes, events: span.events }))),
-  ).not.toContain("secret");
+  expect(exported(spans)).not.toContain("secret");
 
   expect(root.attributes["gen_ai.provider.name"]).toBe("openai");
   expect(step.attributes["gen_ai.usage.input_tokens"]).toBe(9);
@@ -3437,15 +2537,6 @@ test("recordInputs and recordOutputs false omit message and tool payload attrs b
     ["tc-error", "search"],
   ]);
 });
-
-const maskSecrets = (value: unknown): unknown =>
-  typeof value === "string"
-    ? value.replaceAll("secret", "[masked]")
-    : Array.isArray(value)
-      ? value.map(maskSecrets)
-      : value !== null && typeof value === "object"
-        ? Object.fromEntries(Object.entries(value).map(([key, item]) => [key, maskSecrets(item)]))
-        : value;
 
 const exported = (spans: ReadableSpan[]) =>
   JSON.stringify(spans.map((span) => ({ attributes: span.attributes, events: span.events })));
@@ -3476,14 +2567,7 @@ test("the mask rewrites every exported payload", async () => {
 
   const history = [{ role: "assistant", content: [providerCall] }];
 
-  integ.onStart?.({
-    callId: "text",
-    operationId: "ai.generateText",
-    provider: "openai",
-    modelId: "gpt-4o",
-    instructions: "secret instructions",
-    messages: history,
-  });
+  startCall(integ, "text", { instructions: "secret instructions", messages: history });
   integ.onStepStart?.({
     callId: "text",
     stepNumber: 0,
@@ -3557,21 +2641,11 @@ test("the mask rewrites every exported payload", async () => {
     toolExecutionMs: 5,
     toolOutput: { type: "tool-error", error: new Error("cannot read secret file") },
   });
-  integ.onStepEnd?.({
-    callId: "text",
-    stepNumber: 0,
-    model,
+  endStep(integ, "text", {
     text: "secret step out",
-    finishReason: "stop",
-    usage: { inputTokens: 1, outputTokens: 1 },
     warnings: [{ type: "other", message: "secret warning" }],
   });
-  await integ.onEnd?.({
-    callId: "text",
-    text: "secret root out",
-    finishReason: "stop",
-    usage: { inputTokens: 1, outputTokens: 1 },
-  });
+  await endCall(integ, "text", { text: "secret root out" });
 
   integ.onStart?.({
     callId: "object",
@@ -3633,12 +2707,7 @@ test("the mask rewrites every exported payload", async () => {
     usage: { inputTokens: 1, outputTokens: 1 },
   });
 
-  integ.onStart?.({
-    callId: "failed",
-    operationId: "ai.generateText",
-    provider: "openai",
-    modelId: "gpt-4o",
-  });
+  startCall(integ, "failed");
   integ.onStepStart?.({ callId: "failed", stepNumber: 0 });
   await integ.onError?.({ callId: "failed", error: new Error("secret stream failure") });
 
@@ -3729,13 +2798,7 @@ test("a throwing mask omits payloads and generic error text replaces messages", 
     overrides,
   );
 
-  integ.onStart?.({
-    callId: "call",
-    operationId: "ai.generateText",
-    provider: "openai",
-    modelId: "gpt-4o",
-    messages: [{ role: "user", content: "secret in" }],
-  });
+  startCall(integ, "call", { messages: [{ role: "user", content: "secret in" }] });
   integ.onStepStart?.({ callId: "call", stepNumber: 0 });
   integ.onToolExecutionEnd?.({
     callId: "call",
@@ -3743,21 +2806,11 @@ test("a throwing mask omits payloads and generic error text replaces messages", 
     toolExecutionMs: 5,
     toolOutput: { type: "tool-error", error: new Error("cannot read secret file") },
   });
-  integ.onStepEnd?.({
-    callId: "call",
-    stepNumber: 0,
-    model,
+  endStep(integ, "call", {
     text: "secret out",
-    finishReason: "stop",
-    usage: { inputTokens: 1, outputTokens: 1 },
     warnings: [{ type: "other", message: "secret warning" }],
   });
-  await integ.onEnd?.({
-    callId: "call",
-    text: "secret out",
-    finishReason: "stop",
-    usage: { inputTokens: 1, outputTokens: 1 },
-  });
+  await endCall(integ, "call", { text: "secret out" });
 
   const spans = spanBatches[0]!;
   const tool = byOperation(spans, "execute_tool")[0]!;
@@ -3800,13 +2853,7 @@ test("a provider-tool input the mask omits is not replaced from history", async 
     },
   ];
 
-  integ.onStart?.({
-    callId: "call",
-    operationId: "ai.generateText",
-    provider: "openai",
-    modelId: "gpt-4o",
-    messages: history,
-  });
+  startCall(integ, "call", { messages: history });
   integ.onStepStart?.({ callId: "call", stepNumber: 0, messages: history });
   integ.onLanguageModelCallEnd?.({
     callId: "call",
@@ -3821,20 +2868,8 @@ test("a provider-tool input the mask omits is not replaced from history", async 
       },
     ],
   });
-  integ.onStepEnd?.({
-    callId: "call",
-    stepNumber: 0,
-    model,
-    text: "done",
-    finishReason: "stop",
-    usage: { inputTokens: 1, outputTokens: 1 },
-  });
-  await integ.onEnd?.({
-    callId: "call",
-    text: "done",
-    finishReason: "stop",
-    usage: { inputTokens: 1, outputTokens: 1 },
-  });
+  endStep(integ, "call");
+  await endCall(integ, "call");
 
   const tool = byOperation(spanBatches[0]!, "execute_tool")[0]!;
 
@@ -3872,23 +2907,12 @@ test("v7 exports session spans only when the configured sampler selects them", a
         SamplingDecision.RECORD_AND_SAMPLED
       )
         expected.push(id, id);
-      integ.onStart?.({
-        callId,
-        operationId: "ai.generateText",
-        provider: "openai",
-        modelId: "gpt-4o",
+      startCall(integ, callId, {
         messages: [{ role: "user", content: "hi" }],
         runtimeContext: { sessionId },
       });
       integ.onStepStart?.({ callId, stepNumber: 0 });
-      integ.onStepEnd?.({
-        callId,
-        stepNumber: 0,
-        model,
-        text: "ok",
-        finishReason: "stop",
-        usage: { inputTokens: 1, outputTokens: 1 },
-      });
+      endStep(integ, callId, { text: "ok" });
       await integ.onEnd?.({ callId, text: "ok", finishReason: "stop" });
     }
 
@@ -3967,12 +2991,10 @@ test.each([
       );
     }
 
-    const exported = JSON.stringify(
-      spanBatches[0]!.map((span) => ({ attributes: span.attributes, events: span.events })),
-    );
+    const text = exported(spanBatches[0]!);
 
-    expect(/private-action|private-policy/.test(exported)).toBe(recordInputs);
-    expect(exported.includes("probability")).toBe(recordOutputs);
+    expect(/private-action|private-policy/.test(text)).toBe(recordInputs);
+    expect(text.includes("probability")).toBe(recordOutputs);
   },
 );
 
@@ -4167,13 +3189,7 @@ test("executeTool runs the tool inside its span and the tool end finishes that s
     const toolCall = { toolCallId: "t-exec", toolName: "lookup", input: { q: "x" } };
     let activeSpanId: string | undefined;
 
-    integ.onStart?.({
-      callId,
-      operationId: "ai.generateText",
-      provider: "openai",
-      modelId: "gpt-4o",
-      messages: [{ role: "user", content: "go" }],
-    });
+    startCall(integ, callId, { messages: [{ role: "user", content: "go" }] });
     integ.onStepStart?.({ callId, stepNumber: 0 });
     integ.onToolExecutionStart?.({ callId, toolCall });
 
@@ -4195,21 +3211,13 @@ test("executeTool runs the tool inside its span and the tool end finishes that s
       toolOutput: { type: "tool-result", output: { ok: true } },
     });
     vi.setSystemTime(3_000);
-    integ.onStepEnd?.({
-      callId,
-      stepNumber: 0,
-      model,
+    endStep(integ, callId, {
       text: "",
       finishReason: "tool-calls",
       response: { id: "r-exec", modelId: "gpt-4o" },
       usage: { inputTokens: 3, outputTokens: 1 },
     });
-    await integ.onEnd?.({
-      callId,
-      text: "done",
-      finishReason: "stop",
-      usage: { inputTokens: 3, outputTokens: 1 },
-    });
+    await endCall(integ, callId, { usage: { inputTokens: 3, outputTokens: 1 } });
 
     expect(result).toBe("tool output");
     const spans = spanBatches[0]!;
@@ -4236,29 +3244,14 @@ test("a step that ends without onStepStart gets a span that starts with the trac
   vi.useFakeTimers({ toFake: ["Date"], now: 1_000 });
 
   try {
-    integ.onStart?.({
-      callId,
-      operationId: "ai.generateText",
-      provider: "openai",
-      modelId: "gpt-4o",
-      messages: [{ role: "user", content: "hi" }],
-    });
+    startCall(integ, callId, { messages: [{ role: "user", content: "hi" }] });
     vi.setSystemTime(2_000);
-    integ.onStepEnd?.({
-      callId,
-      stepNumber: 0,
-      model,
+    endStep(integ, callId, {
       text: "hello",
-      finishReason: "stop",
       response: { id: "r-no-start", modelId: "gpt-4o" },
       usage: { inputTokens: 2, outputTokens: 1 },
     });
-    await integ.onEnd?.({
-      callId,
-      text: "hello",
-      finishReason: "stop",
-      usage: { inputTokens: 2, outputTokens: 1 },
-    });
+    await endCall(integ, callId, { text: "hello", usage: { inputTokens: 2, outputTokens: 1 } });
   } finally {
     vi.useRealTimers();
   }
@@ -4271,8 +3264,6 @@ test("a step that ends without onStepStart gets a span that starts with the trac
   expect(steps[0]!.startTime).toEqual(root.startTime);
   expect(steps[0]!.attributes["gen_ai.usage.input_tokens"]).toBe(2);
 });
-
-type V7Integration = ReturnType<typeof telemetryDev>;
 
 const gateway = (modelId: string) => ({ provider: "gateway", modelId });
 const embedModel = gateway("openai/text-embedding-3-small");
@@ -4332,6 +3323,11 @@ const gatewayRuns = [
   },
   {
     operation: "generateObject",
+    stepAttributes: {
+      "gen_ai.operation.name": "chat",
+      "gen_ai.request.model": "openai/gpt-4o",
+      "gen_ai.output.type": "json",
+    },
     start: (integ: V7Integration, callId: string) => {
       integ.onStart?.({
         callId,
@@ -4361,6 +3357,10 @@ const gatewayRuns = [
   },
   {
     operation: "embed",
+    stepAttributes: {
+      "gen_ai.operation.name": "embeddings",
+      "gen_ai.request.model": "openai/text-embedding-3-small",
+    },
     start: (integ: V7Integration, callId: string) => {
       integ.onStart?.({ callId, operationId: "ai.embed", ...embedModel, value: "a" });
       integ.onEmbedStart?.({ callId, embedCallId: "e-gateway", ...embedModel });
@@ -4459,8 +3459,8 @@ test.each(gatewayRuns)(
 // Each step end rewrites or keeps its own provider, so only a step an error leaves open shows the
 // label from its start event.
 test.each(gatewayRuns)(
-  "ai@7 $operation relabels the gateway provider on a step an error leaves open",
-  async ({ operation, start }) => {
+  "ai@7 $operation fails a step an error leaves open and keeps its attributes and gateway label",
+  async ({ operation, start, stepAttributes = {} }) => {
     const { spanBatches, overrides } = makeCapture();
     const integ = telemetryDev(baseOptions, overrides);
     const callId = `gateway-${operation}-error`;
@@ -4469,5 +3469,8 @@ test.each(gatewayRuns)(
     await integ.onError?.({ callId, error: new Error("provider down") });
 
     expectGatewayRootAndStep(spanBatches[0]!);
+    const step = spanBatches[0]!.find((s) => s.kind === SpanKind.CLIENT)!;
+    expect(step.status.code).toBe(SpanStatusCode.ERROR);
+    expect(step.attributes).toMatchObject(stepAttributes);
   },
 );
