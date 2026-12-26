@@ -16,7 +16,22 @@ export type JsonValue =
 // Helpers shared by the two package entries (`.` → ai@7, `./v6` → ai@6). They live in their own
 // module because the entries must not import each other.
 
-export function readId(value: JsonValue): string | null {
+/** Splits the user and session ids from the metadata that the app gives a call. */
+export function readMetadata(metadata: Record<string, JsonValue> | undefined): {
+  userId: string | null;
+  sessionId: string | null;
+  restMetadata: Record<string, JsonValue> | undefined;
+} {
+  const { userId, sessionId, ...rest } = metadata ?? {};
+
+  return {
+    userId: readId(userId),
+    sessionId: readId(sessionId),
+    restMetadata: Object.keys(rest).length > 0 ? rest : undefined,
+  };
+}
+
+function readId(value: JsonValue): string | null {
   if (typeof value === "string") {
     return value.length > 0 ? value : null;
   }

@@ -1,47 +1,20 @@
-import { type Attributes, SpanKind, SpanStatusCode } from "@opentelemetry/api";
-import { createGenerationEmitter, type GenerationEmitterOverrides } from "@telemetry-dev/otel";
+import { type GenerationEmitterOverrides, omitUndefined } from "@telemetry-dev/otel";
 
-import { resolveConfig, type TelemetryDevOptions } from "./config.ts";
-import { failureRecord, reportTelemetryError } from "./shared.ts";
-
-type Callable = (...args: never[]) => unknown;
+import type { TelemetryDevOptions } from "./config.ts";
+import { reportTelemetryError } from "./shared.ts";
+import { type Callable, callRecorder, dataProperty, wrapCall } from "./wrapper.ts";
 
 type BatchOperation = "batch.submit" | "batch.status" | "batch.cancel" | "batch.results";
+
+const FAILURE_TEXT = "Batch request failed";
 
 const scalar = (value: unknown): string | number | boolean | undefined =>
   typeof value === "string" || typeof value === "number" || typeof value === "boolean"
     ? value
     : undefined;
 
-function dataProperty(value: unknown, key: PropertyKey): unknown {
-  if ((typeof value !== "object" && typeof value !== "function") || value === null)
-    return undefined;
-
-  try {
-    let current: object | null = value;
-
-    while (current) {
-      const descriptor = Object.getOwnPropertyDescriptor(current, key);
-
-      if (descriptor) return "value" in descriptor ? descriptor.value : undefined;
-      current = Object.getPrototypeOf(current);
-    }
-  } catch {
-    return undefined;
-  }
-
-  return undefined;
-}
-
-function resolvedConfig(options: TelemetryDevOptions | undefined) {
-  try {
-    return resolveConfig(options);
-  } catch (error) {
-    reportTelemetryError(dataProperty(options, "onError") as TelemetryDevOptions["onError"], error);
-
-    return undefined;
-  }
-}
+const batchId = (args: readonly unknown[]) =>
+  scalar(dataProperty(dataProperty(args[0], "batch"), "id"));
 
 function wrapBatch<F extends Callable>(
   fn: F,
@@ -49,110 +22,33 @@ function wrapBatch<F extends Callable>(
   options?: TelemetryDevOptions,
   overrides?: GenerationEmitterOverrides,
 ): F {
-  const config = resolvedConfig(options);
+  return wrapCall(
+    fn,
+    {
+      spanName: operation,
+      failureText: FAILURE_TEXT,
+      startAttributes: (args) => {
+        const requests = dataProperty(args[0], "requests");
 
-  if (!config) return fn;
+        return {
+          "gen_ai.operation.name": operation,
+          "td.ai.batch.id": batchId(args),
+          "td.ai.batch.item_count": Array.isArray(requests) ? requests.length : undefined,
+        };
+      },
+      resultAttributes: (result) => {
+        const batches = dataProperty(result, "batches");
 
-  if (!config.apiKey) return fn;
-
-  let emitter: ReturnType<typeof createGenerationEmitter>;
-
-  try {
-    emitter = createGenerationEmitter({ ...config, sdkName: "@telemetry-dev/ai-sdk" }, overrides);
-  } catch (error) {
-    reportTelemetryError(config.onError, error);
-
-    return fn;
-  }
-
-  return ((...args: Parameters<F>) => {
-    let batch: unknown;
-    let attrs: Attributes;
-    let span: ReturnType<ReturnType<typeof createGenerationEmitter>["tracer"]["startSpan"]>;
-    let startedAt: number;
-
-    try {
-      startedAt = performance.now();
-      const input = args[0];
-      batch = dataProperty(input, "batch");
-      const requests = dataProperty(input, "requests");
-      attrs = {
-        "gen_ai.operation.name": operation,
-        "td.ai.batch.id": scalar(dataProperty(batch, "id")),
-        "td.ai.batch.item_count": Array.isArray(requests) ? requests.length : undefined,
-      };
-      span = emitter.tracer.startSpan(operation, { kind: SpanKind.CLIENT, attributes: attrs });
-    } catch (error) {
-      reportTelemetryError(config.onError, error);
-
-      return fn(...args) as ReturnType<F>;
-    }
-
-    const finish = (value: unknown, failed: boolean, error?: unknown) => {
-      const attempt = (operation: () => void) => {
-        try {
-          operation();
-        } catch (cause) {
-          reportTelemetryError(config.onError, cause);
-        }
-      };
-
-      if (failed) {
-        attempt(() => {
-          const failure = failureRecord(config, error, "Batch request failed");
-          attempt(() => span.setAttribute("error.type", failure.errorType));
-          attempt(() => span.setStatus({ code: SpanStatusCode.ERROR, message: failure.message }));
-          attempt(() => span.recordException(failure.exception));
+        return omitUndefined({
+          "td.ai.batch.id": scalar(dataProperty(result, "id")),
+          "td.ai.batch.status": scalar(dataProperty(result, "status")),
+          "td.ai.batch.item_count": Array.isArray(batches) ? batches.length : undefined,
         });
-      } else {
-        const result = value;
-        attempt(() => {
-          const batches = dataProperty(result, "batches");
-          span.setAttributes({
-            "td.ai.batch.id":
-              scalar(dataProperty(result, "id")) ?? scalar(dataProperty(batch, "id")),
-            "td.ai.batch.status": scalar(dataProperty(result, "status")),
-            "td.ai.batch.item_count": Array.isArray(batches)
-              ? batches.length
-              : attrs["td.ai.batch.item_count"],
-          });
-        });
-      }
-
-      attempt(() => span.end());
-      attempt(() => emitter.recordDuration((performance.now() - startedAt) / 1000, attrs));
-      attempt(() => {
-        void emitter.flush([span]).catch((cause) => reportTelemetryError(config.onError, cause));
-      });
-    };
-
-    let value: ReturnType<F>;
-
-    try {
-      value = fn(...args) as ReturnType<F>;
-    } catch (error) {
-      finish(undefined, true, error);
-      throw error;
-    }
-
-    if (typeof dataProperty(value, "then") === "function") {
-      return Promise.resolve(value).then(
-        (result) => {
-          finish(result, false);
-
-          return result;
-        },
-        (error) => {
-          finish(undefined, true, error);
-          throw error;
-        },
-      ) as ReturnType<F>;
-    }
-
-    finish(value, false);
-
-    return value;
-  }) as F;
+      },
+    },
+    options,
+    overrides,
+  );
 }
 
 export const wrapStartBatch = <F extends Callable>(
@@ -178,77 +74,28 @@ export const wrapGetBatchResults = <F extends Callable>(
   options?: TelemetryDevOptions,
   overrides?: GenerationEmitterOverrides,
 ): F => {
-  const config = resolvedConfig(options);
+  const recorder = callRecorder(FAILURE_TEXT, options, overrides);
 
-  if (!config) return fn;
-
-  if (!config.apiKey) return fn;
-
-  let emitter: ReturnType<typeof createGenerationEmitter>;
-
-  try {
-    emitter = createGenerationEmitter({ ...config, sdkName: "@telemetry-dev/ai-sdk" }, overrides);
-  } catch (error) {
-    reportTelemetryError(config.onError, error);
-
-    return fn;
-  }
+  if (!recorder) return fn;
+  const { config, attempt, start, end } = recorder;
 
   return ((...args: Parameters<F>) => {
-    let attrs: Attributes;
-    let span: ReturnType<ReturnType<typeof createGenerationEmitter>["tracer"]["startSpan"]>;
-    let startedAt: number;
+    const started = start("batch.results", () => ({
+      "gen_ai.operation.name": "batch.results",
+      "td.ai.batch.id": batchId(args),
+    }));
 
-    try {
-      startedAt = performance.now();
-      const input = args[0];
-      const batch = dataProperty(input, "batch");
-      attrs = {
-        "gen_ai.operation.name": "batch.results",
-        "td.ai.batch.id": scalar(dataProperty(batch, "id")),
-      };
-      span = emitter.tracer.startSpan("batch.results", {
-        kind: SpanKind.CLIENT,
-        attributes: attrs,
-      });
-    } catch (error) {
-      reportTelemetryError(config.onError, error);
-
-      return fn(...args) as ReturnType<F>;
-    }
-
+    if (!started) return fn(...args) as ReturnType<F>;
+    const { span } = started;
     let count = 0;
     let finished = false;
 
     const finish = (failed: boolean, completed: boolean, error?: unknown) => {
       if (finished) return;
       finished = true;
-
-      const attempt = (operation: () => void) => {
-        try {
-          operation();
-        } catch (cause) {
-          reportTelemetryError(config.onError, cause);
-        }
-      };
-
       attempt(() => span.setAttribute("td.ai.batch.item_count", count));
       attempt(() => span.setAttribute("td.ai.batch.completed", completed));
-
-      if (failed) {
-        attempt(() => {
-          const failure = failureRecord(config, error, "Batch request failed");
-          attempt(() => span.setAttribute("error.type", failure.errorType));
-          attempt(() => span.setStatus({ code: SpanStatusCode.ERROR, message: failure.message }));
-          attempt(() => span.recordException(failure.exception));
-        });
-      }
-
-      attempt(() => span.end());
-      attempt(() => emitter.recordDuration((performance.now() - startedAt) / 1000, attrs));
-      attempt(() => {
-        void emitter.flush([span]).catch((cause) => reportTelemetryError(config.onError, cause));
-      });
+      end(started, failed ? { error } : undefined);
     };
 
     let value: ReturnType<F>;

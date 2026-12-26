@@ -23,7 +23,7 @@ import {
   contentAttr,
   providerLabel,
   reportTelemetryError,
-  readId,
+  readMetadata,
   SEVERITY_ERROR,
   SEVERITY_INFO,
   SEVERITY_WARN,
@@ -229,8 +229,6 @@ function createV6Hooks(config: ResolvedConfig, emitter: GenerationEmitter) {
   let model: string | null = null;
   let responseModel: string | null = null;
   let rootInput: Record<string, JsonValue> | undefined;
-  let rootOutput: string | undefined;
-  let rootFinishReason: string | null = null;
   let userId: string | null = null;
   let sessionId: string | null = null;
   let restMetadata: Record<string, JsonValue> | undefined;
@@ -262,7 +260,7 @@ function createV6Hooks(config: ResolvedConfig, emitter: GenerationEmitter) {
   const conversationAttributes = (): Attributes =>
     sessionId ? { "gen_ai.conversation.id": sessionId } : {};
 
-  const integration = {
+  return {
     onStart(e: V6StartEvent) {
       try {
         rootStartedAt = new Date();
@@ -272,8 +270,6 @@ function createV6Hooks(config: ResolvedConfig, emitter: GenerationEmitter) {
         hasToolSpan = false;
         stepMetrics.length = 0;
         toolMetrics.length = 0;
-        rootOutput = undefined;
-        rootFinishReason = null;
         responseModel = null;
         provider = providerLabel(e.model.provider);
         model = e.model.modelId;
@@ -294,23 +290,7 @@ function createV6Hooks(config: ResolvedConfig, emitter: GenerationEmitter) {
 
         rootInput = Object.keys(input).length > 0 ? input : undefined;
 
-        const metadata = e.metadata;
-        userId = readId(metadata?.userId);
-        sessionId = readId(metadata?.sessionId);
-
-        if (metadata) {
-          const rest: Record<string, JsonValue> = {};
-
-          for (const [key, value] of Object.entries(metadata)) {
-            if (key !== "userId" && key !== "sessionId") {
-              rest[key] = value;
-            }
-          }
-
-          restMetadata = Object.keys(rest).length > 0 ? rest : undefined;
-        } else {
-          restMetadata = undefined;
-        }
+        ({ userId, sessionId, restMetadata } = readMetadata(e.metadata));
 
         samplingAttributes = omitUndefined({
           "gen_ai.request.temperature": e.temperature,
@@ -388,10 +368,6 @@ function createV6Hooks(config: ResolvedConfig, emitter: GenerationEmitter) {
         }
 
         const span = step.span!;
-
-        const startedAt =
-          step.startedAt.getTime() <= endedAt.getTime() ? step.startedAt : rootStartedAt;
-
         const usage = e.usage;
         const inputTokens = usage.inputTokens ?? null;
         const outputTokens = usage.outputTokens ?? null;
@@ -459,7 +435,7 @@ function createV6Hooks(config: ResolvedConfig, emitter: GenerationEmitter) {
         span.end(endedAt);
         childSpans.push(span);
         stepMetrics.push({
-          durationSec: Math.max(endedAt.getTime() - startedAt.getTime(), 0) / 1000,
+          durationSec: Math.max(endedAt.getTime() - step.startedAt.getTime(), 0) / 1000,
           inputTokens,
           outputTokens,
           provider: stepProvider,
@@ -545,10 +521,8 @@ function createV6Hooks(config: ResolvedConfig, emitter: GenerationEmitter) {
       try {
         if (!rootSpan) return;
         const rootEndedAt = new Date();
-        rootFinishReason = e.finishReason ?? null;
-        rootOutput = e.text;
         const operation = hasToolSpan ? "invoke_agent" : "chat";
-        const finishReason = rootFinishReason ?? "unknown";
+        const finishReason = e.finishReason ?? "unknown";
         const inputPresent = stepMetrics.some((s) => s.inputTokens !== null);
         const outputPresent = stepMetrics.some((s) => s.outputTokens !== null);
         const inputTokens = stepMetrics.reduce((sum, s) => sum + (s.inputTokens ?? 0), 0);
@@ -569,8 +543,8 @@ function createV6Hooks(config: ResolvedConfig, emitter: GenerationEmitter) {
             "gen_ai.response.model": responseModel ?? undefined,
             ...conversationAttributes(),
             "gen_ai.input.messages": maskedAttr("gen_ai.input.messages", rootInput),
-            "gen_ai.output.messages": maskedAttr("gen_ai.output.messages", rootOutput),
-            "gen_ai.response.finish_reasons": rootFinishReason ? [rootFinishReason] : undefined,
+            "gen_ai.output.messages": maskedAttr("gen_ai.output.messages", e.text),
+            "gen_ai.response.finish_reasons": e.finishReason ? [e.finishReason] : undefined,
             "user.id": userId ?? undefined,
             ...samplingAttributes,
           }),
@@ -644,6 +618,4 @@ function createV6Hooks(config: ResolvedConfig, emitter: GenerationEmitter) {
       }
     },
   };
-
-  return integration;
 }
