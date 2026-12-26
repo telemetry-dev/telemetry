@@ -748,6 +748,27 @@ test("Claude Code gets no telemetry.dev key and no second trace export to teleme
   ).toHaveLength(1);
 });
 
+test("an empty baseUrl still finds a second trace export to the base URL of the env", async () => {
+  vi.stubEnv("TELEMETRY_DEV_BASE_URL", "https://ingest.example.com");
+  const { fake, calls } = fakeQuery(() => [init(), result()]);
+  const sdk = wrap(fake, { baseUrl: "" });
+
+  await drain(
+    sdk.query!({
+      prompt: "Hi",
+      options: {
+        env: {
+          CLAUDE_CODE_ENABLE_TELEMETRY: "1",
+          OTEL_TRACES_EXPORTER: "otlp",
+          OTEL_EXPORTER_OTLP_ENDPOINT: "https://ingest.example.com",
+        },
+      },
+    }),
+  );
+
+  expect(calls[0]!.options!.env!.OTEL_TRACES_EXPORTER).toBe("none");
+});
+
 test("spans end when the application stops early or the query throws", async () => {
   const { fake, calls } = fakeQuery(async function* () {
     yield init();

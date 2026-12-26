@@ -257,7 +257,7 @@ function wrapQuery(
           includePartialMessages: true,
           forwardSubagentText: true,
           canUseTool: recordDecisions(options?.canUseTool, tracer),
-          env: childEnv(options?.env, config.baseUrl ?? process.env.TELEMETRY_DEV_BASE_URL),
+          env: childEnv(options?.env, config.baseUrl || process.env.TELEMETRY_DEV_BASE_URL),
         },
       });
     } catch (error) {

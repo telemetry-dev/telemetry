@@ -394,6 +394,25 @@ test("async startActiveSpan ends after the promise settles and records rejection
   expect(span.events.some((e) => e.name === "exception")).toBe(true);
 });
 
+test("startActiveSpan records a rejection or a throw of undefined as a failure", async () => {
+  const { spans } = setup();
+  await expect(startActiveSpan("rejects", () => Promise.reject())).rejects.toBeUndefined();
+  expect(() =>
+    startActiveSpan("throws", () => {
+      throw undefined;
+    }),
+  ).toThrow(undefined);
+  await flush();
+  const exported = spans.getFinishedSpans();
+  expect(exported).toHaveLength(2);
+
+  for (const span of exported) {
+    expect(span.status.code).toBe(SpanStatusCode.ERROR);
+    expect(span.attributes["error.type"]).toBe("Error");
+    expect(span.events[0]!.attributes!["exception.message"]).toBe("undefined");
+  }
+});
+
 test("updateActiveSpan maps fields using the active span's type", async () => {
   const { spans } = setup();
   startActiveSpan("gen", { type: "generation" }, () => {

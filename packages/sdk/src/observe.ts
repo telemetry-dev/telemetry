@@ -1,7 +1,13 @@
 import { reportError, withContext } from "@telemetry-dev/otel";
 
 import { currentClient } from "./client.ts";
-import { createSpanHandle, isThenable, type SpanHandle, type StartSpanOptions } from "./span.ts";
+import {
+  createSpanHandle,
+  endFailed,
+  isThenable,
+  type SpanHandle,
+  type StartSpanOptions,
+} from "./span.ts";
 
 export interface ObserveOptions extends StartSpanOptions {
   /** Span name; defaults to fn.name or "anonymous". */
@@ -53,8 +59,8 @@ export function observe<TThis, TArgs extends unknown[], TReturn>(
 
             return value;
           },
-          (error: Error) => {
-            handle.end({ error: error instanceof Error ? error : new Error(String(error)) });
+          (error: unknown) => {
+            endFailed(handle, error);
             throw error;
           },
         ) as TReturn;
@@ -64,7 +70,7 @@ export function observe<TThis, TArgs extends unknown[], TReturn>(
 
       return result;
     } catch (error) {
-      handle.end({ error: error instanceof Error ? error : new Error(String(error)) });
+      endFailed(handle, error);
       throw error;
     }
   };

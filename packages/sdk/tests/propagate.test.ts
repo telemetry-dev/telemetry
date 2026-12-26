@@ -176,6 +176,25 @@ test("log records carry propagated attributes", async () => {
   expect(record.attributes["gen_ai.conversation.id"]).toBe("conv_log");
 });
 
+test("a null user or session of an untyped caller counts as unset", async () => {
+  const { spans, logs } = setup();
+  const visitor = { userId: null, sessionId: null } as unknown as { userId?: string };
+
+  propagateAttributes({ userId: "u_outer" }, () =>
+    propagateAttributes(visitor, () => {
+      startSpan("inside scope").end();
+      log("inside scope");
+    }),
+  );
+  await flush();
+  expect(logs.getFinishedLogRecords()).toHaveLength(1);
+
+  for (const record of [spans.getFinishedSpans()[0]!, logs.getFinishedLogRecords()[0]!]) {
+    expect(record.attributes["user.id"]).toBe("u_outer");
+    expect(record.attributes).not.toHaveProperty("gen_ai.conversation.id");
+  }
+});
+
 test("log records cap propagated attributes with the client limit", async () => {
   const { logs } = setup({ maxAttributeLength: 30 });
   propagateAttributes({ metadata: { blob: "z".repeat(100) } }, () => {

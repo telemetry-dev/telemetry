@@ -215,6 +215,32 @@ test("createTelemetrySpanExporter is a no-op without a key and real otherwise", 
   }
 });
 
+test("the processor and the exporter read an empty base URL as unset", async () => {
+  vi.stubEnv("TELEMETRY_DEV_BASE_URL", "");
+  const urls: string[] = [];
+
+  const options = {
+    apiKey: "td_live_x",
+    baseUrl: "",
+    fetch: (async (input) => {
+      urls.push(new Request(input).url);
+
+      return new Response(null, { status: 200 });
+    }) as typeof fetch,
+  };
+
+  for (const processor of [
+    new TelemetrySpanProcessor({ ...options, exportMode: "immediate" }),
+    new SimpleSpanProcessor(createTelemetrySpanExporter(options)),
+  ]) {
+    const provider = new BasicTracerProvider({ spanProcessors: [processor] });
+    provider.getTracer("user-app").startSpan("exported").end();
+    await provider.forceFlush();
+    expect(urls.pop()).toBe("https://api.telemetry.dev/v1/traces");
+    await provider.shutdown();
+  }
+});
+
 test("createTelemetrySpanExporter honors a timeout beyond the default", async () => {
   vi.useFakeTimers();
 

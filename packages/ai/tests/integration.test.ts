@@ -802,6 +802,33 @@ test("step metrics attribute tokens and duration to each step's own model, not t
   expect(openaiOutput?.value).toBe(5);
 });
 
+test("an empty base URL counts as unset", async () => {
+  vi.stubEnv("TELEMETRY_DEV_BASE_URL", "");
+
+  try {
+    const urls: string[] = [];
+
+    const integ = telemetryDev({
+      apiKey: "td_live_empty_base_url",
+      baseUrl: "",
+      environment: "test",
+      serviceName: "svc",
+      fetch: async (url: string | Request | URL) => {
+        urls.push(requestUrl(url));
+
+        return new Response(null, { status: 200 });
+      },
+    });
+
+    integ.onStart?.({ model, prompt: "hi" });
+    await integ.onFinish?.({ text: "ok", finishReason: "stop" });
+
+    expect(urls).toContain("https://api.telemetry.dev/v1/traces");
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
 test("a non-OK /v1/metrics response is reported as a failed export, not a success", async () => {
   const errors: unknown[] = [];
   const exportErrors: unknown[] = [];

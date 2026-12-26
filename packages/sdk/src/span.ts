@@ -387,7 +387,7 @@ export function runWithHandle<T>(handle: SpanHandle, fn: (span: SpanHandle) => T
           return value;
         },
         (error: unknown) => {
-          handle.end({ error });
+          endFailed(handle, error);
           throw error;
         },
       ) as T;
@@ -397,9 +397,14 @@ export function runWithHandle<T>(handle: SpanHandle, fn: (span: SpanHandle) => T
 
     return result;
   } catch (error) {
-    handle.end({ error });
+    endFailed(handle, error);
     throw error;
   }
+}
+
+/** Ends the span of a callback that threw. The field `error: undefined` would mean no error. */
+export function endFailed(handle: SpanHandle, error: unknown): void {
+  handle.end({ error: error === undefined ? "undefined" : error });
 }
 
 export function startActiveSpan<T>(name: string, fn: (span: SpanHandle) => T): T;

@@ -119,7 +119,8 @@ export function resolveConfig(options: TelemetryOptions = {}): ResolvedConfig {
     throw new RangeError("maxAttributeLength must be a non-negative safe integer or Infinity");
   }
 
-  const baseUrl = (options.baseUrl ?? env.TELEMETRY_DEV_BASE_URL ?? DEFAULT_BASE_URL).replace(
+  // An empty value counts as unset, as in the Python SDK.
+  const baseUrl = (options.baseUrl || env.TELEMETRY_DEV_BASE_URL || DEFAULT_BASE_URL).replace(
     /\/+$/,
     "",
   );

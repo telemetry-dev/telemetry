@@ -1029,6 +1029,11 @@ describe("fileConfig", () => {
         JSON.stringify({ serviceName: { toString: null }, environment: "staging" }),
       );
       expect(fileConfig()).toMatchObject({ serviceName: undefined, environment: "staging" });
+
+      // An empty base URL in the env counts as unset.
+      vi.stubEnv("TELEMETRY_DEV_BASE_URL", "");
+      writeFileSync(file, JSON.stringify({ baseUrl: "https://ingest.telemetry.dev" }));
+      expect(fileConfig()).toMatchObject({ baseUrl: "https://ingest.telemetry.dev" });
     } finally {
       vi.unstubAllEnvs();
       restoreHome();
