@@ -1,5 +1,14 @@
+/** How the library packages are built. */
+export const packConfig = (entry = ["src/index.ts"]) => ({
+  entry,
+  dts: true,
+  exports: { devExports: "bun", customExports },
+});
+
+export const lintConfig = { options: { typeAware: true, typeCheck: true } };
+
 /** Bun and Vite use source files. Node and published packages use dist files. */
-export const customExports = (exportsMap, { isPublish }) => {
+const customExports = (exportsMap, { isPublish }) => {
   for (const [key, value] of Object.entries(exportsMap)) {
     if (key === "./package.json") continue;
 

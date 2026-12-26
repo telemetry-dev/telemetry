@@ -1,4 +1,4 @@
-import { SpanKind, SpanStatusCode, type Attributes } from "@opentelemetry/api";
+import { SpanKind, SpanStatusCode } from "@opentelemetry/api";
 import type { ReadableSpan } from "@opentelemetry/sdk-trace-base";
 import {
   embed,
@@ -21,25 +21,7 @@ import {
 import { expect, test } from "vitest";
 
 import { telemetryDev } from "../src/index.ts";
-
-function capture() {
-  const spans: ReadableSpan[] = [];
-  const metrics: Array<{ type: string; value: number; attributes: Attributes }> = [];
-  const errors: unknown[] = [];
-
-  const middleware = telemetryDev(
-    { apiKey: "td_live_test", onError: (error) => errors.push(error) },
-    {
-      sendSpans: async (batch) => {
-        spans.push(...batch);
-      },
-      recordDuration: (value, attributes) => metrics.push({ type: "duration", value, attributes }),
-      recordTokens: (type, value, attributes) => metrics.push({ type, value, attributes }),
-    },
-  );
-
-  return { middleware, spans, metrics, errors };
-}
+import { capture } from "./capture.ts";
 
 const usage = (promptTokens: number, completionTokens: number, extra?: Partial<TokenUsage>) => ({
   promptTokens,
