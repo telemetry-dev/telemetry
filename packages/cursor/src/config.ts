@@ -4,11 +4,7 @@ import { join } from "node:path";
 
 import { init, shutdown, type ClientOverrides, type TelemetryOptions } from "@telemetry-dev/sdk";
 
-type JsonValue = string | number | boolean | null | undefined | JsonValue[] | JsonRecord;
-
-interface JsonRecord {
-  [key: string]: JsonValue;
-}
+import { asRecord, readString, type JsonRecord } from "./json.ts";
 
 /**
  * SDK options accepted by @telemetry-dev/cursor. `registerGlobal` is excluded:
@@ -116,14 +112,4 @@ export function ensureInit(
 export async function resetForTesting(): Promise<void> {
   initialized = false;
   await shutdown();
-}
-
-function asRecord<T>(value: T): JsonRecord | undefined {
-  return value !== null && !(value instanceof Function) && Object(value) === value
-    ? (value as JsonRecord)
-    : undefined;
-}
-
-function readString<T>(value: T): string | undefined {
-  return typeof value === "string" ? value : undefined;
 }

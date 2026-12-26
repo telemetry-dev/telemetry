@@ -4,18 +4,12 @@ import { createConnection, type Socket } from "node:net";
 import { setTimeout as sleep } from "node:timers/promises";
 
 import { pipeProof, readPipeKey, socketPath } from "./daemon.ts";
-
-type JsonValue = string | number | boolean | null | undefined | JsonValue[] | JsonRecord;
-
-interface JsonRecord {
-  [key: string]: JsonValue;
-}
+import { asRecord } from "./json.ts";
 
 const ACK_TIMEOUT_MS = 3000;
 /**
- * Total delivery budget, including a cold daemon spawn. Bounds the worst-case
- * stall of one hook: without it, a socket that accepts but never acks could
- * hold the agent loop for the full retry ladder (~65s).
+ * Total delivery budget, including a cold daemon spawn. Without it, a socket
+ * that accepts but never acks would hold the agent loop.
  */
 const DELIVER_DEADLINE_MS = 10_000;
 
@@ -174,10 +168,4 @@ export function send(
   });
 
   return promise;
-}
-
-function asRecord<T>(value: T): JsonRecord | undefined {
-  return value !== null && !(value instanceof Function) && Object(value) === value
-    ? (value as JsonRecord)
-    : undefined;
 }
