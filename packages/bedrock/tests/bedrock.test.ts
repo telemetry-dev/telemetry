@@ -12,7 +12,7 @@ import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 import { afterEach, expect, test, vi } from "vitest";
 
-import { type ChatMessage, getPrompt, MAX_RECORD_BYTES, type MaskFn } from "@telemetry-dev/sdk";
+import { type ChatMessage, getPrompt, MAX_RECORD_BYTES } from "@telemetry-dev/sdk";
 import * as telemetrySdk from "@telemetry-dev/sdk";
 
 import { ConverseStreamState } from "../src/converse.ts";
@@ -23,6 +23,8 @@ import {
   collect,
   jsonAttr,
   jsonRequestHandler,
+  mapperBroke,
+  recordingMask,
   releaseOtherStream,
   setup,
   streamOf,
@@ -301,34 +303,31 @@ function textStream(text: string, repeat = 1) {
   ]);
 }
 
-async function streamedConverse(stream: AsyncIterable<unknown>) {
+async function streamedConverse(stream: AsyncIterable<unknown>, limit?: number) {
   const client = wrapBedrock(new FakeClient([{ stream }]));
 
   const response = (await client.send(
     new ConverseStreamCommand({ modelId: "anthropic.claude", messages: [] }),
   )) as { stream: AsyncIterable<unknown> };
 
-  await collect(response.stream);
+  await collect(response.stream, limit);
 }
 
-function recordingMask(seen: string[]): MaskFn {
-  return (value) => {
-    seen.push(JSON.stringify(value));
+async function streamedInvoke(events: unknown[], modelId = "anthropic.claude", limit?: number) {
+  const client = wrapBedrock(new FakeClient([{ body: streamOf(events) }]));
 
-    return value;
-  };
+  const response = (await client.send(
+    new InvokeModelWithResponseStreamCommand({ modelId, body: bytes({ messages: [] }) }),
+  )) as { body: AsyncIterable<unknown> };
+
+  await collect(response.body, limit);
 }
 
 test("masked ConverseStream early break withholds partial output", async () => {
   const seen: string[] = [];
   const spans = setup({ mask: recordingMask(seen) });
-  const client = wrapBedrock(new FakeClient([{ stream: textStream("partial secret", 3) }]));
 
-  const response = (await client.send(
-    new ConverseStreamCommand({ modelId: "anthropic.claude", messages: [] }),
-  )) as { stream: AsyncIterable<unknown> };
-
-  await collect(response.stream, 2);
+  await streamedConverse(textStream("partial secret", 3), 2);
 
   const [span] = spans.getFinishedSpans();
   expect(span.attributes["gen_ai.output.messages"]).toBeUndefined();
@@ -430,46 +429,36 @@ test.each([
 test("ConverseStream records modeled errors and non-text blocks", async () => {
   const spans = setup();
 
-  const client = wrapBedrock(
-    new FakeClient([
+  await streamedConverse(
+    streamOf([
+      { messageStart: { role: "assistant" } },
       {
-        stream: streamOf([
-          { messageStart: { role: "assistant" } },
-          {
-            contentBlockStart: {
-              contentBlockIndex: 0,
-              start: { image: { format: "png" } },
-            },
-          },
-          {
-            contentBlockDelta: {
-              contentBlockIndex: 0,
-              delta: { image: { source: { bytes: new Uint8Array([1, 2, 3]) } } },
-            },
-          },
-          {
-            contentBlockDelta: {
-              contentBlockIndex: 0,
-              delta: { citation: { title: "doc", source: "kb" } },
-            },
-          },
-          {
-            modelStreamErrorException: {
-              name: "ModelStreamErrorException",
-              message: "stream failed",
-              $metadata: { requestId: "modeled-stream-error", httpStatusCode: 424 },
-            },
-          },
-        ]),
+        contentBlockStart: {
+          contentBlockIndex: 0,
+          start: { image: { format: "png" } },
+        },
+      },
+      {
+        contentBlockDelta: {
+          contentBlockIndex: 0,
+          delta: { image: { source: { bytes: new Uint8Array([1, 2, 3]) } } },
+        },
+      },
+      {
+        contentBlockDelta: {
+          contentBlockIndex: 0,
+          delta: { citation: { title: "doc", source: "kb" } },
+        },
+      },
+      {
+        modelStreamErrorException: {
+          name: "ModelStreamErrorException",
+          message: "stream failed",
+          $metadata: { requestId: "modeled-stream-error", httpStatusCode: 424 },
+        },
       },
     ]),
   );
-
-  const response = (await client.send(
-    new ConverseStreamCommand({ modelId: "anthropic.claude", messages: [] }),
-  )) as { stream: AsyncIterable<unknown> };
-
-  await collect(response.stream);
 
   const [span] = spans.getFinishedSpans();
   expect(span.attributes["error.type"]).toBe("ModelStreamErrorException");
@@ -485,29 +474,18 @@ test("ConverseStream records modeled errors and non-text blocks", async () => {
 test("ConverseStream records stream errors with partial output", async () => {
   const spans = setup();
 
-  const client = wrapBedrock(
-    new FakeClient([
-      {
-        stream: streamOf(
-          [
-            { messageStart: { role: "assistant" } },
-            { contentBlockDelta: { contentBlockIndex: 0, delta: { text: "partial" } } },
-          ],
-          2,
-          Object.assign(new Error("stream boom"), {
-            name: "ModelStreamError",
-            $metadata: { requestId: "stream-error", attempts: 2, httpStatusCode: 424 },
-          }),
-        ),
-      },
-    ]),
+  const stream = streamOf(
+    [
+      { messageStart: { role: "assistant" } },
+      { contentBlockDelta: { contentBlockIndex: 0, delta: { text: "partial" } } },
+    ],
+    Object.assign(new Error("stream boom"), {
+      name: "ModelStreamError",
+      $metadata: { requestId: "stream-error", attempts: 2, httpStatusCode: 424 },
+    }),
   );
 
-  const response = (await client.send(
-    new ConverseStreamCommand({ modelId: "anthropic.claude", messages: [] }),
-  )) as { stream: AsyncIterable<unknown> };
-
-  await expect(collect(response.stream)).rejects.toThrow("stream boom");
+  await expect(streamedConverse(stream)).rejects.toThrow("stream boom");
 
   const [span] = spans.getFinishedSpans();
   expect(span.attributes["error.type"]).toBe("ModelStreamError");
@@ -710,17 +688,18 @@ test.each([
   },
 );
 
+const compaction = {
+  type: "compaction",
+  input_tokens: 11,
+  output_tokens: 7,
+  cache_read_input_tokens: 3,
+  cache_creation_input_tokens: 5,
+};
+
 test.each(["absent", "compaction", "at-bound", "bounded"])(
   "Claude InvokeModel usage: %s",
   async (kind) => {
     const spans = setup();
-    const compaction = {
-      type: "compaction",
-      input_tokens: 11,
-      output_tokens: 7,
-      cache_read_input_tokens: 3,
-      cache_creation_input_tokens: 5,
-    };
     const usage = {
       input_tokens: 20,
       output_tokens: 9,
@@ -795,13 +774,6 @@ test.each(["absent", "compaction", "at-bound", "bounded"])(
   },
 );
 
-const interruptedCompaction = {
-  type: "compaction",
-  input_tokens: 11,
-  output_tokens: 7,
-  cache_read_input_tokens: 3,
-  cache_creation_input_tokens: 5,
-};
 const interruptedBase = {
   input_tokens: 20,
   cache_read_input_tokens: 2,
@@ -825,7 +797,7 @@ test.each([
         usage: {
           ...interruptedBase,
           output_tokens: 3,
-          iterations: [interruptedCompaction, { type: "message" }, interruptedCompaction],
+          iterations: [compaction, { type: "message" }, compaction],
         },
       },
     ],
@@ -843,7 +815,7 @@ test.each([
           usage: {
             ...interruptedBase,
             output_tokens: 2,
-            iterations: [interruptedCompaction, { type: "message", input_tokens: 20 }],
+            iterations: [compaction, { type: "message", input_tokens: 20 }],
           },
         },
       },
@@ -851,14 +823,7 @@ test.each([
       { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "unread" } },
       { type: "message_stop" },
     ].map((event) => ({ chunk: { bytes: bytes(event) } }));
-    const client = wrapBedrock(new FakeClient([{ body: streamOf(events) }]));
-    const response = (await client.send(
-      new InvokeModelWithResponseStreamCommand({
-        modelId: "anthropic.claude",
-        body: bytes({ messages: [] }),
-      }),
-    )) as { body: AsyncIterable<unknown> };
-    await collect(response.body, 1 + deltas.length);
+    await streamedInvoke(events, "anthropic.claude", 1 + deltas.length);
 
     const [span] = spans.getFinishedSpans();
     expect(span.attributes["gen_ai.usage.input_tokens"]).toBe(input);
@@ -867,33 +832,34 @@ test.each([
   },
 );
 
-test("message_start compaction usage is never added to invocation metrics", async () => {
-  const spans = setup();
-  const events = [
-    {
-      type: "message_start",
-      message: { usage: { ...interruptedBase, iterations: [interruptedCompaction] } },
-    },
-    {
-      type: "message_stop",
-      "amazon-bedrock-invocationMetrics": { inputTokenCount: 31, outputTokenCount: 16 },
-    },
-  ].map((event) => ({ chunk: { bytes: bytes(event) } }));
-  const client = wrapBedrock(new FakeClient([{ body: streamOf(events) }]));
-  const response = (await client.send(
-    new InvokeModelWithResponseStreamCommand({
-      modelId: "anthropic.claude",
-      body: bytes({ messages: [] }),
-    }),
-  )) as { body: AsyncIterable<unknown> };
-  await collect(response.body);
+test.each([
+  { name: "compaction in message_start", iterations: [compaction], deltas: [] },
+  {
+    name: "a final output count",
+    iterations: undefined,
+    deltas: [{ type: "message_delta", usage: { output_tokens: 16 } }],
+  },
+])(
+  "invocation metrics keep the message_start cache counts and add no compaction ($name)",
+  async ({ iterations, deltas }) => {
+    const spans = setup();
+    const events = [
+      { type: "message_start", message: { usage: { ...interruptedBase, iterations } } },
+      ...deltas,
+      {
+        type: "message_stop",
+        "amazon-bedrock-invocationMetrics": { inputTokenCount: 31, outputTokenCount: 16 },
+      },
+    ].map((event) => ({ chunk: { bytes: bytes(event) } }));
+    await streamedInvoke(events);
 
-  const [span] = spans.getFinishedSpans();
-  expect(span.attributes["gen_ai.usage.input_tokens"]).toBe(37);
-  expect(span.attributes["gen_ai.usage.output_tokens"]).toBe(16);
-  expect(span.attributes["gen_ai.usage.cache_read.input_tokens"]).toBe(2);
-  expect(span.attributes["gen_ai.usage.cache_creation.input_tokens"]).toBe(4);
-});
+    const [span] = spans.getFinishedSpans();
+    expect(span.attributes["gen_ai.usage.input_tokens"]).toBe(37);
+    expect(span.attributes["gen_ai.usage.output_tokens"]).toBe(16);
+    expect(span.attributes["gen_ai.usage.cache_read.input_tokens"]).toBe(2);
+    expect(span.attributes["gen_ai.usage.cache_creation.input_tokens"]).toBe(4);
+  },
+);
 
 test.each([0, undefined])("Claude final usage takes precedence over metrics: %s", async (count) => {
   const spans = setup();
@@ -903,15 +869,7 @@ test.each([0, undefined])("Claude final usage takes precedence over metrics: %s"
       usage: {
         input_tokens: count,
         output_tokens: count,
-        iterations: [
-          {
-            type: "compaction",
-            input_tokens: 11,
-            output_tokens: 7,
-            cache_read_input_tokens: 3,
-            cache_creation_input_tokens: 5,
-          },
-        ],
+        iterations: [compaction],
       },
     },
     {
@@ -919,14 +877,7 @@ test.each([0, undefined])("Claude final usage takes precedence over metrics: %s"
       "amazon-bedrock-invocationMetrics": { inputTokenCount: 31, outputTokenCount: 16 },
     },
   ].map((event) => ({ chunk: { bytes: bytes(event) } }));
-  const client = wrapBedrock(new FakeClient([{ body: streamOf(events) }]));
-  const response = (await client.send(
-    new InvokeModelWithResponseStreamCommand({
-      modelId: "anthropic.claude",
-      body: bytes({ messages: [] }),
-    }),
-  )) as { body: AsyncIterable<unknown> };
-  await collect(response.body);
+  await streamedInvoke(events);
   const [span] = spans.getFinishedSpans();
   expect(span.attributes["gen_ai.usage.input_tokens"]).toBe(count === 0 ? 19 : 31);
   expect(span.attributes["gen_ai.usage.output_tokens"]).toBe(count === 0 ? 7 : 16);
@@ -964,33 +915,17 @@ test("InvokeModel captures Nova native sampling fields", async () => {
 test("InvokeModelWithResponseStream preserves optional invocation metrics", async () => {
   const spans = setup();
 
-  const client = wrapBedrock(
-    new FakeClient([
-      {
-        body: streamOf([
-          { chunk: { bytes: bytes({ message: { usage: { input_tokens: 2 } } }) } },
-          { chunk: { bytes: bytes({ delta: { text: "hi", stop_reason: "end_turn" } }) } },
-          { chunk: { bytes: bytes({ delta: { thinking: "reasoning" } }) } },
-          { chunk: { bytes: bytes({ delta: { partial_json: '{"city":' } }) } },
-          { chunk: { bytes: bytes({ completion: " legacy" }) } },
-          { chunk: { bytes: bytes({ outputs: [{ text: " mistral", stop_reason: "stop" }] }) } },
-          {
-            chunk: { bytes: bytes({ "amazon-bedrock-invocationMetrics": { inputTokenCount: 1 } }) },
-          },
-        ]),
-      },
-    ]),
-  );
-
-  const response = (await client.send(
-    new InvokeModelWithResponseStreamCommand({
-      modelId: "anthropic.claude",
-      contentType: "application/json",
-      body: bytes({ messages: [], max_tokens: 10 }),
-    }),
-  )) as { body: AsyncIterable<unknown> };
-
-  await collect(response.body);
+  await streamedInvoke([
+    { chunk: { bytes: bytes({ message: { usage: { input_tokens: 2 } } }) } },
+    { chunk: { bytes: bytes({ delta: { text: "hi", stop_reason: "end_turn" } }) } },
+    { chunk: { bytes: bytes({ delta: { thinking: "reasoning" } }) } },
+    { chunk: { bytes: bytes({ delta: { partial_json: '{"city":' } }) } },
+    { chunk: { bytes: bytes({ completion: " legacy" }) } },
+    { chunk: { bytes: bytes({ outputs: [{ text: " mistral", stop_reason: "stop" }] }) } },
+    {
+      chunk: { bytes: bytes({ "amazon-bedrock-invocationMetrics": { inputTokenCount: 1 } }) },
+    },
+  ]);
 
   const [span] = spans.getFinishedSpans();
   expect(span.attributes["gen_ai.usage.input_tokens"]).toBe(1);
@@ -1000,51 +935,6 @@ test("InvokeModelWithResponseStream preserves optional invocation metrics", asyn
   expect(span).toMatchObject({
     [Symbol.for("telemetry.dev.outputChunkHistogram")]: { count: 4 },
   });
-});
-
-test("InvokeModelWithResponseStream input tokens include cache reads and writes", async () => {
-  const spans = setup();
-
-  const start = {
-    type: "message_start",
-    message: {
-      usage: { input_tokens: 40, cache_read_input_tokens: 1000, cache_creation_input_tokens: 200 },
-    },
-  };
-
-  const client = wrapBedrock(
-    new FakeClient([
-      {
-        body: streamOf([
-          { chunk: { bytes: bytes(start) } },
-          { chunk: { bytes: bytes({ delta: { text: "hi", stop_reason: "end_turn" } }) } },
-          { chunk: { bytes: bytes({ type: "message_delta", usage: { output_tokens: 12 } }) } },
-          {
-            chunk: {
-              bytes: bytes({
-                "amazon-bedrock-invocationMetrics": { inputTokenCount: 40, outputTokenCount: 12 },
-              }),
-            },
-          },
-        ]),
-      },
-    ]),
-  );
-
-  const response = (await client.send(
-    new InvokeModelWithResponseStreamCommand({
-      modelId: "anthropic.claude",
-      contentType: "application/json",
-      body: bytes({ messages: [], max_tokens: 10 }),
-    }),
-  )) as { body: AsyncIterable<unknown> };
-
-  await collect(response.body);
-
-  const [span] = spans.getFinishedSpans();
-  expect(span.attributes["gen_ai.usage.input_tokens"]).toBe(40 + 1000 + 200);
-  expect(span.attributes["gen_ai.usage.output_tokens"]).toBe(12);
-  expect(span.attributes["gen_ai.usage.cache_read.input_tokens"]).toBe(1000);
 });
 
 test("InvokeModelWithResponseStream parses each payload once and delivers malformed payloads", async () => {
@@ -1078,10 +968,6 @@ test("InvokeModelWithResponseStream parses each payload once and delivers malfor
     [Symbol.for("telemetry.dev.outputChunkHistogram")]: { count: 2 },
   });
 });
-
-function mapperBroke(): never {
-  throw Object.assign(new Error("mapper broke"), { name: "MapperError" });
-}
 
 const converseDelta = (text: string) => ({
   contentBlockDelta: { contentBlockIndex: 0, delta: { text } },
@@ -1336,54 +1222,30 @@ test.each([
 test("InvokeModelWithResponseStream captures Titan token counts and Cohere generations", async () => {
   const spans = setup();
 
-  const client = wrapBedrock(
-    new FakeClient([
+  await streamedInvoke(
+    [
+      { chunk: { bytes: bytes({ outputText: "Titan ", inputTextTokenCount: 5 }) } },
       {
-        body: streamOf([
-          { chunk: { bytes: bytes({ outputText: "Titan ", inputTextTokenCount: 5 }) } },
-          {
-            chunk: {
-              bytes: bytes({
-                outputText: "done",
-                totalOutputTextTokenCount: 2,
-                completionReason: "FINISHED",
-              }),
-            },
-          },
-        ]),
+        chunk: {
+          bytes: bytes({
+            outputText: "done",
+            totalOutputTextTokenCount: 2,
+            completionReason: "FINISHED",
+          }),
+        },
       },
-      {
-        body: streamOf([
-          { chunk: { bytes: bytes({ generations: [{ text: "Cohere " }] }) } },
-          {
-            chunk: {
-              bytes: bytes({ generations: [{ text: "done", finish_reason: "COMPLETE" }] }),
-            },
-          },
-        ]),
-      },
-    ]),
+    ],
+    "amazon.titan-text-express-v1",
   );
-
-  const titan = (await client.send(
-    new InvokeModelWithResponseStreamCommand({
-      modelId: "amazon.titan-text-express-v1",
-      contentType: "application/json",
-      body: bytes({ inputText: "hello" }),
-    }),
-  )) as { body: AsyncIterable<unknown> };
-
-  await collect(titan.body);
-
-  const cohere = (await client.send(
-    new InvokeModelWithResponseStreamCommand({
-      modelId: "cohere.command-text-v14",
-      contentType: "application/json",
-      body: bytes({ prompt: "hello" }),
-    }),
-  )) as { body: AsyncIterable<unknown> };
-
-  await collect(cohere.body);
+  await streamedInvoke(
+    [
+      { chunk: { bytes: bytes({ generations: [{ text: "Cohere " }] }) } },
+      {
+        chunk: { bytes: bytes({ generations: [{ text: "done", finish_reason: "COMPLETE" }] }) },
+      },
+    ],
+    "cohere.command-text-v14",
+  );
 
   const [titanSpan, cohereSpan] = spans.getFinishedSpans();
   expect(jsonAttr(titanSpan, "gen_ai.output.messages")[0].parts[0].content).toBe("Titan done");
@@ -1397,26 +1259,13 @@ test("InvokeModelWithResponseStream captures Titan token counts and Cohere gener
 test("InvokeModelWithResponseStream normalizes Nova contentBlockDelta chunks", async () => {
   const spans = setup();
 
-  const client = wrapBedrock(
-    new FakeClient([
-      {
-        body: streamOf([
-          { chunk: { bytes: bytes({ contentBlockDelta: { delta: { text: "Nova " } } }) } },
-          { chunk: { bytes: bytes({ contentBlockDelta: { delta: { text: "done" } } }) } },
-        ]),
-      },
-    ]),
+  await streamedInvoke(
+    [
+      { chunk: { bytes: bytes({ contentBlockDelta: { delta: { text: "Nova " } } }) } },
+      { chunk: { bytes: bytes({ contentBlockDelta: { delta: { text: "done" } } }) } },
+    ],
+    "amazon.nova-pro-v1:0",
   );
-
-  const response = (await client.send(
-    new InvokeModelWithResponseStreamCommand({
-      modelId: "amazon.nova-pro-v1:0",
-      contentType: "application/json",
-      body: bytes({ messages: [] }),
-    }),
-  )) as { body: AsyncIterable<unknown> };
-
-  await collect(response.body);
 
   const [span] = spans.getFinishedSpans();
   expect(jsonAttr(span, "gen_ai.output.messages")[0].parts[0].content).toBe("Nova done");
@@ -1504,32 +1353,16 @@ test("InvokeModelWithResponseStream keeps streamed tool calls next to the text",
 test("InvokeModelWithResponseStream records modeled stream errors with partial output", async () => {
   const spans = setup();
 
-  const client = wrapBedrock(
-    new FakeClient([
-      {
-        body: streamOf([
-          { chunk: { bytes: bytes({ completion: "partial" }) } },
-          {
-            modelStreamErrorException: {
-              name: "ModelStreamErrorException",
-              message: "modeled stream failed",
-              $metadata: { requestId: "invoke-modeled-error", httpStatusCode: 424 },
-            },
-          },
-        ]),
+  await streamedInvoke([
+    { chunk: { bytes: bytes({ completion: "partial" }) } },
+    {
+      modelStreamErrorException: {
+        name: "ModelStreamErrorException",
+        message: "modeled stream failed",
+        $metadata: { requestId: "invoke-modeled-error", httpStatusCode: 424 },
       },
-    ]),
-  );
-
-  const response = (await client.send(
-    new InvokeModelWithResponseStreamCommand({
-      modelId: "anthropic.claude",
-      contentType: "application/json",
-      body: bytes({ messages: [], max_tokens: 10 }),
-    }),
-  )) as { body: AsyncIterable<unknown> };
-
-  await collect(response.body);
+    },
+  ]);
 
   const [span] = spans.getFinishedSpans();
   expect(span.attributes["error.type"]).toBe("ModelStreamErrorException");

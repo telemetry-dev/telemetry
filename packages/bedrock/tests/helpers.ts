@@ -74,10 +74,7 @@ export class FakeClient {
   constructor(private readonly responses: any[]) {}
 
   async send(command: any, ..._rest: any[]): Promise<any> {
-    const input =
-      command && Object(command) === command && "input" in command ? command.input : undefined;
-
-    this.calls.push(structuredClone(input));
+    this.calls.push(structuredClone(command.input));
     const response = this.responses.shift();
 
     if (response instanceof Error) throw response;
@@ -115,17 +112,21 @@ export function bytes(value: any): Uint8Array {
   return new TextEncoder().encode(JSON.stringify(value));
 }
 
-export async function* streamOf(
-  events: any[],
-  throwAt?: number,
-  error: Error = Object.assign(new Error("stream boom"), { name: "ModelStreamError" }),
-): AsyncGenerator<any> {
-  for (let i = 0; i < events.length; i += 1) {
-    if (throwAt === i) throw error;
-    yield events[i];
-  }
+/** Streams `events`, then throws `error` when the test passes one. */
+export async function* streamOf(events: any[], error?: Error): AsyncGenerator<any> {
+  yield* events;
 
-  if (throwAt === events.length) {
-    throw error;
-  }
+  if (error) throw error;
+}
+
+export function recordingMask(seen: string[]): MaskFn {
+  return (value) => {
+    seen.push(JSON.stringify(value));
+
+    return value;
+  };
+}
+
+export function mapperBroke(): never {
+  throw Object.assign(new Error("mapper broke"), { name: "MapperError" });
 }
