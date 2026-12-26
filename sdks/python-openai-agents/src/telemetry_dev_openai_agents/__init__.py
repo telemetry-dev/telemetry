@@ -78,7 +78,6 @@ def _sandbox_id_of(session: Any) -> str | None:
 @dataclass(eq=False)
 class _TraceState:
     root: telemetry_dev.SpanHandle
-    ended: bool = False
     # Latest observed span end, used to timestamp the root when the trace never ends.
     last_end: datetime | None = None
     # The sandbox of each agent of each run, by (run, agent name), from its latest create or resume
@@ -465,18 +464,12 @@ class TelemetryDevProcessor(TracingProcessor):
         self._traces.pop(trace_id, None)
         self._traces[trace_id] = state
 
-    def _end_root(self, state: _TraceState, end_time: datetime | None = None) -> None:
-        if state.ended:
-            return
-        state.ended = True
-        state.root.end(end_time=end_time)
-
     def _end_idle_roots(self) -> None:
         """Ends, at their last span's end, the roots of traces that have no open span."""
         busy = {id(open_span.trace) for open_span in self._spans.values()}
         for state in list(self._traces.values()):
             if id(state) not in busy:
-                self._end_root(state, state.last_end)
+                state.root.end(end_time=state.last_end)
 
     def _sandbox_of(
         self, span: Span[Any], open_span: _OpenSpan, session: Any
@@ -538,7 +531,7 @@ class TelemetryDevProcessor(TracingProcessor):
                 if len(self._traces) >= MAX_TRACES:
                     oldest_id = next(iter(self._traces))
                     oldest = self._traces.pop(oldest_id)
-                    self._end_root(oldest, oldest.last_end)
+                    oldest.root.end(end_time=oldest.last_end)
                 attributes: _Attributes = {"openai_agents.trace_id": trace.trace_id}
                 group_id = _str(getattr(trace, "group_id", None))
                 if group_id:
@@ -557,7 +550,7 @@ class TelemetryDevProcessor(TracingProcessor):
             with self._lock:
                 state = self._traces.get(trace.trace_id)
                 if state is not None:
-                    self._end_root(state)
+                    state.root.end()
         except Exception as exc:
             _report(exc)
 
@@ -665,7 +658,7 @@ class TelemetryDevProcessor(TracingProcessor):
                 for open_span in open_spans:
                     open_span.handle.end()
                 for state in list(self._traces.values()):
-                    self._end_root(state)
+                    state.root.end()
         except Exception as exc:
             _report(exc)
         if timeout is None:
