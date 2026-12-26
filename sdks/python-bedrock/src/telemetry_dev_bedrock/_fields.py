@@ -12,6 +12,14 @@ def clean(fields: dict[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in fields.items() if value is not None}
 
 
+def _dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def first_dict(value: Any) -> dict[str, Any]:
+    return _dict(value[0]) if isinstance(value, list) and value else {}
+
+
 def prompt_attributes(messages: object) -> dict[str, Any]:
     # Older cores have no prompt_attributes_for and record a prompt only inside with_prompt.
     read = getattr(telemetry_dev, "prompt_attributes_for", None)
@@ -32,14 +40,10 @@ def metadata_fields(response: dict[str, Any] | BaseException | None) -> dict[str
         return {}
     retry_attempts = metadata.get("RetryAttempts")
     attempts = retry_attempts + 1 if isinstance(retry_attempts, int) else None
-    total_retry_delay = metadata.get("TotalRetryDelay")
-    if total_retry_delay is None:
-        total_retry_delay = metadata.get("totalRetryDelay")
     attributes = clean(
         {
             "aws.http.status_code": metadata.get("HTTPStatusCode"),
             "aws.request.attempts": attempts if attempts and attempts > 1 else None,
-            "aws.request.total_retry_delay_ms": total_retry_delay,
         }
     )
     return clean(

@@ -13,12 +13,9 @@ from typing import Any, cast
 
 import telemetry_dev
 
-from ._fields import clean, error_fields, merge_fields, usage_from_converse
-from ._invoke_model import claude_usage_fields, usage_number
+from ._fields import _dict, clean, error_fields, first_dict, merge_fields, usage_from_converse
+from ._invoke_model import _CLAUDE_USAGE_KEYS, _int_value, claude_usage_fields, usage_number
 from ._messages import normalize_content_block
-
-# The core applies max_attribute_length after the mask.
-_CAPTURE_TRUNCATED_ATTRIBUTE = "telemetry.dev.capture.truncated"
 
 
 def stream_capture_budget() -> telemetry_dev.CaptureBudget:
@@ -106,7 +103,7 @@ class _DeltaBuffer:
 
 
 def mark_capture_incomplete(fields: dict[str, Any], mask_output: bool) -> dict[str, Any]:
-    marked = merge_fields(fields, {"attributes": {_CAPTURE_TRUNCATED_ATTRIBUTE: True}})
+    marked = merge_fields(fields, {"attributes": {"telemetry.dev.capture.truncated": True}})
     if mask_output:
         marked.pop("output", None)
     return marked
@@ -152,24 +149,15 @@ class StreamState:
 def _event_has_output(event: Any) -> bool:
     if not isinstance(event, dict):
         return False
-    output = event.get("output") if isinstance(event.get("output"), dict) else {}
-    if isinstance(output.get("text"), str) and output["text"]:
-        return True
-    block = (
-        event.get("contentBlockDelta") if isinstance(event.get("contentBlockDelta"), dict) else {}
-    )
-    delta = block.get("delta") if isinstance(block.get("delta"), dict) else {}
-    reasoning = (
-        delta.get("reasoningContent") if isinstance(delta.get("reasoningContent"), dict) else {}
-    )
-    tool_use = delta.get("toolUse") if isinstance(delta.get("toolUse"), dict) else {}
+    delta = _dict(_dict(event.get("contentBlockDelta")).get("delta"))
+    reasoning = _dict(delta.get("reasoningContent"))
+    tool_use = _dict(delta.get("toolUse"))
     if any(
         isinstance(value, str) and bool(value)
         for value in (delta.get("text"), reasoning.get("text"), tool_use.get("input"))
     ):
         return True
-    chunk = event.get("chunk") if isinstance(event.get("chunk"), dict) else {}
-    raw = chunk.get("bytes")
+    raw = _dict(event.get("chunk")).get("bytes")
     if isinstance(raw, bytes | bytearray):
         text = bytes(raw).decode("utf-8", errors="replace")
     elif isinstance(raw, str):
@@ -229,25 +217,11 @@ class ConverseStreamState(StreamState):
         if isinstance(block_start, dict):
             index = block_start.get("contentBlockIndex")
             idx = index if isinstance(index, int) else len(self.blocks)
-            start_payload = (
-                block_start.get("start") if isinstance(block_start.get("start"), dict) else {}
-            )
+            start_payload = _dict(block_start.get("start"))
             if self.budget.accept(start_payload):
-                tool_use = (
-                    start_payload.get("toolUse")
-                    if isinstance(start_payload.get("toolUse"), dict)
-                    else None
-                )
-                tool_result = (
-                    start_payload.get("toolResult")
-                    if isinstance(start_payload.get("toolResult"), dict)
-                    else None
-                )
-                image = (
-                    start_payload.get("image")
-                    if isinstance(start_payload.get("image"), dict)
-                    else None
-                )
+                tool_use = _dict(start_payload.get("toolUse"))
+                tool_result = _dict(start_payload.get("toolResult"))
+                image = _dict(start_payload.get("image"))
                 if tool_use:
                     self.blocks[idx] = {
                         "kind": "tool",
@@ -274,23 +248,17 @@ class ConverseStreamState(StreamState):
         if isinstance(delta_event, dict):
             index = delta_event.get("contentBlockIndex")
             idx = index if isinstance(index, int) else 0
-            delta = delta_event.get("delta") if isinstance(delta_event.get("delta"), dict) else {}
+            delta = _dict(delta_event.get("delta"))
             if self.budget.accept(delta):
                 block = self._blocks.setdefault(idx, {"kind": "text", "text": ""})
                 if isinstance(delta.get("text"), str):
                     block["kind"] = "text"
                     self._append(idx, block, "text", delta["text"])
-                tool_delta = (
-                    delta.get("toolUse") if isinstance(delta.get("toolUse"), dict) else None
-                )
-                if tool_delta and isinstance(tool_delta.get("input"), str):
+                tool_delta = _dict(delta.get("toolUse"))
+                if isinstance(tool_delta.get("input"), str):
                     block["kind"] = "tool"
                     self._append(idx, block, "input", tool_delta["input"])
-                reasoning = (
-                    delta.get("reasoningContent")
-                    if isinstance(delta.get("reasoningContent"), dict)
-                    else None
-                )
+                reasoning = _dict(delta.get("reasoningContent"))
                 if reasoning:
                     block["kind"] = "reasoning"
                     text = reasoning.get("text") if isinstance(reasoning.get("text"), str) else ""
@@ -299,39 +267,18 @@ class ConverseStreamState(StreamState):
                     self._append(idx, block, "text", text)
                 image = delta.get("image")
                 if isinstance(image, dict):
-                    content_value = block.get("content")
-                    content: dict[str, Any] = (
-                        content_value if isinstance(content_value, dict) else {}
-                    )
-                    current_value = content.get("image")
-                    current: dict[str, Any] = (
-                        current_value if isinstance(current_value, dict) else {}
-                    )
+                    current = block.get("content", {}).get("image", {})
                     block["kind"] = "content"
                     block["content"] = {"image": {**current, **image}}
-                tool_result_value = delta.get("toolResult")
-                tool_result: list[Any] | None = (
-                    tool_result_value if isinstance(tool_result_value, list) else None
-                )
-                if tool_result:
-                    content_value = block.get("content")
-                    content = content_value if isinstance(content_value, dict) else {}
-                    current_value = content.get("toolResult")
-                    current = current_value if isinstance(current_value, dict) else {}
-                    current_content_value = current.get("content")
-                    current_content: list[Any] = (
-                        current_content_value if isinstance(current_content_value, list) else []
-                    )
-                    current_content.extend(tool_result)
+                tool_result = delta.get("toolResult")
+                if isinstance(tool_result, list) and tool_result:
+                    current = block.get("content", {}).get("toolResult", {})
+                    current.setdefault("content", []).extend(tool_result)
                     block["kind"] = "content"
-                    block["content"] = {"toolResult": {**current, "content": current_content}}
+                    block["content"] = {"toolResult": current}
                 citation = delta.get("citation")
                 if isinstance(citation, dict):
-                    citations_value = block.get("citations")
-                    if isinstance(citations_value, list):
-                        cast(list[Any], citations_value).append(citation)
-                    else:
-                        block["citations"] = [citation]
+                    block.setdefault("citations", []).append(citation)
         self.output_recorded = True
         stop = event.get("messageStop")
         if isinstance(stop, dict) and isinstance(stop.get("stopReason"), str):
@@ -339,12 +286,10 @@ class ConverseStreamState(StreamState):
         metadata = event.get("metadata")
         if isinstance(metadata, dict):
             self.usage = usage_from_converse(metadata.get("usage")) or self.usage
-            metrics = metadata.get("metrics") if isinstance(metadata.get("metrics"), dict) else {}
-            trace = metadata.get("trace") if isinstance(metadata.get("trace"), dict) else {}
-            router = (
-                trace.get("promptRouter") if isinstance(trace.get("promptRouter"), dict) else {}
-            )
-            guard = trace.get("guardrail") if isinstance(trace.get("guardrail"), dict) else {}
+            metrics = _dict(metadata.get("metrics"))
+            trace = _dict(metadata.get("trace"))
+            router = _dict(trace.get("promptRouter"))
+            guard = _dict(trace.get("guardrail"))
             if isinstance(router.get("invokedModelId"), str):
                 self.response_model = router["invokedModelId"]
             self.metadata.update(
@@ -412,8 +357,7 @@ class InvokeModelStreamState(StreamState):
     def feed(self, event: Any) -> bool:
         if not isinstance(event, dict):
             return False
-        chunk = event.get("chunk") if isinstance(event.get("chunk"), dict) else {}
-        raw = chunk.get("bytes")
+        raw = _dict(event.get("chunk")).get("bytes")
         if isinstance(raw, bytes | bytearray):
             text = bytes(raw).decode("utf-8")
         elif isinstance(raw, str):
@@ -446,29 +390,12 @@ class InvokeModelStreamState(StreamState):
                         }
                     )
                 )
-            billed_units = (
-                parsed.get("meta", {}).get("billed_units")
-                if isinstance(parsed.get("meta"), dict)
-                and isinstance(parsed.get("meta", {}).get("billed_units"), dict)
-                else {}
-            )
+            billed_units = _dict(_dict(parsed.get("meta")).get("billed_units"))
             self.finish_reason = (
                 parsed.get("stop_reason")
                 or parsed.get("finish_reason")
-                or (
-                    parsed.get("outputs", [{}])[0].get("stop_reason")
-                    if isinstance(parsed.get("outputs"), list)
-                    and parsed.get("outputs")
-                    and isinstance(parsed.get("outputs", [None])[0], dict)
-                    else None
-                )
-                or (
-                    parsed.get("generations", [{}])[0].get("finish_reason")
-                    if isinstance(parsed.get("generations"), list)
-                    and parsed.get("generations")
-                    and isinstance(parsed.get("generations", [None])[0], dict)
-                    else None
-                )
+                or first_dict(parsed.get("outputs")).get("stop_reason")
+                or first_dict(parsed.get("generations")).get("finish_reason")
                 or parsed.get("completionReason")
                 or self.finish_reason
             )
@@ -524,17 +451,11 @@ class InvokeModelStreamState(StreamState):
         )
 
     def _collect_anthropic_usage(self, parsed: dict[str, Any]) -> None:
-        message = parsed.get("message") if isinstance(parsed.get("message"), dict) else {}
-        delta = parsed.get("delta") if isinstance(parsed.get("delta"), dict) else {}
-        usage = parsed.get("usage") if isinstance(parsed.get("usage"), dict) else {}
-        message_usage = message.get("usage") if isinstance(message.get("usage"), dict) else {}
+        delta = _dict(parsed.get("delta"))
+        usage = _dict(parsed.get("usage"))
+        message_usage = _dict(_dict(parsed.get("message")).get("usage"))
         self.finish_reason = delta.get("stop_reason") or self.finish_reason
-        for key in (
-            "input_tokens",
-            "output_tokens",
-            "cache_read_input_tokens",
-            "cache_creation_input_tokens",
-        ):
+        for key in _CLAUDE_USAGE_KEYS:
             value = usage_number(usage.get(key))
             if value is not None:
                 self.final_usage[key] = value
@@ -584,8 +505,7 @@ class AgentStreamState(StreamState):
     def feed(self, event: Any) -> None:
         if not isinstance(event, dict):
             return
-        chunk = event.get("chunk") if isinstance(event.get("chunk"), dict) else {}
-        raw = chunk.get("bytes")
+        raw = _dict(event.get("chunk")).get("bytes")
         piece = self._decoder.decode(bytes(raw)) if isinstance(raw, bytes | bytearray) else raw
         if isinstance(piece, str) and piece:
             if self.budget.accept(piece):
@@ -608,7 +528,7 @@ class AgentStreamState(StreamState):
                 self.return_control_rejected = True
                 self.budget.truncated = True
         self.output_recorded = True
-        trace = event.get("trace") if isinstance(event.get("trace"), dict) else None
+        trace = _dict(event.get("trace"))
         if trace:
             self.trace_count += 1
             if self.capture_trace and not self.traces_cut:
@@ -699,19 +619,10 @@ class AgentStreamState(StreamState):
     def _collect_trace(self, value: dict[str, Any]) -> None:
         # Summaries are read only where the API puts them, so content and unknown branches can't
         # feed them.
-        trace_value = value.get("trace")
-        trace = cast(dict[str, Any], trace_value) if isinstance(trace_value, dict) else {}
+        trace = _dict(value.get("trace"))
         for step in _MODEL_INVOCATION_STEPS:
-            member = trace.get(step) if isinstance(trace.get(step), dict) else {}
-            output = (
-                member.get("modelInvocationOutput")
-                if isinstance(member.get("modelInvocationOutput"), dict)
-                else {}
-            )
-            metadata = output.get("metadata") if isinstance(output.get("metadata"), dict) else {}
-            usage = metadata.get("usage") if isinstance(metadata.get("usage"), dict) else None
-            if usage:
-                self._add_usage(usage)
+            output = _dict(_dict(trace.get(step)).get("modelInvocationOutput"))
+            self._add_usage(_dict(_dict(output.get("metadata")).get("usage")))
         failure = trace.get("failureTrace")
         if isinstance(failure, dict):
             self.failed = True
@@ -727,19 +638,11 @@ class AgentStreamState(StreamState):
             self.guardrail_action = guard["action"]
 
     def _add_usage(self, usage: dict[str, Any]) -> None:
-        input_tokens = _int_value(usage.get("inputTokens"))
-        output_tokens = _int_value(usage.get("outputTokens"))
-        total_tokens = _int_value(usage.get("totalTokens"))
-        if input_tokens is not None:
-            self.usage["input_tokens"] = self.usage.get("input_tokens", 0) + input_tokens
-        if output_tokens is not None:
-            self.usage["output_tokens"] = self.usage.get("output_tokens", 0) + output_tokens
-        if total_tokens is not None:
-            self.usage["total_tokens"] = self.usage.get("total_tokens", 0) + total_tokens
-        elif input_tokens is not None or output_tokens is not None:
-            self.usage["total_tokens"] = self.usage.get("input_tokens", 0) + self.usage.get(
-                "output_tokens", 0
-            )
+        for key, source in (("input_tokens", "inputTokens"), ("output_tokens", "outputTokens")):
+            tokens = _int_value(usage.get(source))
+            if tokens is not None:
+                self.usage[key] = self.usage.get(key, 0) + tokens
+                self.usage["total_tokens"] = self.usage.get("total_tokens", 0) + tokens
 
 
 class RagStreamState(StreamState):
@@ -752,12 +655,12 @@ class RagStreamState(StreamState):
     def feed(self, event: Any) -> None:
         if not isinstance(event, dict):
             return
-        output = event.get("output") if isinstance(event.get("output"), dict) else {}
+        output = _dict(event.get("output"))
         if isinstance(output.get("text"), str) and self.budget.accept(output["text"]):
             self.text_fragments.write(output["text"])
         if "citation" in event:
             self.citation_count += 1
-        guard = event.get("guardrail") if isinstance(event.get("guardrail"), dict) else {}
+        guard = _dict(event.get("guardrail"))
         if isinstance(guard.get("action"), str):
             self.guardrail_action = guard["action"]
 
@@ -789,28 +692,18 @@ class FlowStreamState(StreamState):
     def feed(self, event: Any) -> None:
         if not isinstance(event, dict):
             return
-        output = (
-            event.get("flowOutputEvent") if isinstance(event.get("flowOutputEvent"), dict) else None
-        )
+        output = _dict(event.get("flowOutputEvent"))
         if output:
             content = output.get("content")
             if self.budget.accept(content):
                 self.outputs.append(content)
-        input_request = (
-            event.get("flowMultiTurnInputRequestEvent")
-            if isinstance(event.get("flowMultiTurnInputRequestEvent"), dict)
-            else None
-        )
+        input_request = _dict(event.get("flowMultiTurnInputRequestEvent"))
         if input_request:
             content = input_request.get("content")
             if self.budget.accept(content):
                 self.outputs.append(content)
-        completion = (
-            event.get("flowCompletionEvent")
-            if isinstance(event.get("flowCompletionEvent"), dict)
-            else None
-        )
-        if completion and isinstance(completion.get("completionReason"), str):
+        completion = _dict(event.get("flowCompletionEvent"))
+        if isinstance(completion.get("completionReason"), str):
             self.completion_reason = completion["completionReason"]
 
     def finish(self, *, partial: bool) -> dict[str, Any]:
@@ -841,15 +734,17 @@ class InstrumentedEventStream:
         state.report_error = self._report_error
 
     def __iter__(self) -> Iterator[Any]:
-        completed = False
         try:
             for event in self._stream:
                 received_at = time.perf_counter()
                 if not self._first:
                     self._first = True
-                    self._finish_callback(
-                        {"time_to_first_chunk_ms": (received_at - self._started_at) * 1000}
-                    )
+                    try:
+                        self._handle.update(
+                            time_to_first_chunk_ms=(received_at - self._started_at) * 1000
+                        )
+                    except Exception as exc:
+                        self._report_error(exc)
                 self._state.output_recorded = False
                 try:
                     state_has_output = self._state.feed(event)
@@ -878,16 +773,14 @@ class InstrumentedEventStream:
                     except Exception as exc:
                         self._report_error(exc)
                 yield event
-            completed = True
         except GeneratorExit:
             self._finish(partial=True)
             raise
         except BaseException as exc:
             self._finish(partial=True, error=exc)
             raise
-        finally:
-            if completed:
-                self._finish(partial=False)
+        else:
+            self._finish(partial=False)
 
     def close(self) -> None:
         close = getattr(self._stream, "close", None)
@@ -1034,13 +927,6 @@ def _project_trace(value: Any, shape: Any, capture: dict[str, bool]) -> Any:
     return {field: item for field, item in projected.items() if item is not None}
 
 
-def _int_value(value: Any) -> int | None:
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
-
-
 def _tool_calls_from_provider_chunks(chunks: list[Any]) -> list[dict[str, Any]]:
     """The streamed tool calls, by content block: Anthropic Claude ``content_block_start`` with a
     ``tool_use`` block and ``input_json_delta``, or Amazon Nova ``contentBlockStart.start.toolUse``
@@ -1100,17 +986,13 @@ def _tool_calls_from_provider_chunks(chunks: list[Any]) -> list[dict[str, Any]]:
     return parts
 
 
-def _dict(value: Any) -> dict[str, Any]:
-    return value if isinstance(value, dict) else {}
-
-
 def _text_from_provider_chunk(value: Any) -> str:
     if not isinstance(value, dict):
         return ""
-    delta = value.get("delta") if isinstance(value.get("delta"), dict) else {}
+    delta = _dict(value.get("delta"))
     # Amazon Nova nests its text delta under contentBlockDelta.
     block_delta = _dict(value.get("content_block_delta")) or _dict(value.get("contentBlockDelta"))
-    nested = block_delta.get("delta") if isinstance(block_delta.get("delta"), dict) else {}
+    nested = _dict(block_delta.get("delta"))
     for candidate in (
         value.get("outputText"),
         value.get("generation"),
@@ -1118,20 +1000,8 @@ def _text_from_provider_chunk(value: Any) -> str:
         value.get("text"),
         delta.get("text"),
         nested.get("text"),
-        (
-            value.get("outputs", [{}])[0].get("text")
-            if isinstance(value.get("outputs"), list)
-            and value.get("outputs")
-            and isinstance(value.get("outputs", [None])[0], dict)
-            else None
-        ),
-        (
-            value.get("generations", [{}])[0].get("text")
-            if isinstance(value.get("generations"), list)
-            and value.get("generations")
-            and isinstance(value.get("generations", [None])[0], dict)
-            else None
-        ),
+        first_dict(value.get("outputs")).get("text"),
+        first_dict(value.get("generations")).get("text"),
     ):
         if isinstance(candidate, str):
             return candidate

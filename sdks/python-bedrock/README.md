@@ -105,7 +105,7 @@ agent = wrap_bedrock(
 
 ## Signal coverage
 
-All instrumented AWS responses/errors include `gen_ai.response.id` from the AWS request id, plus `aws.http.status_code`, `aws.request.attempts` when retries occurred, and `aws.request.total_retry_delay_ms` when the SDK exposes them.
+All instrumented AWS responses/errors include `gen_ai.response.id` from the AWS request id, plus `aws.http.status_code`, and `aws.request.attempts` when retries occurred.
 
 | Operation | Span type | Span name | Captured fields |
 | --- | --- | --- | --- |

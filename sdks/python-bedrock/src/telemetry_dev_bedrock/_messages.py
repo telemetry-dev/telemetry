@@ -4,6 +4,8 @@ from typing import Any
 
 from telemetry_dev._serialize import json_dumps
 
+from ._fields import _dict, clean
+
 
 def normalize_messages(messages: Any) -> list[dict[str, Any]] | None:
     if not isinstance(messages, list):
@@ -53,30 +55,26 @@ def normalize_content_block(block: dict[str, Any]) -> list[dict[str, Any]]:
     tool_use = block.get("toolUse")
     if isinstance(tool_use, dict):
         return [
-            {
-                key: value
-                for key, value in {
+            clean(
+                {
                     "type": "tool_call",
                     "id": tool_use.get("toolUseId"),
                     "name": tool_use.get("name"),
                     "arguments": tool_use.get("input"),
-                }.items()
-                if value is not None
-            }
+                }
+            )
         ]
 
     tool_result = block.get("toolResult")
     if isinstance(tool_result, dict):
         return [
-            {
-                key: value
-                for key, value in {
+            clean(
+                {
                     "type": "tool_call_response",
                     "id": tool_result.get("toolUseId"),
                     "response": simplify_tool_result(tool_result.get("content")),
-                }.items()
-                if value is not None
-            }
+                }
+            )
         ]
 
     reasoning = block.get("reasoningContent")
@@ -91,22 +89,17 @@ def normalize_content_block(block: dict[str, Any]) -> list[dict[str, Any]]:
         media = block.get(modality)
         if not isinstance(media, dict):
             continue
-        source = media.get("source") if isinstance(media.get("source"), dict) else {}
+        source = _dict(media.get("source"))
         fmt = media.get("format") if isinstance(media.get("format"), str) else None
         if source.get("bytes") is not None:
             part = {"type": "blob", "modality": modality}
             if fmt:
                 part["mime_type"] = f"{modality}/{fmt}"
             return [part]
-        s3 = source.get("s3Location") if isinstance(source.get("s3Location"), dict) else None
+        s3 = _dict(source.get("s3Location"))
         uri = source.get("uri") if isinstance(source.get("uri"), str) else None
-        if uri is None and s3 is not None:
+        if uri is None:
             uri = s3.get("uri") if isinstance(s3.get("uri"), str) else None
-        if uri is None and s3 is not None:
-            bucket = s3.get("bucket")
-            key = s3.get("key")
-            if isinstance(bucket, str) and isinstance(key, str):
-                uri = f"s3://{bucket}/{key}"
         if uri:
             part = {"type": "uri", "uri": uri, "modality": modality}
             if fmt:

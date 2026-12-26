@@ -259,7 +259,6 @@ def test_converse_happy_path(memory: SimpleNamespace, monkeypatch: pytest.Monkey
                     "RequestId": "req-1",
                     "RetryAttempts": 1,
                     "HTTPStatusCode": 200,
-                    "TotalRetryDelay": 8,
                 },
             }
         ],
@@ -278,7 +277,6 @@ def test_converse_happy_path(memory: SimpleNamespace, monkeypatch: pytest.Monkey
     assert span.attributes["gen_ai.response.id"] == "req-1"
     assert span.attributes["aws.request.attempts"] == 2
     assert span.attributes["aws.http.status_code"] == 200
-    assert span.attributes["aws.request.total_retry_delay_ms"] == 8
     assert span.attributes["gen_ai.usage.input_tokens"] == 3 + 1 + 2
     assert span.attributes["gen_ai.usage.total_tokens"] == 3 + 1 + 2 + 4
     assert span.attributes["gen_ai.usage.cache_creation.input_tokens"] == 2
@@ -1270,7 +1268,6 @@ def test_invoke_model_provider_native_and_streaming_body(
                     },
                     "HTTPStatusCode": 200,
                     "RetryAttempts": 1,
-                    "TotalRetryDelay": 6,
                 },
             },
             {
@@ -1387,7 +1384,6 @@ def test_invoke_model_provider_native_and_streaming_body(
     assert invoke_span.attributes["gen_ai.response.id"] == "invoke-1"
     assert invoke_span.attributes["aws.http.status_code"] == 200
     assert invoke_span.attributes["aws.request.attempts"] == 2
-    assert invoke_span.attributes["aws.request.total_retry_delay_ms"] == 6
     assert (
         _json_attr(stream_span, "gen_ai.output.messages")[0]["parts"][0]["content"] == "hi legacy"
     )
@@ -1970,7 +1966,6 @@ def test_embeddings_apply_guardrail_and_error(
                 "RequestId": "err-1",
                 "RetryAttempts": 1,
                 "HTTPStatusCode": 429,
-                "TotalRetryDelay": 25,
             },
         },
         operation_name="Converse",
@@ -1991,7 +1986,6 @@ def test_embeddings_apply_guardrail_and_error(
                     "RequestId": "guardrail-1",
                     "HTTPStatusCode": 200,
                     "RetryAttempts": 2,
-                    "TotalRetryDelay": 4,
                 },
             },
             error,
@@ -2021,11 +2015,9 @@ def test_embeddings_apply_guardrail_and_error(
     assert guardrail.attributes["gen_ai.response.id"] == "guardrail-1"
     assert guardrail.attributes["aws.http.status_code"] == 200
     assert guardrail.attributes["aws.request.attempts"] == 3
-    assert guardrail.attributes["aws.request.total_retry_delay_ms"] == 4
     assert failed.attributes["aws.error.code"] == "ThrottlingException"
     assert failed.attributes["gen_ai.response.id"] == "err-1"
     assert failed.attributes["aws.http.status_code"] == 429
-    assert failed.attributes["aws.request.total_retry_delay_ms"] == 25
 
 
 def test_agent_stream_keeps_return_control_after_budget_exhaustion(

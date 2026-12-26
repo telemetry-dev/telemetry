@@ -9,6 +9,7 @@ from telemetry_dev._serialize import json_dumps
 
 from ._fields import (
     PROVIDER,
+    _dict,
     clean,
     merge_fields,
     metadata_fields,
@@ -80,12 +81,8 @@ def _tool_definitions(tool_config: Any) -> dict[str, str]:
 
 
 def _converse_request(params: dict[str, Any]) -> dict[str, Any]:
-    inference = (
-        params.get("inferenceConfig") if isinstance(params.get("inferenceConfig"), dict) else {}
-    )
-    guardrail = (
-        params.get("guardrailConfig") if isinstance(params.get("guardrailConfig"), dict) else None
-    )
+    inference = _dict(params.get("inferenceConfig"))
+    guardrail = _dict(params.get("guardrailConfig"))
     return clean(
         {
             "provider": PROVIDER,
@@ -103,8 +100,8 @@ def _converse_request(params: dict[str, Any]) -> dict[str, Any]:
             "stop_sequences": inference.get("stopSequences"),
             "metadata": clean(
                 {
-                    "guardrail_id": guardrail.get("guardrailIdentifier") if guardrail else None,
-                    "guardrail_version": guardrail.get("guardrailVersion") if guardrail else None,
+                    "guardrail_id": guardrail.get("guardrailIdentifier"),
+                    "guardrail_version": guardrail.get("guardrailVersion"),
                 }
             )
             or None,
@@ -113,48 +110,34 @@ def _converse_request(params: dict[str, Any]) -> dict[str, Any]:
 
 
 def _converse_response(_params: dict[str, Any], response: dict[str, Any]) -> dict[str, Any]:
-    trace = response.get("trace") if isinstance(response.get("trace"), dict) else {}
-    router = trace.get("promptRouter") if isinstance(trace.get("promptRouter"), dict) else {}
-    guard = trace.get("guardrail") if isinstance(trace.get("guardrail"), dict) else {}
-    metrics = response.get("metrics") if isinstance(response.get("metrics"), dict) else {}
-    message = (
-        response.get("output", {}).get("message")
-        if isinstance(response.get("output"), dict)
-        else None
-    )
+    trace = _dict(response.get("trace"))
+    router = _dict(trace.get("promptRouter"))
+    guard = _dict(trace.get("guardrail"))
+    metrics = _dict(response.get("metrics"))
+    message = _dict(response.get("output")).get("message")
     stop = response.get("stopReason") if isinstance(response.get("stopReason"), str) else None
-    return merge_fields(
-        metadata_fields(response),
-        clean(
-            {
-                "output": normalize_output_message(message, stop),
-                "usage": usage_from_converse(response.get("usage")),
-                "finish_reason": stop,
-                "response_model": router.get("invokedModelId"),
-                "metadata": clean(
-                    {
-                        "server_latency_ms": metrics.get("latencyMs"),
-                        "guardrail_action": response.get("guardrailAction") or guard.get("action"),
-                        "guardrail_action_reason": guard.get("actionReason"),
-                    }
-                )
-                or None,
-            }
-        ),
+    return clean(
+        {
+            "output": normalize_output_message(message, stop),
+            "usage": usage_from_converse(response.get("usage")),
+            "finish_reason": stop,
+            "response_model": router.get("invokedModelId"),
+            "metadata": clean(
+                {
+                    "server_latency_ms": metrics.get("latencyMs"),
+                    "guardrail_action": response.get("guardrailAction") or guard.get("action"),
+                    "guardrail_action_reason": guard.get("actionReason"),
+                }
+            )
+            or None,
+        }
     )
 
 
 def _invoke_response(params: dict[str, Any], response: dict[str, Any]) -> dict[str, Any]:
     body = response.get("_telemetry_dev_parsed_body")
-    metadata = (
-        response.get("ResponseMetadata")
-        if isinstance(response.get("ResponseMetadata"), dict)
-        else {}
-    )
-    headers = metadata.get("HTTPHeaders") if isinstance(metadata.get("HTTPHeaders"), dict) else None
-    return merge_fields(
-        metadata_fields(response), invoke_response_fields(_model(params), body, headers)
-    )
+    headers = _dict(_dict(response.get("ResponseMetadata")).get("HTTPHeaders"))
+    return invoke_response_fields(_model(params), body, headers)
 
 
 def _apply_request(params: dict[str, Any]) -> dict[str, Any]:
@@ -174,20 +157,17 @@ def _apply_request(params: dict[str, Any]) -> dict[str, Any]:
 
 
 def _apply_response(_params: dict[str, Any], response: dict[str, Any]) -> dict[str, Any]:
-    return merge_fields(
-        metadata_fields(response),
-        {
-            "output": clean(
-                {"outputs": response.get("outputs"), "assessments": response.get("assessments")}
-            ),
-            "metadata": clean(
-                {
-                    "guardrail_action": response.get("action"),
-                    "guardrail_action_reason": response.get("actionReason"),
-                }
-            ),
-        },
-    )
+    return {
+        "output": clean(
+            {"outputs": response.get("outputs"), "assessments": response.get("assessments")}
+        ),
+        "metadata": clean(
+            {
+                "guardrail_action": response.get("action"),
+                "guardrail_action_reason": response.get("actionReason"),
+            }
+        ),
+    }
 
 
 def _agent_input(text: Any, session_state: Any = None) -> list[dict[str, Any]] | None:
@@ -195,7 +175,7 @@ def _agent_input(text: Any, session_state: Any = None) -> list[dict[str, Any]] |
     which the request carries in ``returnControlInvocationResults`` of its session state. The
     agent ignores ``inputText`` when the request carries those results (InvokeAgent and
     InvokeInlineAgent API reference), so the text is left out then."""
-    session = session_state if isinstance(session_state, dict) else {}
+    session = _dict(session_state)
     results = session.get("returnControlInvocationResults")
     invocation_id = session.get("invocationId")
     if isinstance(results, list) and results:
@@ -245,17 +225,14 @@ def _inline_agent_request(params: dict[str, Any]) -> dict[str, Any]:
 
 
 def _agent_response(_params: dict[str, Any], response: dict[str, Any]) -> dict[str, Any]:
-    return merge_fields(
-        metadata_fields(response),
-        {
-            "metadata": clean(
-                {
-                    "bedrock_session_id": response.get("sessionId"),
-                    "bedrock_memory_id": response.get("memoryId"),
-                }
-            )
-        },
-    )
+    return {
+        "metadata": clean(
+            {
+                "bedrock_session_id": response.get("sessionId"),
+                "bedrock_memory_id": response.get("memoryId"),
+            }
+        )
+    }
 
 
 def _retrieve_request(params: dict[str, Any]) -> dict[str, Any]:
@@ -293,15 +270,9 @@ def _retrieve_response(_params: dict[str, Any], response: dict[str, Any]) -> dic
 def _rerank_configuration(
     params: dict[str, Any],
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    raw_configuration = params.get("rerankingConfiguration")
-    configuration = (
-        cast(dict[str, Any], raw_configuration) if isinstance(raw_configuration, dict) else {}
-    )
-    raw_bedrock = configuration.get("bedrockRerankingConfiguration")
-    bedrock = cast(dict[str, Any], raw_bedrock) if isinstance(raw_bedrock, dict) else {}
-    raw_model = bedrock.get("modelConfiguration")
-    model = cast(dict[str, Any], raw_model) if isinstance(raw_model, dict) else {}
-    return bedrock, model
+    configuration = _dict(params.get("rerankingConfiguration"))
+    bedrock = _dict(configuration.get("bedrockRerankingConfiguration"))
+    return bedrock, _dict(bedrock.get("modelConfiguration"))
 
 
 def _rerank_model(params: dict[str, Any]) -> str | None:
@@ -366,35 +337,22 @@ def _rerank_request(params: dict[str, Any]) -> dict[str, Any]:
 def _rerank_response(_params: dict[str, Any], response: dict[str, Any]) -> dict[str, Any]:
     results = response.get("results") if isinstance(response.get("results"), list) else []
     captured_results, truncated = _bounded_capture(results, "output")
-    return merge_fields(
-        metadata_fields(response),
-        {
-            "output": captured_results,
-            "attributes": {"telemetry.dev.capture.truncated": True} if truncated else None,
-            "metadata": clean(
-                {
-                    "result_count": len(results),
-                    "has_next_token": True if isinstance(response.get("nextToken"), str) else None,
-                }
-            ),
-        },
-    )
+    return {
+        "output": captured_results,
+        "attributes": {"telemetry.dev.capture.truncated": True} if truncated else None,
+        "metadata": clean(
+            {
+                "result_count": len(results),
+                "has_next_token": True if isinstance(response.get("nextToken"), str) else None,
+            }
+        ),
+    }
 
 
 def _rag_model(params: dict[str, Any]) -> str | None:
-    config = params.get("retrieveAndGenerateConfiguration")
-    if not isinstance(config, dict):
-        return None
-    kb = (
-        config.get("knowledgeBaseConfiguration")
-        if isinstance(config.get("knowledgeBaseConfiguration"), dict)
-        else {}
-    )
-    external = (
-        config.get("externalSourcesConfiguration")
-        if isinstance(config.get("externalSourcesConfiguration"), dict)
-        else {}
-    )
+    config = _dict(params.get("retrieveAndGenerateConfiguration"))
+    kb = _dict(config.get("knowledgeBaseConfiguration"))
+    external = _dict(config.get("externalSourcesConfiguration"))
     model = kb.get("modelArn") or external.get("modelArn")
     return model if isinstance(model, str) else None
 
@@ -406,7 +364,7 @@ def _rag_name(params: dict[str, Any]) -> str:
 
 
 def _rag_request(params: dict[str, Any]) -> dict[str, Any]:
-    input_value = params.get("input") if isinstance(params.get("input"), dict) else {}
+    input_value = _dict(params.get("input"))
     text = input_value.get("text") if isinstance(input_value.get("text"), str) else None
     return clean(
         {
@@ -419,27 +377,24 @@ def _rag_request(params: dict[str, Any]) -> dict[str, Any]:
 
 
 def _rag_response(_params: dict[str, Any], response: dict[str, Any]) -> dict[str, Any]:
-    output = response.get("output") if isinstance(response.get("output"), dict) else {}
+    output = _dict(response.get("output"))
     text = output.get("text") if isinstance(output.get("text"), str) else None
     citations = response.get("citations") if isinstance(response.get("citations"), list) else []
-    return merge_fields(
-        metadata_fields(response),
-        clean(
-            {
-                "output": (
-                    [{"role": "assistant", "parts": [{"type": "text", "content": text}]}]
-                    if text
-                    else None
-                ),
-                "metadata": clean(
-                    {
-                        "citation_count": len(citations),
-                        "guardrail_action": response.get("guardrailAction"),
-                        "bedrock_session_id": response.get("sessionId"),
-                    }
-                ),
-            }
-        ),
+    return clean(
+        {
+            "output": (
+                [{"role": "assistant", "parts": [{"type": "text", "content": text}]}]
+                if text
+                else None
+            ),
+            "metadata": clean(
+                {
+                    "citation_count": len(citations),
+                    "guardrail_action": response.get("guardrailAction"),
+                    "bedrock_session_id": response.get("sessionId"),
+                }
+            ),
+        }
     )
 
 
@@ -552,7 +507,7 @@ AGENT_OPERATIONS: dict[str, OperationSpec] = {
         span_name=_flow_name,
         span_type=lambda _params: "agent",
         request_fields=_flow_request,
-        response_fields=lambda _params, response: metadata_fields(response),
+        response_fields=lambda _params, _response: {},
         stream_key="responseStream",
         stream_state_factory=lambda _capture: FlowStreamState(),
     ),
