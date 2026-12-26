@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import os
 import re
 import threading
@@ -163,10 +164,8 @@ def _sequence_items(value: Any) -> Sequence[Any]:
 def _bounded_responses_capture(
     value: Any,
     capture: Literal["input", "output"] = "output",
-    parent_type: str | None = None,
     *,
     capture_enabled: bool | None = None,
-    max_bytes: int | None = None,
     budget: telemetry_dev.CaptureBudget | None = None,
     report_error: Callable[[BaseException], None] | None = None,
 ) -> tuple[Any | None, bool]:
@@ -178,11 +177,7 @@ def _bounded_responses_capture(
     if not capture_enabled:
         return None, False
     if budget is None:
-        budget = (
-            telemetry_dev.CaptureBudget(max_bytes=max_bytes)
-            if max_bytes is not None
-            else telemetry_dev.CaptureBudget()
-        )
+        budget = telemetry_dev.CaptureBudget()
     ancestors: set[int] = set()
 
     def reserve(byte_count: int) -> None:
@@ -281,7 +276,7 @@ def _bounded_responses_capture(
             ancestors.remove(item_id)
 
     try:
-        return convert(value, parent_type, 0), False
+        return convert(value, None, 0), False
     except _CaptureLimit:
         return None, True
     except Exception as exc:
@@ -368,21 +363,8 @@ def _ending_stream(end: Callable[..., None], release: Callable[[], None]) -> Cal
     return end_stream
 
 
-def _character_bytes(character: str) -> int:
-    code = ord(character)
-    if code <= 0x7F:
-        return 1
-    if code <= 0x7FF:
-        return 2
-    if 0xD800 <= code <= 0xDFFF:
-        return 6
-    if code <= 0xFFFF:
-        return 3
-    return 4
-
-
 def _text_bytes(value: str) -> int:
-    """The bytes _character_bytes charges for ``value``: its UTF-8 width, and 6 per surrogate."""
+    """The UTF-8 width of ``value``, with 6 bytes per surrogate."""
     return len(value.encode("utf-8", "surrogatepass")) + 3 * len(_SURROGATES.findall(value))
 
 
@@ -406,7 +388,7 @@ def _capture_text(value: str, budget: telemetry_dev.CaptureBudget) -> str:
             continue
         retained_characters = start
         for character in chunk:
-            character_bytes = _character_bytes(character)
+            character_bytes = _text_bytes(character)
             if byte_count + character_bytes > remaining:
                 break
             byte_count += character_bytes
@@ -488,26 +470,26 @@ def _chat_request(params: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
     )
 
 
-def _chat_usage(raw: Any) -> dict[str, int | float] | None:
-    prompt_details = _field(raw, "prompt_tokens_details")
-    completion_details = _field(raw, "completion_tokens_details")
-    cached_details = _field(prompt_details, "cached_tokens_details")
+def _token_usage(raw: Any, input_name: str, output_name: str) -> dict[str, int | float] | None:
+    input_details = _field(raw, f"{input_name}_details")
+    output_details = _field(raw, f"{output_name}_details")
+    cached_details = _field(input_details, "cached_tokens_details")
     return _usage(
         {
-            "input_tokens": _number(_field(raw, "prompt_tokens")),
-            "output_tokens": _number(_field(raw, "completion_tokens")),
+            "input_tokens": _number(_field(raw, input_name)),
+            "output_tokens": _number(_field(raw, output_name)),
             "total_tokens": _number(_field(raw, "total_tokens")),
-            "cache_read_input_tokens": _number(_field(prompt_details, "cached_tokens")),
-            "reasoning_output_tokens": _number(_field(completion_details, "reasoning_tokens")),
-            "text_input_tokens": _number(_field(prompt_details, "text_tokens")),
-            "audio_input_tokens": _number(_field(prompt_details, "audio_tokens")),
-            "image_input_tokens": _number(_field(prompt_details, "image_tokens")),
+            "cache_read_input_tokens": _number(_field(input_details, "cached_tokens")),
+            "reasoning_output_tokens": _number(_field(output_details, "reasoning_tokens")),
+            "text_input_tokens": _number(_field(input_details, "text_tokens")),
+            "audio_input_tokens": _number(_field(input_details, "audio_tokens")),
+            "image_input_tokens": _number(_field(input_details, "image_tokens")),
             "text_cache_read_input_tokens": _number(_field(cached_details, "text_tokens")),
             "audio_cache_read_input_tokens": _number(_field(cached_details, "audio_tokens")),
             "image_cache_read_input_tokens": _number(_field(cached_details, "image_tokens")),
-            "text_output_tokens": _number(_field(completion_details, "text_tokens")),
-            "audio_output_tokens": _number(_field(completion_details, "audio_tokens")),
-            "image_output_tokens": _number(_field(completion_details, "image_tokens")),
+            "text_output_tokens": _number(_field(output_details, "text_tokens")),
+            "audio_output_tokens": _number(_field(output_details, "audio_tokens")),
+            "image_output_tokens": _number(_field(output_details, "image_tokens")),
         }
     )
 
@@ -530,7 +512,7 @@ def _chat_response(response: Any) -> dict[str, Any]:
         "response_id": _string(_field(response, "id")),
         "finish_reason": finish_reasons[0] if finish_reasons else None,
         "output": output,
-        "usage": _chat_usage(_field(response, "usage")),
+        "usage": _token_usage(_field(response, "usage"), "prompt_tokens", "completion_tokens"),
         # The core SDK maps finish_reason to a single-element array; multi-choice
         # responses need one entry per choice, via the raw-attribute escape hatch.
         "attributes": (
@@ -568,30 +550,6 @@ def _responses_request(params: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
             "max_tokens": _number(params.get("max_output_tokens")),
             "attributes": attributes or None,
         },
-    )
-
-
-def _responses_usage(raw: Any) -> dict[str, int | float] | None:
-    input_details = _field(raw, "input_tokens_details")
-    output_details = _field(raw, "output_tokens_details")
-    cached_details = _field(input_details, "cached_tokens_details")
-    return _usage(
-        {
-            "input_tokens": _number(_field(raw, "input_tokens")),
-            "output_tokens": _number(_field(raw, "output_tokens")),
-            "total_tokens": _number(_field(raw, "total_tokens")),
-            "cache_read_input_tokens": _number(_field(input_details, "cached_tokens")),
-            "reasoning_output_tokens": _number(_field(output_details, "reasoning_tokens")),
-            "text_input_tokens": _number(_field(input_details, "text_tokens")),
-            "audio_input_tokens": _number(_field(input_details, "audio_tokens")),
-            "image_input_tokens": _number(_field(input_details, "image_tokens")),
-            "text_cache_read_input_tokens": _number(_field(cached_details, "text_tokens")),
-            "audio_cache_read_input_tokens": _number(_field(cached_details, "audio_tokens")),
-            "image_cache_read_input_tokens": _number(_field(cached_details, "image_tokens")),
-            "text_output_tokens": _number(_field(output_details, "text_tokens")),
-            "audio_output_tokens": _number(_field(output_details, "audio_tokens")),
-            "image_output_tokens": _number(_field(output_details, "image_tokens")),
-        }
     )
 
 
@@ -717,7 +675,7 @@ def _responses_response(
     fields: dict[str, Any] = {
         "response_model": _string(_field(response, "model")),
         "response_id": _string(_field(response, "id")),
-        "usage": _responses_usage(_field(response, "usage")),
+        "usage": _token_usage(_field(response, "usage"), "input_tokens", "output_tokens"),
         "finish_reason": "stop"
         if status == "completed"
         else _string(_field(incomplete_details, "reason")) or status,
@@ -922,27 +880,16 @@ class _ChatChoice:
         return self.refusal_fragments.getvalue()
 
 
+@dataclasses.dataclass
 class _ChatToolCallDelta:
-    def __init__(
-        self,
-        *,
-        index: int | None,
-        tool_id: str | None,
-        tool_type: str | None,
-        function_name: str | None,
-        function_arguments: str | None,
-        custom_name: str | None,
-        custom_input: str | None,
-        read_failed: bool,
-    ) -> None:
-        self.index = index
-        self.tool_id = tool_id
-        self.tool_type = tool_type
-        self.function_name = function_name
-        self.function_arguments = function_arguments
-        self.custom_name = custom_name
-        self.custom_input = custom_input
-        self.read_failed = read_failed
+    index: int | None
+    tool_id: str | None
+    tool_type: str | None
+    function_name: str | None
+    function_arguments: str | None
+    custom_name: str | None
+    custom_input: str | None
+    read_failed: bool
 
 
 def _chat_capture_budget(*, reserve_output_list: bool = False) -> telemetry_dev.CaptureBudget:
@@ -988,10 +935,6 @@ def _capture_chat_string(
         structure_bytes = _field_bytes(field_name)
         structure_items = 2
     available_bytes = budget.max_bytes - budget.bytes_used - structure_bytes
-    if available_bytes < 0:
-        if not recoverable:
-            budget.truncated = True
-        return False
     value_bytes = telemetry_dev.CaptureBudget.json_string_bytes(value, available_bytes)
     if value_bytes > available_bytes:
         if not recoverable:
@@ -1013,8 +956,6 @@ def _replace_chat_scalar(
         held_bytes += telemetry_dev.CaptureBudget.json_string_bytes(current, budget.max_bytes)
     base_bytes = budget.bytes_used - held_bytes
     available_bytes = budget.max_bytes - base_bytes - _BASE_ITEM_BYTES
-    if available_bytes < 0:
-        return False
     value_bytes = telemetry_dev.CaptureBudget.json_string_bytes(value, available_bytes)
     if value_bytes > available_bytes:
         return False
@@ -1026,6 +967,34 @@ def _release_chat_field(field_name: str, value: str, budget: telemetry_dev.Captu
         value, budget.max_bytes
     )
     budget.items_used -= 2
+
+
+def _capture_chat_scalar(
+    target: dict[str, Any],
+    key: str,
+    value: str,
+    unresolved: set[str],
+    unresolved_key: str,
+    budget: telemetry_dev.CaptureBudget,
+) -> bool:
+    """Keep ``value`` in ``target``. If it does not fit, drop the field and mark it unresolved.
+    Return whether ``target`` changed."""
+    current = _string(target.get(key))
+    captured = (
+        _capture_chat_string(value, budget, key, recoverable=True)
+        if current is None
+        else _replace_chat_scalar(current, value, budget)
+    )
+    if captured:
+        target[key] = value
+        unresolved.discard(unresolved_key)
+        return True
+    unresolved.add(unresolved_key)
+    if current is None:
+        return False
+    _release_chat_field(key, current, budget)
+    del target[key]
+    return True
 
 
 def _read_tool_call_delta(
@@ -1065,7 +1034,6 @@ def _capture_tool_call_payload(
     raw_payload = current.get(payload_key)
     had_payload = isinstance(raw_payload, Mapping)
     payload = dict(cast(Mapping[str, Any], raw_payload)) if had_payload else {}
-    unresolved_name = f"{payload_key}.name"
     changed = False
     if not had_payload:
         if not _reserve_chat_budget(budget, _field_bytes(payload_key), 2):
@@ -1073,22 +1041,10 @@ def _capture_tool_call_payload(
         current[payload_key] = payload
         changed = True
     if name is not None:
-        current_name = _string(payload.get("name"))
-        captured = (
-            _capture_chat_string(name, budget, "name", recoverable=True)
-            if current_name is None
-            else _replace_chat_scalar(current_name, name, budget)
+        changed = (
+            _capture_chat_scalar(payload, "name", name, unresolved, f"{payload_key}.name", budget)
+            or changed
         )
-        if captured:
-            payload["name"] = name
-            unresolved.discard(unresolved_name)
-            changed = True
-        else:
-            if current_name is not None:
-                _release_chat_field("name", current_name, budget)
-                payload.pop("name", None)
-                changed = True
-            unresolved.add(unresolved_name)
     if not budget.truncated and value is not None:
         fragments = payload.get(value_key)
         had_value = isinstance(fragments, _DeltaBuffer)
@@ -1149,40 +1105,9 @@ def _capture_tool_call_delta(
         if not _reserve_chat_budget(budget, structure_bytes, structure_items):
             return
 
-    if tool_id is not None:
-        current_id = _string(current.get("id"))
-        captured = (
-            _capture_chat_string(tool_id, budget, "id", recoverable=True)
-            if current_id is None
-            else _replace_chat_scalar(current_id, tool_id, budget)
-        )
-        if captured:
-            current["id"] = tool_id
-            unresolved.discard("id")
-            changed = True
-        else:
-            if current_id is not None:
-                _release_chat_field("id", current_id, budget)
-                current.pop("id", None)
-                changed = True
-            unresolved.add("id")
-    if tool_type is not None:
-        current_type = _string(current.get("type"))
-        captured = (
-            _capture_chat_string(tool_type, budget, "type", recoverable=True)
-            if current_type is None
-            else _replace_chat_scalar(current_type, tool_type, budget)
-        )
-        if captured:
-            current["type"] = tool_type
-            unresolved.discard("type")
-            changed = True
-        else:
-            if current_type is not None:
-                _release_chat_field("type", current_type, budget)
-                current.pop("type", None)
-                changed = True
-            unresolved.add("type")
+    for key, value in (("id", tool_id), ("type", tool_type)):
+        if value is not None:
+            changed = _capture_chat_scalar(current, key, value, unresolved, key, budget) or changed
     changed = (
         _capture_tool_call_payload(
             current,
@@ -1229,20 +1154,9 @@ def _capture_function_call_delta(
             return
         state.function_call = current
     if name is not None:
-        current_name = _string(current.get("name"))
-        captured = (
-            _capture_chat_string(name, budget, "name", recoverable=True)
-            if current_name is None
-            else _replace_chat_scalar(current_name, name, budget)
+        _capture_chat_scalar(
+            current, "name", name, state.unresolved_function_scalars, "name", budget
         )
-        if captured:
-            current["name"] = name
-            state.unresolved_function_scalars.discard("name")
-        else:
-            if current_name is not None:
-                _release_chat_field("name", current_name, budget)
-                current.pop("name", None)
-            state.unresolved_function_scalars.add("name")
     if not budget.truncated and arguments is not None:
         fragments = current.get("arguments")
         had_arguments = isinstance(fragments, _DeltaBuffer)
@@ -1437,7 +1351,11 @@ def _record_chat_chunk(
 
     response_id = _string(_own_field(chunk, "id", None, field_read_failed, report_error))
     response_model = _string(_own_field(chunk, "model", None, field_read_failed, report_error))
-    usage = _chat_usage(_own_field(chunk, "usage", None, field_read_failed, report_error))
+    usage = _token_usage(
+        _own_field(chunk, "usage", None, field_read_failed, report_error),
+        "prompt_tokens",
+        "completion_tokens",
+    )
     if field_read_failed[0]:
         output_budget.truncated = True
     return {
