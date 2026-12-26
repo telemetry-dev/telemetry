@@ -4,7 +4,7 @@ import json
 import math
 from typing import Any
 
-from ._fields import clean
+from ._fields import PROVIDER, _dict, clean
 
 _USAGE_ITERATION_LIMIT = 1000
 _CLAUDE_USAGE_KEYS = (
@@ -95,7 +95,7 @@ def is_embedding_model(model_id: Any) -> bool:
 def request_fields(params: dict[str, Any]) -> dict[str, Any]:
     model = params.get("modelId") if isinstance(params.get("modelId"), str) else None
     body = parse_body(params.get("body"), params.get("contentType"))
-    fields = {"provider": "amazon-bedrock", "model": model, "input": body}
+    fields = {"provider": PROVIDER, "model": model, "input": body}
     if is_embedding_model(model):
         fields["output_type"] = "embedding"
     fields.update(sampling_fields(model, body))
@@ -107,11 +107,7 @@ def sampling_fields(model: str | None, body: Any) -> dict[str, Any]:
         return {}
     lower = model.lower() if isinstance(model, str) else ""
     if "amazon.titan" in lower:
-        cfg = (
-            body.get("textGenerationConfig")
-            if isinstance(body.get("textGenerationConfig"), dict)
-            else {}
-        )
+        cfg = _dict(body.get("textGenerationConfig"))
         return clean(
             {
                 "temperature": cfg.get("temperature"),
@@ -121,7 +117,7 @@ def sampling_fields(model: str | None, body: Any) -> dict[str, Any]:
             }
         )
     if "amazon.nova" in lower:
-        cfg = body.get("inferenceConfig") if isinstance(body.get("inferenceConfig"), dict) else {}
+        cfg = _dict(body.get("inferenceConfig"))
         return clean(
             {
                 "temperature": cfg.get("temperature"),
@@ -190,7 +186,7 @@ def response_fields(
             }
         )
     if "amazon.nova" in lower:
-        usage = body.get("usage") if isinstance(body.get("usage"), dict) else {}
+        usage = _dict(body.get("usage"))
         return clean(
             {
                 "output": body,
@@ -206,7 +202,7 @@ def response_fields(
             }
         )
     if "anthropic.claude" in lower:
-        usage = body.get("usage") if isinstance(body.get("usage"), dict) else {}
+        usage = _dict(body.get("usage"))
         fields = claude_usage_fields(usage)
         return clean(
             {
@@ -261,8 +257,8 @@ def _with_header_usage(fields: dict[str, Any], headers: dict[str, Any] | None) -
 def header_usage_fields(headers: dict[str, Any] | None) -> dict[str, Any]:
     if not headers:
         return {}
-    input_tokens = _int_header(headers, "x-amzn-bedrock-input-token-count")
-    output_tokens = _int_header(headers, "x-amzn-bedrock-output-token-count")
+    input_tokens = _int_value(headers.get("x-amzn-bedrock-input-token-count"))
+    output_tokens = _int_value(headers.get("x-amzn-bedrock-output-token-count"))
     return clean(
         {
             "usage": clean({"input_tokens": input_tokens, "output_tokens": output_tokens}) or None,
@@ -270,10 +266,7 @@ def header_usage_fields(headers: dict[str, Any] | None) -> dict[str, Any]:
     )
 
 
-def _int_header(headers: dict[str, Any], key: str) -> int | None:
-    value = headers.get(key)
-    if value is None:
-        return None
+def _int_value(value: Any) -> int | None:
     try:
         return int(value)
     except (TypeError, ValueError):

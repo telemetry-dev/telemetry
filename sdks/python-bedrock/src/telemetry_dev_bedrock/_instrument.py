@@ -22,7 +22,6 @@ from ._streams import (
 )
 
 _T = TypeVar("_T", bound=BaseClient)
-_SUPPORTED_SERVICES = frozenset({"bedrock-runtime", "bedrock-agent-runtime"})
 _WRAPPED_ATTR = "_telemetry_dev_bedrock_wrapped"
 
 _original_api_call: Callable[..., Any] | None = None
@@ -53,8 +52,6 @@ def wrap_bedrock(client: _T, *, capture_agent_trace: bool = True) -> _T:
         if not isinstance(mapping, dict):
             return client
         for method_name, operation_name in mapping.items():
-            if not isinstance(method_name, str) or not isinstance(operation_name, str):
-                continue
             service_name = client.meta.service_model.service_name
             if lookup_operation(service_name, operation_name) is None or not hasattr(
                 client, method_name
@@ -132,40 +129,33 @@ def _call_with_span(
     api_params: dict[str, Any],
     capture_agent_trace: bool,
 ) -> Any:
-    service_name = client.meta.service_model.service_name
-    if service_name not in _SUPPORTED_SERVICES:
-        return original(operation_name, api_params)
-    spec = lookup_operation(service_name, operation_name)
+    spec = lookup_operation(client.meta.service_model.service_name, operation_name)
     if spec is None:
         return original(operation_name, api_params)
 
     started_at = time.perf_counter()
     name, start_fields = _safe_start_fields(spec, api_params)
     handle = telemetry_dev.start_span(name, **start_fields)
-    end = _end_once(handle)
 
     try:
         response = original(operation_name, api_params)
     except ClientError as exc:
-        end(**error_fields(exc))
+        _end_span(handle, **error_fields(exc))
         raise
     except BaseException as exc:
-        end(error=exc)
+        _end_span(handle, error=exc)
         raise
 
     if not isinstance(response, dict):
-        end()
+        _end_span(handle)
         return response
 
     if operation_name == "InvokeModel" and isinstance(response.get("body"), StreamingBody):
-        return _handle_streaming_body(spec, api_params, response, end, handle)
+        return _handle_streaming_body(spec, api_params, response, handle)
 
     stream_key = spec.stream_key
-    if stream_key is not None and response.get(stream_key) is not None:
-        state_factory = spec.stream_state_factory
-        if state_factory is None:
-            end(**metadata_fields(response))
-            return response
+    state_factory = spec.stream_state_factory
+    if stream_key and state_factory and response.get(stream_key) is not None:
         state = state_factory(capture_agent_trace)
         report_error = stream_span_reporter(handle)
         try:
@@ -178,13 +168,7 @@ def _call_with_span(
             base_fields = metadata_fields(response)
 
         def finish(fields: dict[str, Any]) -> None:
-            if fields.keys() == {"time_to_first_chunk_ms"}:
-                try:
-                    handle.update(**fields)
-                except Exception as exc:
-                    report_error(exc)
-                return
-            end(**merge_fields(base_fields, fields))
+            _end_span(handle, **merge_fields(base_fields, fields))
 
         return {
             **response,
@@ -201,7 +185,7 @@ def _call_with_span(
         fields = merge_fields(
             metadata_fields(response), {"attributes": {"telemetry.dev.capture.truncated": True}}
         )
-    end(**fields)
+    _end_span(handle, **fields)
     return response
 
 
@@ -447,8 +431,7 @@ def _handle_streaming_body(
     spec: OperationSpec,
     params: dict[str, Any],
     response: dict[str, Any],
-    end: Callable[..., None],
-    handle: Any,
+    handle: telemetry_dev.SpanHandle,
 ) -> dict[str, Any]:
     body = cast(StreamingBody, response["body"])
     base_fields = metadata_fields(response)
@@ -474,7 +457,7 @@ def _handle_streaming_body(
             fields = merge_fields(fields, {"attributes": {"telemetry.dev.capture.truncated": True}})
         if error is not None:
             fields = merge_fields(fields, error_fields(error))
-        end(**fields)
+        _end_span(handle, **fields)
 
     return {**response, "body": _InstrumentedStreamingBody(body, finish)}
 
@@ -512,17 +495,8 @@ def _with_cache_inclusive_input(fields: dict[str, Any]) -> dict[str, Any]:
     return {**fields, "usage": inclusive}
 
 
-def _end_once(handle: telemetry_dev.SpanHandle) -> Callable[..., None]:
-    ended = False
-
-    def end(**fields: Any) -> None:
-        nonlocal ended
-        if ended:
-            return
-        ended = True
-        try:
-            handle.end(**_with_cache_inclusive_input(fields))
-        except Exception:
-            pass
-
-    return end
+def _end_span(handle: telemetry_dev.SpanHandle, **fields: Any) -> None:
+    try:
+        handle.end(**_with_cache_inclusive_input(fields))
+    except Exception:
+        pass
