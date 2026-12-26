@@ -7,7 +7,8 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable
+from collections.abc import Generator, Iterable
+from contextlib import contextmanager
 from typing import Any
 
 import pytest
@@ -19,7 +20,8 @@ from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 import telemetry_dev
-from telemetry_dev.otel import TelemetrySpanProcessor
+from telemetry_dev.otel import TelemetrySpanProcessor, create_telemetry_span_exporter
+from tests.conftest import attrs
 from tests.otlp_capture import CapturedRequest, otlp_capture_server
 
 
@@ -32,14 +34,14 @@ def attr_map(attributes: Iterable[KeyValue]) -> dict[str, Any]:
     return out
 
 
-def span_attrs(span: ReadableSpan) -> dict[str, object]:
-    return dict(span.attributes or {})
-
-
-def provider_with(processor: TelemetrySpanProcessor) -> TracerProvider:
+@contextmanager
+def provider_with(processor: TelemetrySpanProcessor) -> Generator[TracerProvider]:
     provider = TracerProvider(shutdown_on_exit=False)
     provider.add_span_processor(processor)
-    return provider
+    try:
+        yield provider
+    finally:
+        provider.shutdown()
 
 
 def end_span(
@@ -79,42 +81,29 @@ def decoded_metrics(request: CapturedRequest) -> tuple[dict[str, Any], set[str]]
 
 
 def test_root_processor_matches_otel_and_accepts_positional_exporter() -> None:
-    from telemetry_dev import TelemetrySpanProcessor as RootTelemetrySpanProcessor
-    from telemetry_dev.otel import TelemetrySpanProcessor as OtelTelemetrySpanProcessor
-
-    assert RootTelemetrySpanProcessor is OtelTelemetrySpanProcessor
+    assert telemetry_dev.TelemetrySpanProcessor is TelemetrySpanProcessor
     exporter = InMemorySpanExporter()
-    processor = RootTelemetrySpanProcessor(exporter, export_mode="immediate")
-    provider = provider_with(processor)
-    try:
+    processor = TelemetrySpanProcessor(exporter, export_mode="immediate")
+    with provider_with(processor) as provider:
         end_span(provider, "positional-exporter")
         assert [span.name for span in exporter.get_finished_spans()] == ["positional-exporter"]
-    finally:
-        provider.shutdown()
 
 
 def test_create_span_exporter_without_key_is_noop() -> None:
-    from telemetry_dev.otel import create_telemetry_span_exporter
-
     with otlp_capture_server() as server:
         exporter = create_telemetry_span_exporter(api_key=None, base_url=server.url)
         processor = TelemetrySpanProcessor(
             span_exporter=exporter,
             export_mode="immediate",
         )
-        provider = provider_with(processor)
-        try:
+        with provider_with(processor) as provider:
             end_span(provider, "noop-exporter")
             assert processor.force_flush() is True
-        finally:
-            provider.shutdown()
 
         assert server.requests == []
 
 
 def test_create_span_exporter_posts_traces_with_bearer_gzip() -> None:
-    from telemetry_dev.otel import create_telemetry_span_exporter
-
     with otlp_capture_server() as server:
         exporter = create_telemetry_span_exporter(
             api_key="td_live_x",
@@ -124,12 +113,9 @@ def test_create_span_exporter_posts_traces_with_bearer_gzip() -> None:
             span_exporter=exporter,
             export_mode="immediate",
         )
-        provider = provider_with(processor)
-        try:
+        with provider_with(processor) as provider:
             end_span(provider, "factory-exporter")
             assert processor.force_flush() is True
-        finally:
-            provider.shutdown()
 
         (request,) = server.requests_for("/v1/traces")
         assert request.headers["authorization"] == "Bearer td_live_x"
@@ -147,12 +133,9 @@ def test_an_invalid_byte_bound_reaches_on_error_and_the_processor_exports_nothin
     processor = TelemetrySpanProcessor(
         exporter, export_mode="immediate", on_error=errors.append, **options
     )
-    provider = provider_with(processor)
-    try:
+    with provider_with(processor) as provider:
         end_span(provider, "invalid")
         assert processor.force_flush() is True
-    finally:
-        provider.shutdown()
 
     assert exporter.get_finished_spans() == ()
     assert len(errors) == 1
@@ -167,12 +150,9 @@ def test_no_posts_keyless_even_with_base_url_env(
     with otlp_capture_server() as server:
         monkeypatch.setenv("TELEMETRY_DEV_BASE_URL", server.url)
         processor = TelemetrySpanProcessor()
-        provider = provider_with(processor)
-        try:
+        with provider_with(processor) as provider:
             end_span(provider, "noop")
             assert processor.force_flush() is True
-        finally:
-            provider.shutdown()
         assert server.requests == []
     assert "telemetry is off: no API key" in caplog.text
 
@@ -181,38 +161,45 @@ def test_env_var_fallbacks(monkeypatch: pytest.MonkeyPatch) -> None:
     with otlp_capture_server() as server:
         monkeypatch.setenv("TELEMETRY_DEV_API_KEY", "td_live_env")
         monkeypatch.setenv("TELEMETRY_DEV_BASE_URL", f"{server.url}///")
-        processor = TelemetrySpanProcessor(export_mode="immediate", metrics=False)
-        provider = provider_with(processor)
-        try:
-            end_span(provider, "env")
+        monkeypatch.setenv("OTEL_SERVICE_NAME", "env-svc")
+        monkeypatch.setenv("TELEMETRY_DEV_ENVIRONMENT", "staging")
+        processor = TelemetrySpanProcessor(export_mode="immediate")
+        with provider_with(processor) as provider:
+            end_genai_span(provider)
             assert processor.force_flush() is True
-        finally:
-            provider.shutdown()
 
         (request,) = server.requests_for("/v1/traces")
         assert request.headers["authorization"] == "Bearer td_live_env"
         assert request.headers["content-encoding"] == "gzip"
+        (metrics_request,) = server.requests_for("/v1/metrics")
+        resource_attrs, _metric_names = decoded_metrics(metrics_request)
+        assert resource_attrs["service.name"] == "env-svc"
+        assert resource_attrs["deployment.environment.name"] == "staging"
 
 
 def test_kwargs_beat_env(monkeypatch: pytest.MonkeyPatch) -> None:
     with otlp_capture_server() as server:
         monkeypatch.setenv("TELEMETRY_DEV_API_KEY", "td_live_env")
         monkeypatch.setenv("TELEMETRY_DEV_BASE_URL", f"{server.url}/env")
+        monkeypatch.setenv("OTEL_SERVICE_NAME", "env-svc")
+        monkeypatch.setenv("TELEMETRY_DEV_ENVIRONMENT", "staging")
         processor = TelemetrySpanProcessor(
             api_key="td_live_kwarg",
             base_url=f"{server.url}//",
             export_mode="immediate",
-            metrics=False,
+            service_name="kwarg-svc",
+            environment="prodlike",
         )
-        provider = provider_with(processor)
-        try:
-            end_span(provider, "kwarg")
+        with provider_with(processor) as provider:
+            end_genai_span(provider)
             assert processor.force_flush() is True
-        finally:
-            provider.shutdown()
 
         (request,) = server.requests_for("/v1/traces")
         assert request.headers["authorization"] == "Bearer td_live_kwarg"
+        (metrics_request,) = server.requests_for("/v1/metrics")
+        resource_attrs, _metric_names = decoded_metrics(metrics_request)
+        assert resource_attrs["service.name"] == "kwarg-svc"
+        assert resource_attrs["deployment.environment.name"] == "prodlike"
 
 
 def test_span_exporter_seam_activates_without_key_metrics_stay_off() -> None:
@@ -224,12 +211,9 @@ def test_span_exporter_seam_activates_without_key_metrics_stay_off() -> None:
             metrics=True,
             span_exporter=exporter,
         )
-        provider = provider_with(processor)
-        try:
+        with provider_with(processor) as provider:
             end_genai_span(provider)
             assert processor.force_flush() is True
-        finally:
-            provider.shutdown()
 
     assert [span.name for span in exporter.get_finished_spans()] == ["gen"]
     assert server.requests == []
@@ -246,13 +230,10 @@ def test_span_filter_narrows() -> None:
         span_exporter=exporter,
         span_filter=keep,
     )
-    provider = provider_with(processor)
-    try:
+    with provider_with(processor) as provider:
         end_span(provider, "keep-me")
         end_span(provider, "drop-me")
         assert [span.name for span in exporter.get_finished_spans()] == ["keep-me"]
-    finally:
-        provider.shutdown()
 
 
 def test_raising_span_filter_is_fail_open() -> None:
@@ -268,13 +249,10 @@ def test_raising_span_filter_is_fail_open() -> None:
         span_filter=boom,
         on_error=errors.append,
     )
-    provider = provider_with(processor)
-    try:
+    with provider_with(processor) as provider:
         end_span(provider, "exported")
         assert [span.name for span in exporter.get_finished_spans()] == ["exported"]
         assert errors and isinstance(errors[0], RuntimeError)
-    finally:
-        provider.shutdown()
 
 
 def test_span_exporter_shutdown_is_fail_open() -> None:
@@ -324,41 +302,23 @@ def test_metric_provider_lifecycle_is_fail_open() -> None:
 def test_propagate_attributes_are_stamped() -> None:
     exporter = InMemorySpanExporter()
     processor = TelemetrySpanProcessor(export_mode="immediate", span_exporter=exporter)
-    provider = provider_with(processor)
-    try:
+    with provider_with(processor) as provider:
         with telemetry_dev.propagate_attributes(user_id="u_byo", session_id="conv_byo"):
             end_span(provider, "propagated")
         (span,) = exporter.get_finished_spans()
-        attributes = span_attrs(span)
+        attributes = attrs(span)
         assert attributes["user.id"] == "u_byo"
         assert attributes["gen_ai.conversation.id"] == "conv_byo"
-    finally:
-        provider.shutdown()
 
 
-def test_immediate_vs_batched_export() -> None:
-    immediate_exporter = InMemorySpanExporter()
-    immediate_processor = TelemetrySpanProcessor(
-        export_mode="immediate",
-        span_exporter=immediate_exporter,
-    )
-    immediate_provider = provider_with(immediate_processor)
-    try:
-        end_span(immediate_provider, "immediate")
-        assert [span.name for span in immediate_exporter.get_finished_spans()] == ["immediate"]
-    finally:
-        immediate_provider.shutdown()
-
-    batched_exporter = InMemorySpanExporter()
-    batched_processor = TelemetrySpanProcessor(span_exporter=batched_exporter)
-    batched_provider = provider_with(batched_processor)
-    try:
-        end_span(batched_provider, "batched")
-        assert batched_exporter.get_finished_spans() == ()
-        assert batched_processor.force_flush() is True
-        assert [span.name for span in batched_exporter.get_finished_spans()] == ["batched"]
-    finally:
-        batched_provider.shutdown()
+def test_batched_export_waits_for_a_flush() -> None:
+    exporter = InMemorySpanExporter()
+    processor = TelemetrySpanProcessor(span_exporter=exporter)
+    with provider_with(processor) as provider:
+        end_span(provider, "batched")
+        assert exporter.get_finished_spans() == ()
+        assert processor.force_flush() is True
+        assert [span.name for span in exporter.get_finished_spans()] == ["batched"]
 
 
 def test_metrics_default_wire_export() -> None:
@@ -368,12 +328,9 @@ def test_metrics_default_wire_export() -> None:
             base_url=server.url,
             export_mode="immediate",
         )
-        provider = provider_with(processor)
-        try:
+        with provider_with(processor) as provider:
             end_genai_span(provider)
             assert processor.force_flush() is True
-        finally:
-            provider.shutdown()
 
         assert server.requests_for("/v1/traces")
         (request,) = server.requests_for("/v1/metrics")
@@ -388,52 +345,6 @@ def test_metrics_default_wire_export() -> None:
         }
 
 
-def test_metrics_resource_uses_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    with otlp_capture_server() as server:
-        monkeypatch.setenv("OTEL_SERVICE_NAME", "env-svc")
-        monkeypatch.setenv("TELEMETRY_DEV_ENVIRONMENT", "staging")
-        processor = TelemetrySpanProcessor(
-            api_key="td_live_x",
-            base_url=server.url,
-            export_mode="immediate",
-        )
-        provider = provider_with(processor)
-        try:
-            end_genai_span(provider)
-            assert processor.force_flush() is True
-        finally:
-            provider.shutdown()
-
-        (request,) = server.requests_for("/v1/metrics")
-        resource_attrs, _metric_names = decoded_metrics(request)
-        assert resource_attrs["service.name"] == "env-svc"
-        assert resource_attrs["deployment.environment.name"] == "staging"
-
-
-def test_metrics_resource_kwargs_beat_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    with otlp_capture_server() as server:
-        monkeypatch.setenv("OTEL_SERVICE_NAME", "env-svc")
-        monkeypatch.setenv("TELEMETRY_DEV_ENVIRONMENT", "staging")
-        processor = TelemetrySpanProcessor(
-            api_key="td_live_x",
-            base_url=server.url,
-            export_mode="immediate",
-            service_name="kwarg-svc",
-            environment="prodlike",
-        )
-        provider = provider_with(processor)
-        try:
-            end_genai_span(provider)
-            assert processor.force_flush() is True
-        finally:
-            provider.shutdown()
-
-        (request,) = server.requests_for("/v1/metrics")
-        resource_attrs, _metric_names = decoded_metrics(request)
-        assert resource_attrs["service.name"] == "kwarg-svc"
-        assert resource_attrs["deployment.environment.name"] == "prodlike"
-
-
 def test_metrics_off_skips_metrics_post() -> None:
     with otlp_capture_server() as server:
         processor = TelemetrySpanProcessor(
@@ -442,12 +353,9 @@ def test_metrics_off_skips_metrics_post() -> None:
             export_mode="immediate",
             metrics=False,
         )
-        provider = provider_with(processor)
-        try:
+        with provider_with(processor) as provider:
             end_genai_span(provider)
             assert processor.force_flush() is True
-        finally:
-            provider.shutdown()
 
         assert server.requests_for("/v1/traces")
         assert server.requests_for("/v1/metrics") == []

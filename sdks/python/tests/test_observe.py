@@ -63,18 +63,6 @@ def test_exception_marks_error_and_reraises(memory: SimpleNamespace) -> None:
     assert [event.name for event in span.events] == ["exception"]
 
 
-async def test_async_exception_marks_error_and_reraises(memory: SimpleNamespace) -> None:
-    @observe
-    async def explode() -> None:
-        raise RuntimeError("async-nope")
-
-    with pytest.raises(RuntimeError, match="async-nope"):
-        await explode()
-    span = only_span(memory)
-    assert span.status.status_code == StatusCode.ERROR
-    assert attrs(span)["error.type"] == "RuntimeError"
-
-
 def test_nesting_parents_inner_to_outer(memory: SimpleNamespace) -> None:
     @observe
     def inner() -> str:

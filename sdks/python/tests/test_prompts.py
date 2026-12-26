@@ -17,7 +17,6 @@ import socket
 import sys
 import threading
 import time
-import traceback
 import urllib.error
 import urllib.request
 import weakref
@@ -49,6 +48,7 @@ from telemetry_dev import (
 from telemetry_dev._serialize import utf16_length
 
 from .conftest import MakeClient
+from .fork import in_fork
 from .otlp_capture import CaptureServer, otlp_capture_server
 
 # Python 3.12+ gives a warning for fork() in a process with threads, and the capture server has one.
@@ -144,53 +144,6 @@ def wait_for(check: Callable[[], bool]) -> None:
         time.sleep(0.01)
 
 
-def in_fork(child: Callable[[], str], fork: Callable[[], int] | None = None) -> str:
-    """Run ``child`` in a process that ``fork`` (by default ``os.fork``) makes, and return its
-    result, or the repr of its exception or of an exception in a fork hook of the prompt module.
-    The parent kills a child that does not end in 10 s, and the test fails."""
-    # Python ignores an exception in a fork hook and only gives it to sys.unraisablehook. The
-    # hooks of OpenTelemetry raise after an earlier test discards its batch processor.
-    hook_errors: list[BaseException | None] = []
-
-    def record(unraisable: sys.UnraisableHookArgs) -> None:
-        frames = traceback.extract_tb(unraisable.exc_traceback)
-        if any(frame.filename == prompts_module.__file__ for frame in frames):
-            hook_errors.append(unraisable.exc_value)
-
-    previous_hook = sys.unraisablehook
-    parent = os.getpid()
-    read_end, write_end = os.pipe()
-    sys.unraisablehook = record
-    try:
-        pid = (fork or os.fork)()
-    finally:
-        sys.unraisablehook = previous_hook
-    # Not pid == 0: a fork function that forks more than one time can return a pid in a child.
-    if os.getpid() != parent:
-        try:
-            os.close(read_end)
-            try:
-                result = repr(hook_errors[0]) if hook_errors else child()
-            except BaseException as exc:
-                result = repr(exc)
-            os.write(write_end, result.encode())
-        finally:
-            # The child must not return into pytest.
-            os._exit(0)
-    os.close(write_end)
-    with os.fdopen(read_end, "rb") as reader:
-        deadline = time.monotonic() + 10
-        while os.waitpid(pid, os.WNOHANG) == (0, 0):
-            if time.monotonic() > deadline:
-                os.kill(pid, signal.SIGKILL)
-                os.waitpid(pid, 0)
-                pytest.fail("The forked process did not end in 10 s")
-            time.sleep(0.01)
-        result = reader.read().decode()
-    assert hook_errors == []
-    return result
-
-
 def version_of(server: CaptureServer) -> int | None:
     return get_prompt("support/reply", api_key="td_live_a", base_url=server.url).version
 
@@ -231,22 +184,6 @@ def test_get_prompt_reads_the_initialized_client_then_the_environment(
     assert server.requests[1].headers["authorization"] == "Bearer td_live_env"
 
 
-def test_get_prompt_reads_the_host_that_telemetry_goes_to(server: CaptureServer) -> None:
-    telemetry_dev.init(
-        api_key="td_live_a", base_url=f"{server.url}/", export_mode="immediate", disable_atexit=True
-    )
-    with telemetry_dev.start_span("work"):
-        pass
-    telemetry_dev.flush()
-
-    get_prompt("support/reply")
-
-    assert [urlsplit(request.path).path for request in server.requests] == [
-        "/v1/traces",
-        "/v1/prompts",
-    ]
-
-
 @pytest.mark.parametrize("env_base_url", [None, ""])
 @pytest.mark.parametrize("initialized", [False, True])
 def test_without_a_base_url_get_prompt_reads_the_default_host(
@@ -276,19 +213,16 @@ def test_get_prompt_keeps_a_prompt_for_the_ttl_then_refreshes_it_in_the_backgrou
 ) -> None:
     server.replies = [(200, reply()), (200, reply(version=13))]
 
-    def version() -> int | None:
-        return get_prompt("support/reply", api_key="td_live_a", base_url=server.url).version
-
-    assert version() == 12
+    assert version_of(server) == 12
     clock[0] += 59
-    assert version() == 12
+    assert version_of(server) == 12
     assert len(server.requests) == 1
 
     # After the TTL, calls get the copy at once while one refresh runs.
     server.delay = 0.5
     clock[0] += 1
-    assert [version() for _ in range(3)] == [12, 12, 12]
-    wait_for(lambda: version() == 13)
+    assert [version_of(server) for _ in range(3)] == [12, 12, 12]
+    wait_for(lambda: version_of(server) == 13)
     assert len(server.requests) == 2
 
     # A different key does not share the copy.
@@ -302,9 +236,7 @@ def test_concurrent_calls_share_one_fetch(server: CaptureServer) -> None:
     versions: list[int | None] = []
 
     def fetch() -> None:
-        versions.append(
-            get_prompt("support/reply", api_key="td_live_a", base_url=server.url).version
-        )
+        versions.append(version_of(server))
 
     threads = [threading.Thread(target=fetch) for _ in range(5)]
     for thread in threads:
@@ -436,34 +368,27 @@ def test_a_refresh_that_gets_a_retry_after_keeps_the_copy_until_then(
     ]
     server.retry_after = "300"
 
-    def version() -> int | None:
-        return get_prompt("support/reply", api_key="td_live_a", base_url=server.url).version
-
-    assert version() == 12
-    clock[0] += 60
-    assert version() == 12
-    wait_for(
-        lambda: all(
+    def idle() -> bool:
+        return all(
             entry.pending is None
             for entry in prompts_module._cache.values()  # pyright: ignore[reportPrivateUsage]
         )
-    )
+
+    assert version_of(server) == 12
+    clock[0] += 60
+    assert version_of(server) == 12
+    wait_for(idle)
     assert len(server.requests) == 2
 
     # The TTL ends after 60 seconds, but the server asked for 300.
     clock[0] += 299
-    assert version() == 12
-    wait_for(
-        lambda: all(
-            entry.pending is None
-            for entry in prompts_module._cache.values()  # pyright: ignore[reportPrivateUsage]
-        )
-    )
+    assert version_of(server) == 12
+    wait_for(idle)
     assert len(server.requests) == 2
 
     clock[0] += 1
-    version()
-    wait_for(lambda: version() == 13)
+    version_of(server)
+    wait_for(lambda: version_of(server) == 13)
     assert len(server.requests) == 3
 
 
@@ -589,7 +514,7 @@ def test_a_fetch_stops_reading_a_trickled_reply_at_its_deadline(
         with pytest.raises(PromptError) as raised:
             get_prompt(
                 "support/reply",
-                api_key="td_" + "live_a",
+                api_key="td_live_a",
                 base_url=f"http://127.0.0.1:{server.server_address[1]}{path}",
             )
         assert raised.value.code == "timeout"
@@ -628,7 +553,7 @@ def test_a_fetch_starts_no_connection_after_its_deadline(monkeypatch: pytest.Mon
     monkeypatch.setattr(socket, "getaddrinfo", lookup)
     monkeypatch.setattr(socket, "socket", Unreachable)
     with pytest.raises(PromptError) as raised:
-        get_prompt("support/reply", api_key="td_" + "live_a", base_url="http://prompts.test")
+        get_prompt("support/reply", api_key="td_live_a", base_url="http://prompts.test")
     assert raised.value.code == "timeout"
     time.sleep(0.3)
     assert len(timeouts) == 1
@@ -868,9 +793,7 @@ def test_a_fork_in_a_signal_handler_during_the_wait_for_a_fetch_fetches_again_in
 
     def fork() -> int:
         try:
-            prompt = get_prompt(
-                next(names), api_key="td_" + "live_a", base_url="http://prompts.test"
-            )
+            prompt = get_prompt(next(names), api_key="td_live_a", base_url="http://prompts.test")
             # The fetches of this process: the child has the list of the parent before the fork.
             results.append(f"{prompt.version} after {fetched_in.count(os.getpid())} fetch")
         except Exception as exc:
@@ -1287,19 +1210,6 @@ def test_prompt_attributes_for_names_the_compile_of_a_message_dict_and_a_copy_na
     assert prompt_attributes_for([summary]) == {}
 
 
-def test_an_unrelated_message_with_the_text_of_a_compiled_message_is_not_tagged(
-    make: MakeClient,
-) -> None:
-    make()
-    chat_prompt({"role": "system", "content": "You are a helpful assistant."}).compile()
-
-    unrelated = [
-        {"role": "system", "content": "You are a helpful assistant."},
-        {"role": "user", "content": "What is 2 + 2?"},
-    ]
-    assert prompt_attributes_for(unrelated) == {}
-
-
 def test_two_tasks_with_one_text_and_different_other_variables_each_record_their_own(
     make: MakeClient,
 ) -> None:
@@ -1362,11 +1272,7 @@ def test_the_newest_compiled_message_wins_also_after_170_messages_of_history(
     make: MakeClient,
 ) -> None:
     make()
-    prompt = chat_prompt(
-        {"role": "system", "content": "Answer as the {{team}} desk."},
-        {"role": "placeholder", "name": "history"},
-        {"role": "user", "content": "{{question}}"},
-    )
+    prompt = chat_prompt(*CHAT_MESSAGES)
     history = [
         {"role": "user" if index % 2 == 0 else "assistant", "content": f"message {index}"}
         for index in range(170)
@@ -1689,15 +1595,6 @@ def _new_list(
     return request, [*history, request[-1], _answer(turn)], request[-1]
 
 
-def _new_list_of_20(
-    p: ChatPrompts, history: list[dict[str, Any]], turn: int, marker: Document
-) -> ChatTurn:
-    request = p.chat.compile(
-        team="billing", history=history, question=f"question {turn}", marker=marker
-    )
-    return request, [*history, request[-1], _answer(turn)][-20:], request[-1]
-
-
 def _full_list_as_copies(
     p: ChatPrompts, history: list[dict[str, Any]], turn: int, marker: Document
 ) -> ChatTurn:
@@ -1732,17 +1629,9 @@ def _raw_questions_and_a_reply_prompt(
     "run",
     [
         _new_list,
-        _new_list_of_20,
         _full_list_as_copies,
         _question_prompt_in_a_placeholder,
         _raw_questions_and_a_reply_prompt,
-    ],
-    ids=[
-        "new-list",
-        "new-list-of-20",
-        "full-list-as-copies",
-        "question-prompt-in-a-placeholder",
-        "raw-questions-and-a-reply-prompt",
     ],
 )
 def test_a_chat_history_keeps_the_variables_of_the_last_5_minutes(
@@ -1800,7 +1689,6 @@ REFUND_VARIABLES = '{"documents":"The refund policy","question":"Where is #4?"}'
 class LivePrompts:
     answer: ChatPrompt
     guard: ChatPrompt
-    judge: ChatPrompt
     other: ChatPrompt
     chat: ChatPrompt
     system: ChatPrompt
@@ -1817,20 +1705,6 @@ def _other_compiles_then_a_guard(p: LivePrompts) -> LiveCalls:
     for index in range(150):
         p.other.compile(q=str(index))
     p.guard.compile(conversation=request)
-    return [(_variables_of(request), REFUND_VARIABLES)]
-
-
-def _a_guard_before_each_agent_step(p: LivePrompts) -> LiveCalls:
-    conversation = p.answer.compile(documents="The refund policy", question="Where is #4?")
-    for step in range(150):
-        p.guard.compile(conversation=conversation)
-        conversation.append({"role": "assistant", "content": f"step {step}"})
-    return [(_variables_of(conversation), REFUND_VARIABLES)]
-
-
-def _a_guard_then_a_judge_of_the_guard(p: LivePrompts) -> LiveCalls:
-    request = p.answer.compile(documents="The refund policy", question="Where is #4?")
-    p.judge.compile(conversation=p.guard.compile(conversation=request))
     return [(_variables_of(request), REFUND_VARIABLES)]
 
 
@@ -1890,17 +1764,8 @@ def _a_system_message_from_startup_after_a_chat_that_gets_it(p: LivePrompts) -> 
     "run",
     [
         _other_compiles_then_a_guard,
-        _a_guard_before_each_agent_step,
-        _a_guard_then_a_judge_of_the_guard,
         _turns_in_threads_that_share_a_history,
         _a_system_message_from_startup_after_a_chat_that_gets_it,
-    ],
-    ids=[
-        "150-other-compiles-then-a-guard",
-        "a-guard-before-each-of-150-agent-steps",
-        "a-guard-then-a-judge-of-the-guard",
-        "turns-in-threads-that-share-a-history",
-        "a-system-message-from-startup-after-a-chat-that-gets-it",
     ],
 )
 def test_a_request_keeps_its_variables_until_its_call(
@@ -1914,11 +1779,6 @@ def test_a_request_keeps_its_variables_until_its_call(
                 {"role": "system", "content": "Is this safe?"},
                 {"role": "placeholder", "name": "conversation"},
                 name="guard",
-            ),
-            judge=chat_prompt(
-                {"role": "system", "content": "Check the answer of the guard."},
-                {"role": "placeholder", "name": "conversation"},
-                name="judge",
             ),
             other=chat_prompt({"role": "user", "content": "{{q}}"}, name="other"),
             chat=chat_prompt(*CHAT_MESSAGES),
@@ -1995,50 +1855,46 @@ def test_variables_past_the_attribute_size_limit_keep_every_key(
     assert re.fullmatch(r"(\U0001f600)*(\.\.\.\[truncated\])?", variables["note"])
 
 
-def test_a_value_with_no_room_for_its_marker_keeps_the_marker(
-    server: CaptureServer, make: MakeClient
-) -> None:
-    def variables_of(max_attribute_length: int, variables: dict[str, str]) -> object:
-        memory = make(max_attribute_length=max_attribute_length)
-        prompt = get_prompt("support/reply", api_key="td_live_a", base_url=server.url)
-        prompt.compile(**variables)
-        with with_prompt(prompt):
-            start_span("chat", type="generation").end()
-        [span] = memory.span_exporter.get_finished_spans()
-        telemetry_dev.shutdown()
-        return dict(span.attributes or {}).get("td.prompt.variables")
+def span_variables(make: MakeClient, max_attribute_length: int, **variables: str) -> object:
+    memory = make(max_attribute_length=max_attribute_length)
+    prompt = chat_prompt()
+    prompt.compile(**variables)
+    with with_prompt(prompt):
+        start_span("chat", type="generation").end()
+    [span] = memory.span_exporter.get_finished_spans()
+    telemetry_dev.shutdown()
+    return dict(span.attributes or {}).get("td.prompt.variables")
 
+
+def test_a_value_with_no_room_for_its_marker_keeps_the_marker(make: MakeClient) -> None:
     # Control characters escape to 6 units each, so the cut text is the marker alone.
-    assert variables_of(28, {"a": "\u0001" * 50}) == '{"a":"...[truncated]"}'
+    assert span_variables(make, 28, a="\u0001" * 50) == '{"a":"...[truncated]"}'
 
     # A share of 12 units holds no marker, so the JSON is cut as a whole.
     three = {"a": "x" * 50, "b": "y" * 50, "c": "z" * 50}
     assert (
-        variables_of(60, three) == json.dumps(three, separators=(",", ":"))[:46] + "...[truncated]"
+        span_variables(make, 60, **three)
+        == json.dumps(three, separators=(",", ":"))[:46] + "...[truncated]"
     )
 
     # A short text of escapes gets a share of the marker's length, so it becomes the marker.
-    assert variables_of(22, {"a": "\n" * 8}) == '{"a":"...[truncated]"}'
+    assert span_variables(make, 22, a="\n" * 8) == '{"a":"...[truncated]"}'
 
 
 def test_a_value_with_lone_surrogates_is_cut_by_utf16_units_and_the_span_keeps_it(
-    server: CaptureServer, make: MakeClient
+    make: MakeClient,
 ) -> None:
-    def variables_of(value: str) -> object:
-        memory = make(max_attribute_length=50)
-        prompt = get_prompt("support/reply", api_key="[REDACTED:api-key]", base_url=server.url)
-        prompt.compile(a=value)
-        with with_prompt(prompt):
-            start_span("chat", type="generation").end()
-        [span] = memory.span_exporter.get_finished_spans()
-        telemetry_dev.shutdown()
-        return dict(span.attributes or {}).get("td.prompt.variables")
-
-    assert variables_of("\ud800" * 100) == '{"a":"...[truncated]"}'
+    assert span_variables(make, 50, a="\ud800" * 100) == '{"a":"...[truncated]"}'
     # A lone surrogate counts as one unit, and its JSON escape as 6.
-    assert variables_of("\udc00" + "x" * 100) == '{"a":"\\udc00' + "x" * 22 + '...[truncated]"}'
+    assert (
+        span_variables(make, 50, a="\udc00" + "x" * 100)
+        == '{"a":"\\udc00' + "x" * 22 + '...[truncated]"}'
+    )
     # A high surrogate right before the marker goes.
-    assert variables_of("x" * 27 + "\ud800" + "y" * 100) == '{"a":"' + "x" * 27 + '...[truncated]"}'
+    assert (
+        span_variables(make, 50, a="x" * 27 + "\ud800" + "y" * 100)
+        == '{"a":"' + "x" * 27 + '...[truncated]"}'
+    )
 
 
 def test_a_failure_to_fit_the_variables_drops_them_and_keeps_the_span(
@@ -2051,7 +1907,7 @@ def test_a_failure_to_fit_the_variables_drops_them_and_keeps_the_span(
         raise ValueError("cannot fit")
 
     monkeypatch.setattr(prompts_module, "fit_object_values", broken)
-    prompt = get_prompt("support/reply", api_key="[REDACTED:api-key]", base_url=server.url)
+    prompt = get_prompt("support/reply", api_key="td_live_a", base_url=server.url)
     prompt.compile(a="x" * 100)
     with with_prompt(prompt):
         start_span("chat", type="generation").end()

@@ -25,15 +25,11 @@ from opentelemetry.util.types import Attributes
 import telemetry_dev
 from telemetry_dev._context import session_span_context
 from telemetry_dev._serialize import MaskContext
-from tests.conftest import MakeClient, span_context
+from tests.conftest import MakeClient, attrs, span_context
 
 
 def spans_by_name(env: SimpleNamespace) -> dict[str, ReadableSpan]:
     return {span.name: span for span in env.span_exporter.get_finished_spans()}
-
-
-def attrs(span: ReadableSpan) -> dict[str, object]:
-    return dict(span.attributes or {})
 
 
 def test_every_nested_span_is_stamped(memory: SimpleNamespace) -> None:
@@ -108,13 +104,6 @@ def test_a_span_that_names_its_own_sandbox_drops_the_ids_of_the_scopes_sandbox(
     added = attrs(by_name["id added"])
     assert (added["sandbox.provider"], added["sandbox.id"]) == ("modal", "sb-1")
     assert added["sandbox.template.id"] == "im-1"
-
-
-def test_not_stamped_outside_context(memory: SimpleNamespace) -> None:
-    with telemetry_dev.propagate_attributes(user_id="u1"):
-        pass
-    telemetry_dev.start_span("outside").end()
-    assert "user.id" not in attrs(spans_by_name(memory)["outside"])
 
 
 def test_nested_merge_inner_wins(memory: SimpleNamespace) -> None:

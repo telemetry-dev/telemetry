@@ -21,6 +21,17 @@ def span_context(span: ReadableSpan) -> SpanContext:
     return context
 
 
+def only_span(env: SimpleNamespace) -> ReadableSpan:
+    spans = env.span_exporter.get_finished_spans()
+    assert len(spans) == 1
+    return spans[0]
+
+
+def attrs(value: Any) -> dict[str, object]:
+    """The attributes of a span or a log record."""
+    return dict(value.attributes or {})
+
+
 ENV_VARS = (
     "TELEMETRY_DEV_API_KEY",
     "TELEMETRY_DEV_BASE_URL",

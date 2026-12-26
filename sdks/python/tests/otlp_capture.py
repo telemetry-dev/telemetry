@@ -94,27 +94,17 @@ def otlp_capture_server() -> Generator[CaptureServer]:
             )
             if "x-telemetry-dev-capture-probe" in request.headers:
                 # The probe must decode as the ingest decodes it, with its Content-Encoding.
-                probe_body = body
-                if request.headers.get("content-encoding") == "gzip":
-                    probe_body = gzip.decompress(body)
-                json.loads(probe_body)
+                json.loads(request.decompressed())
                 capture.probes.append(request)
-                if capture.probe_reply is not None:
-                    probe_status, reply = capture.probe_reply
-                    payload = json.dumps(reply).encode()
-                    self.send_response(probe_status)
-                    self.send_header("content-type", "application/json")
-                    self.send_header("content-length", str(len(payload)))
-                    self.end_headers()
-                    self.wfile.write(payload)
-                    return
-                self.send_response(200)
+                probe_status, reply = capture.probe_reply or (200, {})
+                payload = json.dumps(reply).encode()
+                self.send_response(probe_status)
                 self.send_header("content-type", "application/json")
-                self.send_header("content-length", "2")
-                if capture.capture is not None:
+                self.send_header("content-length", str(len(payload)))
+                if capture.probe_reply is None and capture.capture is not None:
                     self.send_header("x-telemetry-dev-capture", capture.capture)
                 self.end_headers()
-                self.wfile.write(b"{}")
+                self.wfile.write(payload)
                 return
             captured.append(request)
             time.sleep(capture.post_delay)

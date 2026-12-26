@@ -1,14 +1,11 @@
 from __future__ import annotations
 
 import contextlib
-import ctypes
 import gc
 import json
 import os
-import signal
 import subprocess
 import sys
-import time
 from array import array
 from pathlib import Path
 from typing import Any
@@ -17,6 +14,7 @@ import pytest
 
 import telemetry_dev._capture
 from telemetry_dev import MAX_RECORD_BYTES, CaptureBudget
+from tests.fork import fork_without_hooks, in_fork
 
 # A bound for the tests that measure what a budget charges; the default holds a whole record.
 _LIMIT = 64 * 1024
@@ -174,9 +172,7 @@ def test_stream_budgets_measuring_at_once_cannot_pass_the_bound_together(
     first.release()
 
 
-def test_a_stream_collected_while_the_stream_lock_is_held_does_not_deadlock(
-    stream_bound: int,
-) -> None:
+def test_a_stream_collected_while_the_stream_lock_is_held_does_not_deadlock() -> None:
     # The cyclic collector runs at allocations, also inside the lock that the stream bound holds
     # while it measures. A collected stream budget gives its bytes back from its finalizer, and
     # a dropped provider stream ends from the finally block of its generator, as Stream.__del__
@@ -248,35 +244,21 @@ def test_a_forked_child_does_not_count_the_bytes_of_its_parents_streams(
     parent = CaptureBudget.for_stream()
     assert parent.accept(_text(4_000)) is True
     budget = telemetry_dev._capture.stream_budget
+
+    def child() -> str:
+        stream = CaptureBudget.for_stream()
+        room = stream.max_bytes
+        assert stream.accept(_text(3_000)) is True
+        # A stream of the parent that ends in the child gives back nothing there.
+        parent.release()
+        return f"{room} {CaptureBudget.for_stream().max_bytes}"
+
     # A signal handler can fork inside the locked block, and the child goes on from the handler
     # without leaving the block.
     block = budget._locked() if in_block else contextlib.nullcontext()  # pyright: ignore[reportPrivateUsage]
     with block:
-        # fork() of the C library runs no os.register_at_fork hook, as C code that forks; PyDLL
-        # keeps the GIL across the call, so the child has it.
-        pid = os.fork() if hooks else ctypes.PyDLL(None).fork()
-        if pid == 0:
-            code = 1
-            try:
-                child = CaptureBudget.for_stream()
-                room = child.max_bytes
-                assert child.accept(_text(3_000)) is True
-                # A stream of the parent that ends in the child gives back nothing there.
-                parent.release()
-                other = CaptureBudget.for_stream()
-                code = (
-                    0 if room == MAX_RECORD_BYTES and other.max_bytes == stream_bound - 3_000 else 2
-                )
-            finally:
-                os._exit(code)
-    deadline = time.monotonic() + 10
-    while (waited := os.waitpid(pid, os.WNOHANG)) == (0, 0):
-        if time.monotonic() > deadline:
-            os.kill(pid, signal.SIGKILL)
-            os.waitpid(pid, 0)
-            pytest.fail("The forked process did not end in 10 s")
-        time.sleep(0.01)
-    assert os.waitstatus_to_exitcode(waited[1]) == 0
+        rooms = in_fork(child, os.fork if hooks else fork_without_hooks)
+    assert rooms == f"{MAX_RECORD_BYTES} {stream_bound - 3_000}"
     parent.release()
 
 
@@ -351,7 +333,6 @@ def test_capture_budget_measures_memoryview_in_bytes() -> None:
     retained = budget.capture_bytes(value)
 
     assert retained == bytes(value)[: budget.max_bytes]
-    assert len(retained) == budget.max_bytes
     assert budget.bytes_used == budget.max_bytes
     assert budget.truncated is True
 

@@ -1,17 +1,13 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Any, cast
+from typing import cast
 
 from opentelemetry.trace import SpanContext, TraceFlags, TraceState
 
 import telemetry_dev
 from telemetry_dev._config import SessionMode
-from tests.conftest import MakeClient, span_context
-
-
-def attrs(value: Any) -> dict[str, object]:
-    return dict(value.attributes or {})
+from tests.conftest import MakeClient, attrs, span_context
 
 
 def test_process_mode_groups_roots_and_logs(make: MakeClient) -> None:

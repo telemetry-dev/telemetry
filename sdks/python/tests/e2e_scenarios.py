@@ -21,11 +21,9 @@ import json
 import math
 import os
 import sys
-import threading
-from collections.abc import Generator
-from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
+
+from otlp_capture import otlp_capture_server
 
 import telemetry_dev
 from telemetry_dev import (
@@ -71,30 +69,6 @@ PROMPT_REPLY: dict[str, Any] = {
     "responseFormat": {"type": "text"},
     "rollout": None,
 }
-
-
-@contextmanager
-def prompt_server() -> Generator[str]:
-    """Serve PROMPT_REPLY on a local port; the e2e ingest does not serve prompts."""
-
-    class Handler(BaseHTTPRequestHandler):
-        def do_GET(self) -> None:
-            body = json.dumps(PROMPT_REPLY).encode()
-            self.send_response(200)
-            self.send_header("content-type", "application/json")
-            self.send_header("content-length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def log_message(self, format: str, *args: object) -> None:
-            pass
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    try:
-        yield f"http://127.0.0.1:{server.server_address[1]}"
-    finally:
-        server.shutdown()
 
 
 @observe(name="format-output")  # C5: observed plain function -> operation "function"
@@ -299,8 +273,10 @@ def main() -> int:
             )
             # C26: model calls in with_prompt record the prompt; only with input capture on do
             # they record its variables.
-            with prompt_server() as prompt_url:
-                prompt = get_prompt("support/reply", base_url=prompt_url)
+            # The e2e ingest does not serve prompts.
+            with otlp_capture_server() as prompts:
+                prompts.replies = [(200, PROMPT_REPLY)]
+                prompt = get_prompt("support/reply", base_url=prompts.url)
             messages = prompt.compile(customer="Ada")
             with with_prompt(prompt):
                 start_span(
