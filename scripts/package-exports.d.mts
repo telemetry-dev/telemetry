@@ -1,3 +1,4 @@
-import type { ExportsOptions } from "vite-plus/pack";
+import type { UserConfig } from "vite-plus";
 
-export declare const customExports: NonNullable<ExportsOptions["customExports"]>;
+export declare const packConfig: (entry?: string[]) => UserConfig["pack"];
+export declare const lintConfig: UserConfig["lint"];
