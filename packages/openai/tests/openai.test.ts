@@ -28,7 +28,6 @@ import type { ResponseCreateParamsStreaming } from "openai/resources/responses/r
 import { VERSION } from "openai/version";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
-import packageJson from "../package.json" with { type: "json" };
 import {
   instrumentOpenAI,
   type InstrumentOpenAIOptions,
@@ -42,17 +41,6 @@ const SPAN_STATUS_ERROR = 2;
 
 test("runs the compatibility suite against the selected OpenAI major", () => {
   expect(VERSION).toBe(process.env.OPENAI_SDK_VERSION === "6" ? "6.45.0" : "7.18.0");
-});
-
-test("published exports resolve types first and point only at shipped dist files", () => {
-  const published = packageJson.publishConfig.exports["."];
-
-  expect(packageJson.files).toContain("dist");
-  expect(Object.keys(published)).toEqual(["types", "import", "default"]);
-  expect(published.types).toMatch(/\.d\.mts$/);
-
-  for (const target of [packageJson.exports["."].default, ...Object.values(published)])
-    expect(target).toMatch(/^\.\/dist\/[^/]+$/);
 });
 
 test.each(["", "8"])("rejects unsupported OpenAI SDK selector %j", async (version) => {

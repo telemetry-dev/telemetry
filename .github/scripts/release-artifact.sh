@@ -75,6 +75,11 @@ if [[ "$release_type" == node ]]; then
       echo "Packed $packed_name has the pattern target $target, which this check cannot match" >&2
       exit 1
     fi
+    # Most packages also ship src, so the check below accepts a target there.
+    if [[ "$target" != ./package.json && "${target#./}" != dist/* ]]; then
+      echo "Packed $packed_name has the target $target, which is not in dist" >&2
+      exit 1
+    fi
     if ! grep -Fxq "package/${target#./}" <<< "$packed_files"; then
       echo "Packed $packed_name has no $target, a target of its exports or bin" >&2
       exit 1
