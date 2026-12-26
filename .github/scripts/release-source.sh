@@ -41,6 +41,7 @@ if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
     pnpm-workspace.yaml
     release-please-config.json
     scripts
+    tsconfig.base.json
     tsconfig.json
     vite.config.ts
   )
