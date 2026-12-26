@@ -372,6 +372,11 @@ async function cancelledResponsesSpan(
   return exportedSpan(spans);
 }
 
+/** Read from the span itself, because toMatchObject ignores symbol keys. */
+function outputChunks(span: ReadableSpan): unknown {
+  return Reflect.get(span, Symbol.for("telemetry.dev.outputChunkHistogram"));
+}
+
 function prototypeMethod<T extends object>(target: T, key: string) {
   const value: unknown = Object.getOwnPropertyDescriptor(target, key)?.value;
 
@@ -624,9 +629,7 @@ test("chat output chunks recognize decoded reasoning text but not opaque metadat
     chatChunk("tool_timing", { tool_calls: [{ index: 0, function: { arguments: '"Paris"}' } }] }),
   ]);
 
-  expect(span).toMatchObject({
-    [Symbol.for("telemetry.dev.outputChunkHistogram")]: { count: 4 },
-  });
+  expect(outputChunks(span)).toMatchObject({ count: 4 });
 });
 
 test("Responses output timing accepts code, MCP, and audio transcript deltas but excludes done snapshots", async () => {
@@ -661,11 +664,7 @@ test("Responses output timing accepts code, MCP, and audio transcript deltas but
 
   const finished = await finishedSpans(spans, 2);
 
-  for (const span of finished) {
-    expect(span).toMatchObject({
-      [Symbol.for("telemetry.dev.outputChunkHistogram")]: { count: 3 },
-    });
-  }
+  for (const span of finished) expect(outputChunks(span)).toMatchObject({ count: 3 });
 });
 
 test.each(["chat", "responses"])("%s timestamps precede telemetry mapping", async (operation) => {
@@ -732,13 +731,11 @@ test.each(["chat", "responses"])("%s timestamps precede telemetry mapping", asyn
         });
 
   expect(await collectStream(stream)).toHaveLength(2);
-  expect(await exportedSpan(spans)).toMatchObject({
-    [Symbol.for("telemetry.dev.outputChunkHistogram")]: {
-      count: 1,
-      sum: 0.14,
-      min: 0.14,
-      max: 0.14,
-    },
+  expect(outputChunks(await exportedSpan(spans))).toMatchObject({
+    count: 1,
+    sum: 0.14,
+    min: 0.14,
+    max: 0.14,
   });
 });
 
@@ -2300,6 +2297,29 @@ test("oversized final Responses text preserves bounded partial output", async ()
   expect(output[0]?.content[0]?.text).toBe(delta.repeat(deltas.length));
   expect(output[0]?.content[0]?.text).not.toContain("z");
   expect(span.attributes["telemetry.dev.capture.truncated"]).toBe(true);
+});
+
+test("an oversized final Responses event for a new item leaves no empty item", async () => {
+  const spans = setupSpans();
+
+  const done = (outputIndex: number, text: string) => ({
+    type: "response.output_text.done",
+    sequence_number: outputIndex,
+    item_id: `msg_${outputIndex}`,
+    output_index: outputIndex,
+    content_index: 0,
+    text,
+    logprobs: [],
+  });
+
+  const span = await streamedResponsesSpan(spans, [
+    done(0, "z".repeat(70 * 1024)),
+    done(1, "Final answer"),
+  ]);
+
+  expect(jsonAttr(span, "gen_ai.output.messages")).toMatchObject([
+    { id: "msg_1", content: [{ text: "Final answer" }] },
+  ]);
 });
 
 test("small terminal Responses output replaces delta-truncated output", async () => {
