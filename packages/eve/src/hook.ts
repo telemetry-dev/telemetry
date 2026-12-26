@@ -1,7 +1,7 @@
-import { log, type LogLevel } from "@telemetry-dev/sdk";
+import { log, type ClientOverrides, type LogLevel } from "@telemetry-dev/sdk";
 import type { HookContext, HookDefinition, HookEvent } from "eve/hooks";
 
-import { ensureInit, type ClientOverrides, type TelemetryDevEveOptions } from "./config.ts";
+import { ensureInit, reportError, type TelemetryDevEveOptions } from "./config.ts";
 
 type Attributes = Record<string, string | number | undefined>;
 
@@ -37,14 +37,6 @@ function take<V>(map: Map<string, V>, key: string): V | undefined {
   map.delete(key);
 
   return value;
-}
-
-function reportError(onError: ((error: Error) => void) | undefined, error: unknown): void {
-  try {
-    onError?.(error instanceof Error ? error : new Error(String(error)));
-  } catch {
-    // telemetry hooks must never fail an Eve turn.
-  }
 }
 
 function errorAttributes(error: ErrorInfo | undefined): Attributes {

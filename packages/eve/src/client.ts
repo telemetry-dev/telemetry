@@ -23,11 +23,6 @@ export interface WrapEveClientOptions extends TelemetryDevEveOptions {
 type Delivery = CreatedClientSession["delivery"];
 type DeliveryIds = Pick<Delivery, "sessionId" | "deliveryId">;
 
-interface ErrorInfo {
-  readonly code: string;
-  readonly message: string;
-}
-
 function failure(code: string, message: string): Error {
   const error = new Error(message);
   error.name = code;
@@ -98,10 +93,9 @@ async function observe(
   let turnFailed = false;
 
   // The first failure names the turn: a failed turn also fails its delivery.
-  const fail = (info: ErrorInfo | undefined, fallback: string): void => {
+  const fail = (code: string, message?: string): void => {
     if (error) return;
-    const code = info?.code ?? fallback;
-    error = failure(code, info?.message || code);
+    error = failure(code, message || code);
     span.span.setAttribute("error.code", code);
   };
 
@@ -111,7 +105,7 @@ async function observe(
         admitted = event.type === "delivery.admitted" && event.data.deliveryId === deliveryId;
 
         if (event.type === "session.ended") {
-          fail(event.data.error, "session_ended");
+          fail(event.data.error?.code ?? "session_ended", event.data.error?.message);
           break;
         }
 
@@ -176,7 +170,7 @@ async function observe(
 
           if (event.data.outcome === "failed") {
             turnFailed = true;
-            fail(event.data.error, "turn_failed");
+            fail(event.data.error?.code ?? "turn_failed", event.data.error?.message);
             finishReason = "error";
           } else if (event.data.outcome === "cancelled") {
             error ??= failure("cancelled", "cancelled");
@@ -191,10 +185,7 @@ async function observe(
           span.span.setAttribute("eve.delivery.outcome", event.data.outcome);
 
           if (event.data.outcome === "failed" || event.data.outcome === "refused") {
-            fail(
-              { code: `delivery_${event.data.outcome}`, message: event.data.reason ?? "" },
-              "delivery_failed",
-            );
+            fail(`delivery_${event.data.outcome}`, event.data.reason);
           }
 
           break;
@@ -203,7 +194,7 @@ async function observe(
           // the error here instead.
           if (event.data.outcome === "failed" && !turnFailed) {
             error = undefined;
-            fail(event.data.error, "session_failed");
+            fail(event.data.error?.code ?? "session_failed", event.data.error?.message);
             finishReason = "error";
           }
 
@@ -217,13 +208,13 @@ async function observe(
     }
 
     if (!settled && !error) {
-      fail({ code: "stream_incomplete", message: "stream ended before the delivery settled" }, "");
+      fail("stream_incomplete", "stream ended before the delivery settled");
     }
   } catch (caught) {
     // The wrapper's own read failed; the caller's delivery may still have completed.
     const message = caught instanceof Error ? caught.message : String(caught);
     if (!settled && !error) {
-      fail({ code: "stream_failed", message: `could not read the turn: ${message}` }, "");
+      fail("stream_failed", `could not read the turn: ${message}`);
     }
   }
 
@@ -432,8 +423,7 @@ export function wrapEveClient<C extends Client>(
   options: WrapEveClientOptions = {},
   overrides?: ClientOverrides,
 ): C {
-  const { agentName: _agentName, spanName: _spanName, ...sdkOptions } = options;
-  ensureInit(sdkOptions, overrides);
+  ensureInit(options, overrides);
   const sessions = wrapSessions(client.sessions, options);
 
   return new Proxy(client, {
