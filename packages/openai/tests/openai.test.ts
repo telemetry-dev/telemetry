@@ -34,6 +34,7 @@ import {
   uninstrumentOpenAI,
   wrapOpenAI,
   wrapOpenAIRealtime,
+  type WrapOpenAIRealtimeOptions,
 } from "../src/index.ts";
 
 const SPAN_STATUS_UNSET = 0;
@@ -62,6 +63,17 @@ function jsonResponse<T>(body: T): Response {
   return new Response(JSON.stringify(body), {
     status: 200,
     headers: { "content-type": "application/json", "x-request-id": "req_test" },
+  });
+}
+
+function chatCompletion(id: string, content = "Done"): Response {
+  return jsonResponse({
+    id,
+    object: "chat.completion",
+    created: 1,
+    model: "gpt-4o-2024-11-20",
+    choices: [{ index: 0, message: { role: "assistant", content }, finish_reason: "stop" }],
+    usage: { prompt_tokens: 4, completion_tokens: 2, total_tokens: 6 },
   });
 }
 
@@ -302,6 +314,49 @@ async function collectStream(stream: AsyncIterable<unknown>): Promise<unknown[]>
   return chunks;
 }
 
+async function observedChatStream(events: unknown[]): Promise<AsyncIterable<unknown>> {
+  const source = new Stream(async function* () {
+    yield* events;
+  }, new AbortController());
+
+  const client = wrapOpenAI({
+    chat: { completions: { create: async (_params: unknown) => source } },
+    responses: { create() {} },
+    embeddings: { create() {} },
+  });
+
+  return client.chat.completions.create({ model: "gpt-4o", messages: [], stream: true });
+}
+
+async function observedResponsesStream(events: unknown[]): Promise<AsyncIterable<unknown>> {
+  const source = new Stream(async function* () {
+    yield* events;
+  }, new AbortController());
+
+  const client = wrapOpenAI({
+    chat: { completions: { create() {} } },
+    responses: { create: async (_params: unknown) => source },
+    embeddings: { create() {} },
+  });
+
+  return client.responses.create({ model: "gpt-4.1", input: "x", stream: true });
+}
+
+async function observedTranscriptionStream(events: unknown[]): Promise<AsyncIterable<unknown>> {
+  const source = new Stream(async function* () {
+    yield* events;
+  }, new AbortController());
+
+  const client = wrapOpenAI({
+    chat: { completions: { create() {} } },
+    responses: { create() {} },
+    embeddings: { create() {} },
+    audio: { transcriptions: { create: async (_params: unknown) => source } },
+  });
+
+  return client.audio!.transcriptions!.create({ model: "gpt-4o-transcribe", stream: true });
+}
+
 afterEach(async () => {
   otherStream?.release();
   uninstrumentOpenAI();
@@ -421,18 +476,7 @@ test("chat completions return the provider result when response mapping fails", 
 test("wrapped chat completion APIPromise keeps parse helper and promise identity", async () => {
   const spans = setupSpans();
 
-  const fake = createFakeFetch(
-    jsonResponse({
-      id: "chatcmpl_parse",
-      object: "chat.completion",
-      created: 1,
-      model: "gpt-4o-2024-11-20",
-      choices: [
-        { index: 0, message: { role: "assistant", content: "Parsed" }, finish_reason: "stop" },
-      ],
-      usage: { prompt_tokens: 5, completion_tokens: 1, total_tokens: 6 },
-    }),
-  );
+  const fake = createFakeFetch(chatCompletion("chatcmpl_parse", "Parsed"));
 
   const result = clientWith(fake.fetch).chat.completions.create({
     model: "gpt-4o",
@@ -1071,22 +1115,7 @@ test("chat streams bound retained content without changing events or usage", asy
     },
   ];
 
-  const source = new Stream(async function* () {
-    yield* events;
-  }, new AbortController());
-
-  const client = wrapOpenAI({
-    chat: { completions: { create: async (_params: unknown) => source } },
-    responses: { create() {} },
-    embeddings: { create() {} },
-  });
-
-  const stream = await client.chat.completions.create({
-    model: "gpt-4o",
-    messages: [],
-    stream: true,
-    stream_options: { include_usage: true },
-  });
+  const stream = await observedChatStream(events);
 
   const iterator = stream[Symbol.asyncIterator]();
   const delivered: unknown[] = [];
@@ -1222,21 +1251,7 @@ test("chat streams bound retained tool arguments", async () => {
     },
   ];
 
-  const source = new Stream(async function* () {
-    yield* events;
-  }, new AbortController());
-
-  const client = wrapOpenAI({
-    chat: { completions: { create: async (_params: unknown) => source } },
-    responses: { create() {} },
-    embeddings: { create() {} },
-  });
-
-  const stream = await client.chat.completions.create({
-    model: "gpt-4o",
-    messages: [],
-    stream: true,
-  });
+  const stream = await observedChatStream(events);
 
   const iterator = stream[Symbol.asyncIterator]();
   expect((await iterator.next()).value).toBe(events[0]);
@@ -1300,21 +1315,7 @@ test("chat streams reconstruct legacy function calls and custom tools", async ()
     },
   ];
 
-  const source = new Stream(async function* () {
-    yield* events;
-  }, new AbortController());
-
-  const client = wrapOpenAI({
-    chat: { completions: { create: async (_params: unknown) => source } },
-    responses: { create() {} },
-    embeddings: { create() {} },
-  });
-
-  const stream = await client.chat.completions.create({
-    model: "gpt-4o",
-    messages: [],
-    stream: true,
-  });
+  const stream = await observedChatStream(events);
 
   expect(await collectStream(stream)).toEqual(events);
   const span = await exportedSpan(spans);
@@ -1352,22 +1353,7 @@ test("chat stream field getter failures fail open and mark capture truncated", a
     choices: [{ index: 0, delta: { tool_calls: [toolCall] } }],
   };
 
-  const source = new Stream(async function* () {
-    yield event;
-    yield event;
-  }, new AbortController());
-
-  const client = wrapOpenAI({
-    chat: { completions: { create: async (_params: unknown) => source } },
-    responses: { create() {} },
-    embeddings: { create() {} },
-  });
-
-  const stream = await client.chat.completions.create({
-    model: "gpt-4o",
-    messages: [],
-    stream: true,
-  });
+  const stream = await observedChatStream([event, event]);
 
   expect(await collectStream(stream)).toEqual([event, event]);
   expect(errors).toHaveLength(1);
@@ -1386,21 +1372,7 @@ test("chat stream top-level field failures fail open", async () => {
     },
   };
 
-  const source = new Stream(async function* () {
-    yield event;
-  }, new AbortController());
-
-  const client = wrapOpenAI({
-    chat: { completions: { create: async (_params: unknown) => source } },
-    responses: { create() {} },
-    embeddings: { create() {} },
-  });
-
-  const stream = await client.chat.completions.create({
-    model: "gpt-4o",
-    messages: [],
-    stream: true,
-  });
+  const stream = await observedChatStream([event]);
 
   expect(await collectStream(stream)).toEqual([event]);
   const span = await exportedSpan(spans);
@@ -1464,21 +1436,7 @@ test("chat streams do not promote __proto__ data into tool-call fields", async (
     ],
   };
 
-  const source = new Stream(async function* () {
-    yield event;
-  }, new AbortController());
-
-  const client = wrapOpenAI({
-    chat: { completions: { create: async (_params: unknown) => source } },
-    responses: { create() {} },
-    embeddings: { create() {} },
-  });
-
-  const stream = await client.chat.completions.create({
-    model: "gpt-4o",
-    messages: [],
-    stream: true,
-  });
+  const stream = await observedChatStream([event]);
 
   expect(await collectStream(stream)).toEqual([event]);
   const span = await exportedSpan(spans);
@@ -1503,22 +1461,7 @@ test("chat streams apply one budget across individually fitting content and refu
     },
   ];
 
-  const source = new Stream(async function* () {
-    yield* events;
-  }, new AbortController());
-
-  const client = wrapOpenAI({
-    chat: { completions: { create: async (_params: unknown) => source } },
-    responses: { create() {} },
-    embeddings: { create() {} },
-  });
-
-  const stream = await client.chat.completions.create({
-    model: "gpt-4o",
-    messages: [],
-    stream: true,
-    stream_options: { include_usage: true },
-  });
+  const stream = await observedChatStream(events);
 
   expect(await collectStream(stream)).toEqual(events);
   const span = await exportedSpan(spans);
@@ -1550,21 +1493,7 @@ test("chat streams replace the default role within an exact byte budget", async 
     ],
   };
 
-  const source = new Stream(async function* () {
-    yield event;
-  }, new AbortController());
-
-  const client = wrapOpenAI({
-    chat: { completions: { create: async (_params: unknown) => source } },
-    responses: { create() {} },
-    embeddings: { create() {} },
-  });
-
-  const stream = await client.chat.completions.create({
-    model: "gpt-4o",
-    messages: [],
-    stream: true,
-  });
+  const stream = await observedChatStream([event]);
 
   expect(await collectStream(stream)).toEqual([event]);
   const span = await exportedSpan(spans);
@@ -1587,21 +1516,7 @@ test("chat streams refund the role separator before an exact-budget recovery", a
     { choices: [{ index: 0, delta: { role: "developer" }, finish_reason: "stop" }] },
   ];
 
-  const source = new Stream(async function* () {
-    yield* events;
-  }, new AbortController());
-
-  const client = wrapOpenAI({
-    chat: { completions: { create: async (_params: unknown) => source } },
-    responses: { create() {} },
-    embeddings: { create() {} },
-  });
-
-  const stream = await client.chat.completions.create({
-    model: "gpt-4o",
-    messages: [],
-    stream: true,
-  });
+  const stream = await observedChatStream(events);
 
   expect(await collectStream(stream)).toEqual(events);
   const span = await exportedSpan(spans);
@@ -1628,21 +1543,7 @@ test("chat streams recover a sole rejected role in a later choice", async () => 
     { choices: [{ index: 1, delta: { role: "developer" }, finish_reason: "stop" }] },
   ];
 
-  const source = new Stream(async function* () {
-    yield* events;
-  }, new AbortController());
-
-  const client = wrapOpenAI({
-    chat: { completions: { create: async (_params: unknown) => source } },
-    responses: { create() {} },
-    embeddings: { create() {} },
-  });
-
-  const stream = await client.chat.completions.create({
-    model: "gpt-4o",
-    messages: [],
-    stream: true,
-  });
+  const stream = await observedChatStream(events);
 
   expect(await collectStream(stream)).toEqual(events);
   const span = await exportedSpan(spans);
@@ -1684,21 +1585,7 @@ test("chat streams recover rejected role and tool-call scalar replacements", asy
     },
   ];
 
-  const source = new Stream(async function* () {
-    yield* events;
-  }, new AbortController());
-
-  const client = wrapOpenAI({
-    chat: { completions: { create: async (_params: unknown) => source } },
-    responses: { create() {} },
-    embeddings: { create() {} },
-  });
-
-  const stream = await client.chat.completions.create({
-    model: "gpt-4o",
-    messages: [],
-    stream: true,
-  });
+  const stream = await observedChatStream(events);
 
   expect(await collectStream(stream)).toEqual(events);
   const span = await exportedSpan(spans);
@@ -1726,21 +1613,7 @@ test("chat streams replace retained scalars after additive capture truncates", a
     },
   ];
 
-  const source = new Stream(async function* () {
-    yield* events;
-  }, new AbortController());
-
-  const client = wrapOpenAI({
-    chat: { completions: { create: async (_params: unknown) => source } },
-    responses: { create() {} },
-    embeddings: { create() {} },
-  });
-
-  const stream = await client.chat.completions.create({
-    model: "gpt-4o",
-    messages: [],
-    stream: true,
-  });
+  const stream = await observedChatStream(events);
 
   expect(await collectStream(stream)).toEqual(events);
   const span = await exportedSpan(spans);
@@ -1821,21 +1694,7 @@ test("chat streams refund rejected scalar fields before later capture", async ()
     },
   ];
 
-  const source = new Stream(async function* () {
-    yield* events;
-  }, new AbortController());
-
-  const client = wrapOpenAI({
-    chat: { completions: { create: async (_params: unknown) => source } },
-    responses: { create() {} },
-    embeddings: { create() {} },
-  });
-
-  const stream = await client.chat.completions.create({
-    model: "gpt-4o",
-    messages: [],
-    stream: true,
-  });
+  const stream = await observedChatStream(events);
 
   expect(await collectStream(stream)).toEqual(events);
   const span = await exportedSpan(spans);
@@ -1900,21 +1759,7 @@ test("chat streams reserve a rejected function shell only once", async () => {
     },
   ];
 
-  const source = new Stream(async function* () {
-    yield* events;
-  }, new AbortController());
-
-  const client = wrapOpenAI({
-    chat: { completions: { create: async (_params: unknown) => source } },
-    responses: { create() {} },
-    embeddings: { create() {} },
-  });
-
-  const stream = await client.chat.completions.create({
-    model: "gpt-4o",
-    messages: [],
-    stream: true,
-  });
+  const stream = await observedChatStream(events);
 
   expect(await collectStream(stream)).toEqual(events);
   const span = await exportedSpan(spans);
@@ -1937,21 +1782,7 @@ test("chat streams replace null content after a tool call within an exact byte b
     { choices: [{ index: 0, delta: { content: retainedContent }, finish_reason: "stop" }] },
   ];
 
-  const source = new Stream(async function* () {
-    yield* events;
-  }, new AbortController());
-
-  const client = wrapOpenAI({
-    chat: { completions: { create: async (_params: unknown) => source } },
-    responses: { create() {} },
-    embeddings: { create() {} },
-  });
-
-  const stream = await client.chat.completions.create({
-    model: "gpt-4o",
-    messages: [],
-    stream: true,
-  });
+  const stream = await observedChatStream(events);
 
   expect(await collectStream(stream)).toEqual(events);
   const span = await exportedSpan(spans);
@@ -1969,21 +1800,7 @@ test("chat streams leave the configured attribute limit to the core", async () =
     choices: [{ index: 0, delta: { content: "x".repeat(1_000) }, finish_reason: "stop" }],
   };
 
-  const source = new Stream(async function* () {
-    yield event;
-  }, new AbortController());
-
-  const client = wrapOpenAI({
-    chat: { completions: { create: async (_params: unknown) => source } },
-    responses: { create() {} },
-    embeddings: { create() {} },
-  });
-
-  const stream = await client.chat.completions.create({
-    model: "gpt-4o",
-    messages: [],
-    stream: true,
-  });
+  const stream = await observedChatStream([event]);
 
   expect(await collectStream(stream)).toEqual([event]);
   const span = await exportedSpan(spans);
@@ -2008,21 +1825,7 @@ test.each([
     const content = redact ? "x".repeat(5_000) : "東".repeat(400);
     const event = { choices: [{ index: 0, delta: { content }, finish_reason: "stop" }] };
 
-    const source = new Stream(async function* () {
-      yield event;
-    }, new AbortController());
-
-    const client = wrapOpenAI({
-      chat: { completions: { create: async (_params: unknown) => source } },
-      responses: { create() {} },
-      embeddings: { create() {} },
-    });
-
-    const stream = await client.chat.completions.create({
-      model: "gpt-4o",
-      messages: [],
-      stream: true,
-    });
+    const stream = await observedChatStream([event]);
 
     expect(await collectStream(stream)).toEqual([event]);
     const span = await exportedSpan(spans);
@@ -2054,21 +1857,7 @@ test("chat streams reclaim a replaced tool-call scalar at the byte limit", async
     { choices: [{ index: 0, delta: { content: reclaimedContent }, finish_reason: "stop" }] },
   ];
 
-  const source = new Stream(async function* () {
-    yield* events;
-  }, new AbortController());
-
-  const client = wrapOpenAI({
-    chat: { completions: { create: async (_params: unknown) => source } },
-    responses: { create() {} },
-    embeddings: { create() {} },
-  });
-
-  const stream = await client.chat.completions.create({
-    model: "gpt-4o",
-    messages: [],
-    stream: true,
-  });
+  const stream = await observedChatStream(events);
 
   expect(await collectStream(stream)).toEqual(events);
   const span = await exportedSpan(spans);
@@ -2097,21 +1886,7 @@ test("chat streams account for separators while extending later choices", async 
     { choices: [{ index: 1, delta: { content: "y" } }] },
   ];
 
-  const source = new Stream(async function* () {
-    yield* events;
-  }, new AbortController());
-
-  const client = wrapOpenAI({
-    chat: { completions: { create: async (_params: unknown) => source } },
-    responses: { create() {} },
-    embeddings: { create() {} },
-  });
-
-  const stream = await client.chat.completions.create({
-    model: "gpt-4o",
-    messages: [],
-    stream: true,
-  });
+  const stream = await observedChatStream(events);
 
   expect(await collectStream(stream)).toEqual(events);
   const span = await exportedSpan(spans);
@@ -2176,21 +1951,7 @@ test("chat streams omit a bounded prefix when a mask cannot inspect the complete
     { choices: [{ index: 0, delta: { content: "SECRET" }, finish_reason: "stop" }] },
   ];
 
-  const source = new Stream(async function* () {
-    yield* events;
-  }, new AbortController());
-
-  const client = wrapOpenAI({
-    chat: { completions: { create: async (_params: unknown) => source } },
-    responses: { create() {} },
-    embeddings: { create() {} },
-  });
-
-  const stream = await client.chat.completions.create({
-    model: "gpt-4o",
-    messages: [],
-    stream: true,
-  });
+  const stream = await observedChatStream(events);
 
   expect(await collectStream(stream)).toEqual(events);
   const span = await exportedSpan(spans);
@@ -2202,21 +1963,7 @@ test("chat streams omit masked output without a terminal finish reason", async (
   const spans = setupSpans(undefined, { mask: (value) => value });
   const event = { choices: [{ index: 0, delta: { content: "partial" } }] };
 
-  const source = new Stream(async function* () {
-    yield event;
-  }, new AbortController());
-
-  const client = wrapOpenAI({
-    chat: { completions: { create: async (_params: unknown) => source } },
-    responses: { create() {} },
-    embeddings: { create() {} },
-  });
-
-  const stream = await client.chat.completions.create({
-    model: "gpt-4o",
-    messages: [],
-    stream: true,
-  });
+  const stream = await observedChatStream([event]);
 
   expect(await collectStream(stream)).toEqual([event]);
   const span = await exportedSpan(spans);
@@ -2228,21 +1975,7 @@ test("chat streams mark clean EOF without a finish reason incomplete when output
   const spans = setupSpans(undefined, { captureOutput: false });
   const event = { choices: [{ index: 0, delta: { content: "partial" } }] };
 
-  const source = new Stream(async function* () {
-    yield event;
-  }, new AbortController());
-
-  const client = wrapOpenAI({
-    chat: { completions: { create: async (_params: unknown) => source } },
-    responses: { create() {} },
-    embeddings: { create() {} },
-  });
-
-  const stream = await client.chat.completions.create({
-    model: "gpt-4o",
-    messages: [],
-    stream: true,
-  });
+  const stream = await observedChatStream([event]);
 
   expect(await collectStream(stream)).toEqual([event]);
   const span = await exportedSpan(spans);
@@ -2290,20 +2023,6 @@ function choicesFillingFinishReasonBudget(first: FinishReasonChoice[] = []) {
   }));
 
   return { choices, chunks, left };
-}
-
-async function observedChatStream(events: unknown[]): Promise<AsyncIterable<unknown>> {
-  const source = new Stream(async function* () {
-    yield* events;
-  }, new AbortController());
-
-  const client = wrapOpenAI({
-    chat: { completions: { create: async (_params: unknown) => source } },
-    responses: { create() {} },
-    embeddings: { create() {} },
-  });
-
-  return client.chat.completions.create({ model: "gpt-4o", messages: [], stream: true });
 }
 
 test("chat streams bound finish reasons independently of output capture", async () => {
@@ -2400,21 +2119,7 @@ test("chat streams keep every choice state that fits the stream bound", async ()
     })),
   };
 
-  const source = new Stream(async function* () {
-    yield event;
-  }, new AbortController());
-
-  const client = wrapOpenAI({
-    chat: { completions: { create: async (_params: unknown) => source } },
-    responses: { create() {} },
-    embeddings: { create() {} },
-  });
-
-  const stream = await client.chat.completions.create({
-    model: "gpt-4o",
-    messages: [],
-    stream: true,
-  });
+  const stream = await observedChatStream([event]);
 
   const iterator = stream[Symbol.asyncIterator]();
   expect((await iterator.next()).value).toBe(event);
@@ -2450,21 +2155,7 @@ test.each([
       { choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
     ];
 
-    const source = new Stream(async function* () {
-      yield* events;
-    }, new AbortController());
-
-    const client = wrapOpenAI({
-      chat: { completions: { create: async (_params: unknown) => source } },
-      responses: { create() {} },
-      embeddings: { create() {} },
-    });
-
-    const stream = await client.chat.completions.create({
-      model: "gpt-4o",
-      messages: [],
-      stream: true,
-    });
+    const stream = await observedChatStream(events);
 
     expect(await collectStream(stream)).toHaveLength(events.length);
     const span = await exportedSpan(spans);
@@ -2528,22 +2219,7 @@ test("chat streams cap per-chunk choice and tool-call inspection", async () => {
     ],
   };
 
-  const source = new Stream(async function* () {
-    yield choiceEvent;
-    yield toolEvent;
-  }, new AbortController());
-
-  const client = wrapOpenAI({
-    chat: { completions: { create: async (_params: unknown) => source } },
-    responses: { create() {} },
-    embeddings: { create() {} },
-  });
-
-  const stream = await client.chat.completions.create({
-    model: "gpt-4o",
-    messages: [],
-    stream: true,
-  });
+  const stream = await observedChatStream([choiceEvent, toolEvent]);
 
   const delivered = await collectStream(stream);
   expect(delivered[0]).toBe(choiceEvent);
@@ -2582,22 +2258,7 @@ test("chat streams skip retained output work when capture is disabled", async ()
     },
   ];
 
-  const source = new Stream(async function* () {
-    yield* events;
-  }, new AbortController());
-
-  const client = wrapOpenAI({
-    chat: { completions: { create: async (_params: unknown) => source } },
-    responses: { create() {} },
-    embeddings: { create() {} },
-  });
-
-  const stream = await client.chat.completions.create({
-    model: "gpt-4o",
-    messages: [],
-    stream: true,
-    stream_options: { include_usage: true },
-  });
+  const stream = await observedChatStream(events);
 
   const visible = await collectStream(stream);
   expect(visible).toHaveLength(2);
@@ -2726,21 +2387,7 @@ test.each([false, true])(
       },
     ];
 
-    const source = new Stream(async function* () {
-      yield* events;
-    }, new AbortController());
-
-    const client = wrapOpenAI({
-      chat: { completions: { create: async (_params: unknown) => source } },
-      responses: { create() {} },
-      embeddings: { create() {} },
-    });
-
-    const stream = await client.chat.completions.create({
-      model: "gpt-4o",
-      messages: [],
-      stream: true,
-    });
+    const stream = await observedChatStream(events);
 
     expect(await collectStream(stream)).toEqual(events);
     const span = await exportedSpan(spans);
@@ -3522,18 +3169,10 @@ test("responses streams omit stale output when a masked terminal snapshot trunca
     ],
   };
 
-  const source = new Stream(async function* () {
-    yield { type: "response.in_progress", response: retained };
-    yield { type: "response.completed", response: terminal };
-  }, new AbortController());
-
-  const client = wrapOpenAI({
-    chat: { completions: { create() {} } },
-    responses: { create: async (_params: unknown) => source },
-    embeddings: { create() {} },
-  });
-
-  const stream = await client.responses.create({ model: "gpt-4.1", input: "Finish", stream: true });
+  const stream = await observedResponsesStream([
+    { type: "response.in_progress", response: retained },
+    { type: "response.completed", response: terminal },
+  ]);
   expect(await collectStream(stream)).toHaveLength(2);
 
   const span = await exportedSpan(spans);
@@ -3556,17 +3195,9 @@ test("responses streams leave the configured attribute limit to the core", async
     ],
   };
 
-  const source = new Stream(async function* () {
-    yield { type: "response.completed", response: terminal };
-  }, new AbortController());
-
-  const client = wrapOpenAI({
-    chat: { completions: { create() {} } },
-    responses: { create: async (_params: unknown) => source },
-    embeddings: { create() {} },
-  });
-
-  const stream = await client.responses.create({ model: "gpt-4.1", input: "Finish", stream: true });
+  const stream = await observedResponsesStream([
+    { type: "response.completed", response: terminal },
+  ]);
   expect(await collectStream(stream)).toHaveLength(1);
 
   const span = await exportedSpan(spans);
@@ -3668,18 +3299,7 @@ test("responses streams preserve provider events when response mapping fails", a
     },
   };
 
-  const source = new Stream(async function* () {
-    yield retained;
-    yield failed;
-  }, new AbortController());
-
-  const client = wrapOpenAI({
-    chat: { completions: { create() {} } },
-    responses: { create: async (_params: unknown) => source },
-    embeddings: { create() {} },
-  });
-
-  const stream = await client.responses.create({ model: "gpt-4.1", input: "Finish", stream: true });
+  const stream = await observedResponsesStream([retained, failed]);
   const delivered = await collectStream(stream);
 
   expect(delivered[0]).toBe(retained);
@@ -3708,17 +3328,7 @@ test.each([false, true])(
       { type: "response.completed", response: { id: "resp_done", status: "completed", output } },
     ];
 
-    const source = new Stream(async function* () {
-      yield* events;
-    }, new AbortController());
-
-    const client = wrapOpenAI({
-      chat: { completions: { create() {} } },
-      responses: { create: async (_params: unknown) => source },
-      embeddings: { create() {} },
-    });
-
-    const stream = await client.responses.create({ model: "gpt-4.1", input: "x", stream: true });
+    const stream = await observedResponsesStream(events);
 
     expect(await collectStream(stream)).toEqual(events);
     const span = await exportedSpan(spans);
@@ -3744,17 +3354,7 @@ test("responses streams keep the provider failure when mapping a failed event th
     },
   };
 
-  const source = new Stream(async function* () {
-    yield failed;
-  }, new AbortController());
-
-  const client = wrapOpenAI({
-    chat: { completions: { create() {} } },
-    responses: { create: async (_params: unknown) => source },
-    embeddings: { create() {} },
-  });
-
-  const stream = await client.responses.create({ model: "gpt-4.1", input: "Fail", stream: true });
+  const stream = await observedResponsesStream([failed]);
 
   expect(await collectStream(stream)).toEqual([failed]);
   expect(errors).toEqual([mappingError]);
@@ -4206,26 +3806,8 @@ test("wrapOpenAI shadows global instrumentation and survives uninstrumentOpenAI"
   instrumentOpenAI();
 
   const fake = createFakeFetch(
-    jsonResponse({
-      id: "chatcmpl_global_wrapped",
-      object: "chat.completion",
-      created: 1,
-      model: "gpt-4o-2024-11-20",
-      choices: [
-        { index: 0, message: { role: "assistant", content: "First" }, finish_reason: "stop" },
-      ],
-      usage: { prompt_tokens: 4, completion_tokens: 2, total_tokens: 6 },
-    }),
-    jsonResponse({
-      id: "chatcmpl_after_uninstrument",
-      object: "chat.completion",
-      created: 1,
-      model: "gpt-4o-2024-11-20",
-      choices: [
-        { index: 0, message: { role: "assistant", content: "Second" }, finish_reason: "stop" },
-      ],
-      usage: { prompt_tokens: 4, completion_tokens: 2, total_tokens: 6 },
-    }),
+    chatCompletion("chatcmpl_global_wrapped"),
+    chatCompletion("chatcmpl_after_uninstrument"),
   );
 
   const client = wrapOpenAI(new OpenAI({ apiKey: "test", fetch: fake.fetch, maxRetries: 0 }));
@@ -4254,26 +3836,8 @@ test("AzureOpenAI clients report Azure provider for wrapped and global instrumen
   const spans = setupSpans();
 
   const fake = createFakeFetch(
-    jsonResponse({
-      id: "chatcmpl_azure_wrapped",
-      object: "chat.completion",
-      created: 1,
-      model: "gpt-4o-azure",
-      choices: [
-        { index: 0, message: { role: "assistant", content: "Wrapped" }, finish_reason: "stop" },
-      ],
-      usage: { prompt_tokens: 4, completion_tokens: 2, total_tokens: 6 },
-    }),
-    jsonResponse({
-      id: "chatcmpl_azure_global",
-      object: "chat.completion",
-      created: 1,
-      model: "gpt-4o-azure",
-      choices: [
-        { index: 0, message: { role: "assistant", content: "Global" }, finish_reason: "stop" },
-      ],
-      usage: { prompt_tokens: 4, completion_tokens: 2, total_tokens: 6 },
-    }),
+    chatCompletion("chatcmpl_azure_wrapped"),
+    chatCompletion("chatcmpl_azure_global"),
   );
 
   const azureOptions = {
@@ -4402,13 +3966,7 @@ test.each([
 ])("attributes compatible provider host %s", async (baseURL, provider) => {
   const spans = setupSpans();
 
-  const fake = createFakeFetch(
-    jsonResponse({
-      id: "chatcmpl_provider",
-      model: "model",
-      choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
-    }),
-  );
+  const fake = createFakeFetch(chatCompletion("chatcmpl_provider"));
 
   await wrapOpenAI(
     new OpenAI({ apiKey: "test", baseURL, fetch: fake.fetch }),
@@ -4433,16 +3991,7 @@ test("wrapOpenAI resolves the provider from the current base URL for each operat
   };
 
   const fake = createFakeFetch(
-    jsonResponse({
-      id: "chatcmpl_dynamic_provider",
-      object: "chat.completion",
-      created: 1,
-      model: "gpt-4o-mini",
-      choices: [
-        { index: 0, message: { role: "assistant", content: "Done" }, finish_reason: "stop" },
-      ],
-      usage: { prompt_tokens: 4, completion_tokens: 2, total_tokens: 6 },
-    }),
+    chatCompletion("chatcmpl_dynamic_provider"),
     sseResponse([
       {
         type: "response.created",
@@ -4487,18 +4036,7 @@ test("wrapped clients fail open when telemetry is not initialized", async () => 
   await shutdown();
   uninstrumentOpenAI();
 
-  const fake = createFakeFetch(
-    jsonResponse({
-      id: "chatcmpl_no_telemetry",
-      object: "chat.completion",
-      created: 1,
-      model: "gpt-4o-2024-11-20",
-      choices: [
-        { index: 0, message: { role: "assistant", content: "Still works" }, finish_reason: "stop" },
-      ],
-      usage: { prompt_tokens: 4, completion_tokens: 2, total_tokens: 6 },
-    }),
-  );
+  const fake = createFakeFetch(chatCompletion("chatcmpl_no_telemetry", "Still works"));
 
   const response = await wrapOpenAI(
     new OpenAI({ apiKey: "test", fetch: fake.fetch, maxRetries: 0 }),
@@ -4516,22 +4054,7 @@ test("instrumentOpenAI and wrapOpenAI are idempotent and uninstrumentOpenAI rest
   instrumentOpenAI();
   instrumentOpenAI();
 
-  const instrumented = createFakeFetch(
-    jsonResponse({
-      id: "chatcmpl_global",
-      object: "chat.completion",
-      created: 1,
-      model: "gpt-4o-2024-11-20",
-      choices: [
-        {
-          index: 0,
-          message: { role: "assistant", content: "Instrumented" },
-          finish_reason: "stop",
-        },
-      ],
-      usage: { prompt_tokens: 4, completion_tokens: 2, total_tokens: 6 },
-    }),
-  );
+  const instrumented = createFakeFetch(chatCompletion("chatcmpl_global"));
 
   await new OpenAI({
     apiKey: "test",
@@ -4545,18 +4068,7 @@ test("instrumentOpenAI and wrapOpenAI are idempotent and uninstrumentOpenAI rest
 
   uninstrumentOpenAI();
 
-  const wrapped = createFakeFetch(
-    jsonResponse({
-      id: "chatcmpl_wrapped",
-      object: "chat.completion",
-      created: 1,
-      model: "gpt-4o-2024-11-20",
-      choices: [
-        { index: 0, message: { role: "assistant", content: "Wrapped" }, finish_reason: "stop" },
-      ],
-      usage: { prompt_tokens: 4, completion_tokens: 2, total_tokens: 6 },
-    }),
-  );
+  const wrapped = createFakeFetch(chatCompletion("chatcmpl_wrapped"));
 
   await wrapOpenAI(
     wrapOpenAI(new OpenAI({ apiKey: "test", fetch: wrapped.fetch, maxRetries: 0 })),
@@ -4566,18 +4078,7 @@ test("instrumentOpenAI and wrapOpenAI are idempotent and uninstrumentOpenAI rest
   });
   await finishedSpans(spans, 2);
 
-  const restored = createFakeFetch(
-    jsonResponse({
-      id: "chatcmpl_restored",
-      object: "chat.completion",
-      created: 1,
-      model: "gpt-4o-2024-11-20",
-      choices: [
-        { index: 0, message: { role: "assistant", content: "Restored" }, finish_reason: "stop" },
-      ],
-      usage: { prompt_tokens: 4, completion_tokens: 2, total_tokens: 6 },
-    }),
-  );
+  const restored = createFakeFetch(chatCompletion("chatcmpl_restored"));
 
   await new OpenAI({
     apiKey: "test",
@@ -4756,21 +4257,7 @@ test("streaming transcription bounds captured output while yielding every event"
     { type: "transcript.text.done", text: delta, usage: { output_tokens: 5 } },
   ];
 
-  const source = new Stream(async function* () {
-    yield* events;
-  }, new AbortController());
-
-  const client = wrapOpenAI({
-    chat: { completions: { create() {} } },
-    responses: { create() {} },
-    embeddings: { create() {} },
-    audio: { transcriptions: { create: async (_params: unknown) => source } },
-  });
-
-  const stream = await client.audio!.transcriptions!.create({
-    model: "gpt-4o-transcribe",
-    stream: true,
-  });
+  const stream = await observedTranscriptionStream(events);
 
   expect(await collectStream(stream)).toEqual(events);
   const span = await exportedSpan(spans);
@@ -4793,21 +4280,7 @@ test("streaming transcription omits a bounded prefix that a mask cannot evaluate
     { type: "transcript.text.done", text },
   ];
 
-  const source = new Stream(async function* () {
-    yield* events;
-  }, new AbortController());
-
-  const client = wrapOpenAI({
-    chat: { completions: { create() {} } },
-    responses: { create() {} },
-    embeddings: { create() {} },
-    audio: { transcriptions: { create: async (_params: unknown) => source } },
-  });
-
-  const stream = await client.audio!.transcriptions!.create({
-    model: "gpt-4o-transcribe",
-    stream: true,
-  });
+  const stream = await observedTranscriptionStream(events);
 
   expect(await collectStream(stream)).toEqual(events);
   const span = await exportedSpan(spans);
@@ -4826,22 +4299,7 @@ test("streaming media reports mapping failures once without changing provider de
     },
   };
 
-  const source = new Stream(async function* () {
-    yield broken;
-    yield broken;
-  }, new AbortController());
-
-  const client = wrapOpenAI({
-    chat: { completions: { create() {} } },
-    responses: { create() {} },
-    embeddings: { create() {} },
-    audio: { transcriptions: { create: async (_params: unknown) => source } },
-  });
-
-  const stream = await client.audio!.transcriptions!.create({
-    model: "gpt-4o-transcribe",
-    stream: true,
-  });
+  const stream = await observedTranscriptionStream([broken, broken]);
 
   const delivered = await collectStream(stream);
   expect(delivered).toHaveLength(2);
@@ -4857,21 +4315,7 @@ test("streaming transcription bounds escaped Unicode at a code point boundary", 
   const delta = `${prefix}${"\\".repeat(40_000)}`;
   const events = [{ type: "transcript.text.delta", delta }];
 
-  const source = new Stream(async function* () {
-    yield* events;
-  }, new AbortController());
-
-  const client = wrapOpenAI({
-    chat: { completions: { create() {} } },
-    responses: { create() {} },
-    embeddings: { create() {} },
-    audio: { transcriptions: { create: async (_params: unknown) => source } },
-  });
-
-  const stream = await client.audio!.transcriptions!.create({
-    model: "gpt-4o-transcribe",
-    stream: true,
-  });
+  const stream = await observedTranscriptionStream(events);
 
   expect(await collectStream(stream)).toEqual(events);
   const span = await exportedSpan(spans);
@@ -4934,21 +4378,7 @@ test.each([false, true])(
       { type: "transcript.text.done", text: "complete transcript" },
     ];
 
-    const source = new Stream(async function* () {
-      yield* events;
-    }, new AbortController());
-
-    const client = wrapOpenAI({
-      chat: { completions: { create() {} } },
-      responses: { create() {} },
-      embeddings: { create() {} },
-      audio: { transcriptions: { create: async (_params: unknown) => source } },
-    });
-
-    const stream = await client.audio!.transcriptions!.create({
-      model: "gpt-4o-transcribe",
-      stream: true,
-    });
+    const stream = await observedTranscriptionStream(events);
 
     expect(await collectStream(stream)).toEqual(events);
     const span = await exportedSpan(spans);
@@ -4971,21 +4401,7 @@ test.each([
       delta: character.repeat(size),
     }));
 
-    const source = new Stream(async function* () {
-      yield* events;
-    }, new AbortController());
-
-    const client = wrapOpenAI({
-      chat: { completions: { create() {} } },
-      responses: { create() {} },
-      embeddings: { create() {} },
-      audio: { transcriptions: { create: async (_params: unknown) => source } },
-    });
-
-    const stream = await client.audio!.transcriptions!.create({
-      model: "gpt-4o-transcribe",
-      stream: true,
-    });
+    const stream = await observedTranscriptionStream(events);
 
     expect(await collectStream(stream)).toHaveLength(events.length);
     const span = await exportedSpan(spans);
@@ -5007,21 +4423,7 @@ test("with the default bounds a streaming transcription past 64 KiB is kept whol
     { type: "transcript.text.done", text: transcript },
   ];
 
-  const source = new Stream(async function* () {
-    yield* events;
-  }, new AbortController());
-
-  const client = wrapOpenAI({
-    chat: { completions: { create() {} } },
-    responses: { create() {} },
-    embeddings: { create() {} },
-    audio: { transcriptions: { create: async (_params: unknown) => source } },
-  });
-
-  const stream = await client.audio!.transcriptions!.create({
-    model: "gpt-4o-transcribe",
-    stream: true,
-  });
+  const stream = await observedTranscriptionStream(events);
 
   expect(await collectStream(stream)).toEqual(events);
   const span = await exportedSpan(spans);
@@ -5169,6 +4571,27 @@ test.each([
   }
 });
 
+function fakeRealtime(options?: WrapOpenAIRealtimeOptions) {
+  const listeners = new Map<string, Array<(...args: unknown[]) => void>>();
+  const sent: Array<{ event_id?: unknown; response?: object }> = [];
+
+  const connection = {
+    send(event: unknown) {
+      sent.push(event as { event_id?: unknown; response?: object });
+    },
+    close() {},
+    on(event: string, listener: (...args: unknown[]) => void) {
+      listeners.set(event, [...(listeners.get(event) ?? []), listener]);
+    },
+    off() {},
+  };
+
+  const wrapped = wrapOpenAIRealtime(connection, options);
+  const emit = (value: unknown) => listeners.get("event")?.forEach((listener) => listener(value));
+
+  return { wrapped, sent, emit };
+}
+
 test("realtime wrapper traces response lifecycle, modality usage, and is idempotent", async () => {
   const spans = setupSpans();
   const listeners = new Map<string, Array<(...args: unknown[]) => void>>();
@@ -5232,23 +4655,7 @@ test("realtime wrapper traces response lifecycle, modality usage, and is idempot
 
 test("realtime records the session instructions and the items the app added, with tool results", async () => {
   const spans = setupSpans();
-  const listeners: Array<(value: unknown) => void> = [];
-  const sent: Array<{ response?: object }> = [];
-
-  const wrapped = wrapOpenAIRealtime({
-    send(event: unknown) {
-      sent.push(event as { response?: object });
-    },
-    close() {},
-    on(_event: string, listener: (value: unknown) => void) {
-      listeners.push(listener);
-    },
-    off() {},
-  });
-
-  const emit = (value: unknown) => {
-    for (const listener of listeners) listener(value);
-  };
+  const { wrapped, sent, emit } = fakeRealtime();
 
   const respond = (id: string) => {
     emit({ type: "response.created", response: { id, ...sent.at(-1)!.response } });
@@ -5558,22 +4965,7 @@ test("realtime gives the items of a response.create the server rejected to the n
 
 test("realtime retains bounded completed snapshots when a connection closes before response.done", async () => {
   const spans = setupSpans();
-  const listeners = new Map<string, Array<(...args: unknown[]) => void>>();
-  const sent: Array<{ response?: object }> = [];
-
-  const connection = {
-    send(event: unknown) {
-      sent.push(event as { response?: object });
-    },
-    close() {},
-    on(event: string, listener: (...args: unknown[]) => void) {
-      listeners.set(event, [...(listeners.get(event) ?? []), listener]);
-    },
-    off() {},
-  };
-
-  const wrapped = wrapOpenAIRealtime(connection);
-  const emit = (value: unknown) => listeners.get("event")?.forEach((listener) => listener(value));
+  const { wrapped, sent, emit } = fakeRealtime();
 
   wrapped.send({ type: "response.create" });
   emit({ type: "response.created", response: { id: "partial", ...sent[0]?.response } });
@@ -5738,22 +5130,7 @@ test("realtime retains bounded completed snapshots when a connection closes befo
 test("realtime caps reconstructed output before a trace timeout", async () => {
   const spans = setupSpans();
   vi.useFakeTimers();
-  const listeners = new Map<string, Array<(...args: unknown[]) => void>>();
-  const sent: Array<{ response?: object }> = [];
-
-  const connection = {
-    send(event: unknown) {
-      sent.push(event as { response?: object });
-    },
-    close() {},
-    on(event: string, listener: (...args: unknown[]) => void) {
-      listeners.set(event, [...(listeners.get(event) ?? []), listener]);
-    },
-    off() {},
-  };
-
-  const wrapped = wrapOpenAIRealtime(connection, { traceTimeoutMs: 100 });
-  const emit = (value: unknown) => listeners.get("event")?.forEach((listener) => listener(value));
+  const { wrapped, sent, emit } = fakeRealtime({ traceTimeoutMs: 100 });
 
   wrapped.send({ type: "response.create" });
   emit({ type: "response.created", response: { id: "bounded", ...sent[0]?.response } });
@@ -5793,19 +5170,7 @@ test("realtime caps reconstructed output before a trace timeout", async () => {
 
 test("a failed realtime response records the provider's code as error.type", async () => {
   const spans = setupSpans();
-  const listeners = new Map<string, Array<(...args: unknown[]) => void>>();
-  const sent: Array<{ response?: object }> = [];
-  const wrapped = wrapOpenAIRealtime({
-    send(event: unknown) {
-      sent.push(event as { response?: object });
-    },
-    close() {},
-    on(event: string, listener: (...args: unknown[]) => void) {
-      listeners.set(event, [...(listeners.get(event) ?? []), listener]);
-    },
-    off() {},
-  });
-  const emit = (value: unknown) => listeners.get("event")?.forEach((listener) => listener(value));
+  const { wrapped, sent, emit } = fakeRealtime();
 
   wrapped.send({ type: "response.create" });
   emit({ type: "response.created", response: { id: "failed", ...sent[0]?.response } });
@@ -5830,22 +5195,7 @@ test("a failed realtime response records the provider's code as error.type", asy
 
 test("realtime terminal output supersedes truncated deltas", async () => {
   const spans = setupSpans();
-  const listeners = new Map<string, Array<(...args: unknown[]) => void>>();
-  const sent: Array<{ response?: object }> = [];
-
-  const connection = {
-    send(event: unknown) {
-      sent.push(event as { response?: object });
-    },
-    close() {},
-    on(event: string, listener: (...args: unknown[]) => void) {
-      listeners.set(event, [...(listeners.get(event) ?? []), listener]);
-    },
-    off() {},
-  };
-
-  const wrapped = wrapOpenAIRealtime(connection);
-  const emit = (value: unknown) => listeners.get("event")?.forEach((listener) => listener(value));
+  const { wrapped, sent, emit } = fakeRealtime();
 
   wrapped.send({ type: "response.create" });
   emit({ type: "response.created", response: { id: "terminal", ...sent[0]?.response } });
@@ -6010,18 +5360,7 @@ test("realtime wrapper correlates reversed manual responses and ignores automati
 
 test("realtime close fails pending spans and stops tracing later sends", async () => {
   const spans = setupSpans();
-  const sent: unknown[] = [];
-
-  const connection = {
-    send(event: unknown) {
-      sent.push(event);
-    },
-    close() {},
-    on() {},
-    off() {},
-  };
-
-  const wrapped = wrapOpenAIRealtime(connection);
+  const { wrapped, sent } = fakeRealtime();
 
   wrapped.send({ type: "response.create" });
   wrapped.send({ type: "response.create" });
@@ -6037,14 +5376,7 @@ test("a realtime trace releases its bytes when ending its span throws", () => {
   setupSpans();
   throwOnSpanEnd();
 
-  const connection = {
-    send(_event: unknown) {},
-    close() {},
-    on() {},
-    off() {},
-  };
-
-  const wrapped = wrapOpenAIRealtime(connection);
+  const { wrapped } = fakeRealtime();
 
   wrapped.send({ type: "response.create" });
   // A pending trace holds the bytes of its empty output.
@@ -6275,22 +5607,7 @@ test("responses bounds cyclic, deep, oversized, binary, and shared capture witho
 test("realtime expires pending and active traces, enforces cap, and ignores late events", () => {
   const spans = setupSpans();
   vi.useFakeTimers();
-  const listeners = new Map<string, Array<(...args: unknown[]) => void>>();
-  const sent: Array<{ response?: object }> = [];
-
-  const connection = {
-    send(event: unknown) {
-      sent.push(event as { response?: object });
-    },
-    close() {},
-    on(event: string, listener: (...args: unknown[]) => void) {
-      listeners.set(event, [...(listeners.get(event) ?? []), listener]);
-    },
-    off() {},
-  };
-
-  const wrapped = wrapOpenAIRealtime(connection, { traceTimeoutMs: 1_000, maxInFlight: 2 });
-  const emit = (value: unknown) => listeners.get("event")?.forEach((listener) => listener(value));
+  const { wrapped, sent, emit } = fakeRealtime({ traceTimeoutMs: 1_000, maxInFlight: 2 });
 
   wrapped.send({ type: "response.create", response: { instructions: "pending-expiry" } });
   vi.advanceTimersByTime(1_000);
@@ -6313,29 +5630,13 @@ test("realtime expires pending and active traces, enforces cap, and ignores late
 });
 
 test.each([0, -1, 1.5, Number.NaN])("realtime rejects invalid maxInFlight %s", (maxInFlight) => {
-  const connection = {
-    send() {},
-    close() {},
-    on() {},
-    off() {},
-  };
-
-  expect(() => wrapOpenAIRealtime(connection, { maxInFlight })).toThrow(
-    "maxInFlight must be a positive integer",
-  );
+  expect(() => fakeRealtime({ maxInFlight })).toThrow("maxInFlight must be a positive integer");
 });
 
 test.each([0, -1, Number.NaN, Number.POSITIVE_INFINITY])(
   "realtime rejects invalid traceTimeoutMs %s",
   (traceTimeoutMs) => {
-    const connection = {
-      send() {},
-      close() {},
-      on() {},
-      off() {},
-    };
-
-    expect(() => wrapOpenAIRealtime(connection, { traceTimeoutMs })).toThrow(
+    expect(() => fakeRealtime({ traceTimeoutMs })).toThrow(
       "traceTimeoutMs must be a positive finite number",
     );
   },
@@ -6343,22 +5644,7 @@ test.each([0, -1, Number.NaN, Number.POSITIVE_INFINITY])(
 
 test("realtime in-flight eviction selects the oldest trace across active and pending", async () => {
   const spans = setupSpans();
-  const listeners = new Map<string, Array<(...args: unknown[]) => void>>();
-  const sent: Array<{ response?: object }> = [];
-
-  const connection = {
-    send(event: unknown) {
-      sent.push(event as { response?: object });
-    },
-    close() {},
-    on(event: string, listener: (...args: unknown[]) => void) {
-      listeners.set(event, [...(listeners.get(event) ?? []), listener]);
-    },
-    off() {},
-  };
-
-  const wrapped = wrapOpenAIRealtime(connection, { maxInFlight: 2 });
-  const emit = (value: unknown) => listeners.get("event")?.forEach((listener) => listener(value));
+  const { wrapped, sent, emit } = fakeRealtime({ maxInFlight: 2 });
 
   wrapped.send({ type: "response.create", response: { instructions: "A" } });
   emit({ type: "response.created", response: { id: "response-a", ...sent[0]?.response } });
@@ -6394,22 +5680,7 @@ test("realtime in-flight eviction selects the oldest trace across active and pen
 
 test("realtime assigns unique in-flight event ids before binding API errors", async () => {
   const spans = setupSpans();
-  const listeners = new Map<string, Array<(...args: unknown[]) => void>>();
-  const sent: Array<{ event_id?: unknown; response?: object }> = [];
-
-  const connection = {
-    send(event: unknown) {
-      sent.push(event as { event_id?: unknown; response?: object });
-    },
-    close() {},
-    on(event: string, listener: (...args: unknown[]) => void) {
-      listeners.set(event, [...(listeners.get(event) ?? []), listener]);
-    },
-    off() {},
-  };
-
-  const wrapped = wrapOpenAIRealtime(connection);
-  const emit = (value: unknown) => listeners.get("event")?.forEach((listener) => listener(value));
+  const { wrapped, sent, emit } = fakeRealtime();
 
   wrapped.send({ type: "response.create", event_id: "duplicate" });
   wrapped.send({ type: "response.create", event_id: "duplicate" });
@@ -6437,22 +5708,7 @@ test("realtime assigns unique in-flight event ids before binding API errors", as
 
 test("realtime duplicate response ids finish the incoming trace without orphaning the active trace", async () => {
   const spans = setupSpans();
-  const listeners = new Map<string, Array<(...args: unknown[]) => void>>();
-  const sent: Array<{ response?: object }> = [];
-
-  const connection = {
-    send(event: unknown) {
-      sent.push(event as { response?: object });
-    },
-    close() {},
-    on(event: string, listener: (...args: unknown[]) => void) {
-      listeners.set(event, [...(listeners.get(event) ?? []), listener]);
-    },
-    off() {},
-  };
-
-  const wrapped = wrapOpenAIRealtime(connection, { maxInFlight: 2 });
-  const emit = (value: unknown) => listeners.get("event")?.forEach((listener) => listener(value));
+  const { wrapped, sent, emit } = fakeRealtime({ maxInFlight: 2 });
 
   wrapped.send({ type: "response.create", response: { instructions: "A" } });
   wrapped.send({ type: "response.create", response: { instructions: "B" } });
@@ -6590,22 +5846,7 @@ test.each([true, false])(
   async (masked) => {
     const mask = vi.fn((value: unknown) => value);
     const spans = setupSpans(undefined, masked ? { mask } : {});
-    const listeners = new Map<string, Array<(...args: unknown[]) => void>>();
-    const sent: Array<{ response?: object }> = [];
-
-    const connection = {
-      send(event: unknown) {
-        sent.push(event as { response?: object });
-      },
-      close() {},
-      on(event: string, listener: (...args: unknown[]) => void) {
-        listeners.set(event, [...(listeners.get(event) ?? []), listener]);
-      },
-      off() {},
-    };
-
-    const wrapped = wrapOpenAIRealtime(connection);
-    const emit = (value: unknown) => listeners.get("event")?.forEach((listener) => listener(value));
+    const { wrapped, sent, emit } = fakeRealtime();
 
     wrapped.send({ type: "response.create" });
     emit({ type: "response.created", response: { id: "cut", ...sent[0]?.response } });
