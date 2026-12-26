@@ -2,12 +2,10 @@ from __future__ import annotations
 
 # pyright: reportPrivateUsage=false
 import atexit
-import ctypes
 import json
 import logging
 import os
 import random
-import signal
 import socket
 import subprocess
 import sys
@@ -58,6 +56,8 @@ import telemetry_dev._export as export_module
 import telemetry_dev._prompts as prompts_module
 import telemetry_dev._spans as spans_module
 from telemetry_dev._capture import CaptureBudget, stream_budget
+from telemetry_dev._capture_policy import copy_span
+from telemetry_dev._config import LogLevelOption
 from telemetry_dev._export import (
     ExportFailures,
     ExportQueueBudget,
@@ -66,7 +66,6 @@ from telemetry_dev._export import (
     ReportingSpanExporter,
     _log_bound,
     _span_bound,
-    _span_with_attributes,
     after_export,
     exporting,
 )
@@ -77,6 +76,7 @@ from telemetry_dev._metrics import (
 )
 from telemetry_dev._spans import output_chunk_aggregate
 from telemetry_dev.otel import TelemetrySpanProcessor
+from tests.fork import fork_without_hooks, in_fork
 from tests.otlp_capture import otlp_capture_server
 
 _EMPTY_ATTRIBUTES: Mapping[str, AttributeValue] = {}
@@ -118,6 +118,18 @@ class FakeLogExporter(LogRecordExporter):
         pass
 
 
+def _init(
+    base_url: str | None = None, *, log_level: LogLevelOption = "silent", **options: Any
+) -> client_module.Client:
+    return telemetry_dev.init(
+        api_key="td_live_test",
+        base_url=base_url,
+        log_level=log_level,
+        disable_atexit=True,
+        **options,
+    )
+
+
 def _metrics_data_with_data_points(count: int) -> MetricsData:
     return MetricsData(
         resource_metrics=[
@@ -153,97 +165,89 @@ def _metrics_data_with_data_points(count: int) -> MetricsData:
     )
 
 
-def test_span_export_failure_result_reports_error_and_passes_result_through() -> None:
-    errors: list[BaseException] = []
-    inner = FakeSpanExporter(SpanExportResult.FAILURE)
-
-    result = ReportingSpanExporter(inner, ExportFailures(errors.append)).export(())
-
-    assert result is SpanExportResult.FAILURE
-    assert inner.export_calls == 1
-    assert len(errors) == 1
-    assert isinstance(errors[0], RuntimeError)
-    assert str(errors[0]) == "telemetry.dev trace export failed"
+_REPORTING_EXPORTERS = pytest.mark.parametrize(
+    ("label", "results", "fake", "reporting"),
+    [
+        ("trace", SpanExportResult, FakeSpanExporter, ReportingSpanExporter),
+        ("log", LogRecordExportResult, FakeLogExporter, ReportingLogExporter),
+    ],
+)
 
 
-def test_span_export_exception_reports_original_error_and_returns_failure() -> None:
-    errors: list[BaseException] = []
-    boom = ConnectionError("span transport down")
-    inner = FakeSpanExporter(boom)
-
-    result = ReportingSpanExporter(inner, ExportFailures(errors.append)).export(())
-
-    assert result is SpanExportResult.FAILURE
-    assert inner.export_calls == 1
-    assert errors == [boom]
-
-
-def test_span_export_success_does_not_report_error() -> None:
-    errors: list[BaseException] = []
-    inner = FakeSpanExporter(SpanExportResult.SUCCESS)
-
-    result = ReportingSpanExporter(inner, ExportFailures(errors.append)).export(())
-
-    assert result is SpanExportResult.SUCCESS
-    assert inner.export_calls == 1
-    assert errors == []
-
-
-def test_log_export_failure_result_reports_error_and_passes_result_through() -> None:
-    errors: list[BaseException] = []
-    inner = FakeLogExporter(LogRecordExportResult.FAILURE)
-
-    result = ReportingLogExporter(inner, ExportFailures(errors.append)).export(())
-
-    assert result is LogRecordExportResult.FAILURE
-    assert inner.export_calls == 1
-    assert len(errors) == 1
-    assert isinstance(errors[0], RuntimeError)
-    assert str(errors[0]) == "telemetry.dev log export failed"
-
-
-def test_log_export_exception_reports_original_error_and_returns_failure() -> None:
-    errors: list[BaseException] = []
-    boom = ConnectionError("log transport down")
-    inner = FakeLogExporter(boom)
-
-    result = ReportingLogExporter(inner, ExportFailures(errors.append)).export(())
-
-    assert result is LogRecordExportResult.FAILURE
-    assert inner.export_calls == 1
-    assert errors == [boom]
-
-
-def test_log_export_success_does_not_report_error() -> None:
-    errors: list[BaseException] = []
-    inner = FakeLogExporter(LogRecordExportResult.SUCCESS)
-
-    result = ReportingLogExporter(inner, ExportFailures(errors.append)).export(())
-
-    assert result is LogRecordExportResult.SUCCESS
-    assert inner.export_calls == 1
-    assert errors == []
-
-
-def test_metric_export_failure_result_reports_error_and_passes_result_through(
-    monkeypatch: pytest.MonkeyPatch,
+@_REPORTING_EXPORTERS
+def test_export_failure_result_reports_error_and_passes_result_through(
+    label: str, results: Any, fake: Any, reporting: Any
 ) -> None:
     errors: list[BaseException] = []
-    calls: list[MetricsData] = []
+    inner = fake(results.FAILURE)
 
-    def export_failure(
+    result = reporting(inner, ExportFailures(errors.append)).export(())
+
+    assert result is results.FAILURE
+    assert inner.export_calls == 1
+    assert len(errors) == 1
+    assert isinstance(errors[0], RuntimeError)
+    assert str(errors[0]) == f"telemetry.dev {label} export failed"
+
+
+@_REPORTING_EXPORTERS
+def test_export_exception_reports_original_error_and_returns_failure(
+    label: str, results: Any, fake: Any, reporting: Any
+) -> None:
+    errors: list[BaseException] = []
+    boom = ConnectionError(f"{label} transport down")
+    inner = fake(boom)
+
+    result = reporting(inner, ExportFailures(errors.append)).export(())
+
+    assert result is results.FAILURE
+    assert inner.export_calls == 1
+    assert errors == [boom]
+
+
+@_REPORTING_EXPORTERS
+def test_export_success_does_not_report_error(
+    label: str, results: Any, fake: Any, reporting: Any
+) -> None:
+    errors: list[BaseException] = []
+    inner = fake(results.SUCCESS)
+
+    result = reporting(inner, ExportFailures(errors.append)).export(())
+
+    assert result is results.SUCCESS
+    assert inner.export_calls == 1
+    assert errors == []
+
+
+def _metric_exporter(
+    monkeypatch: pytest.MonkeyPatch, outcome: MetricExportResult | BaseException
+) -> tuple[GuardedOTLPMetricExporter, list[MetricsData], list[BaseException]]:
+    """An exporter whose requests end with ``outcome``, the metrics it sent, and its errors."""
+    calls: list[MetricsData] = []
+    errors: list[BaseException] = []
+
+    def export(
         self: OTLPMetricExporter,
         metrics_data: MetricsData,
         timeout_millis: float | None = 10_000,
         **kwargs: Any,
     ) -> MetricExportResult:
         calls.append(metrics_data)
-        return MetricExportResult.FAILURE
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
 
-    monkeypatch.setattr(OTLPMetricExporter, "export", export_failure)
+    monkeypatch.setattr(OTLPMetricExporter, "export", export)
     exporter = GuardedOTLPMetricExporter(
         "http://example.test/v1/metrics", failures=ExportFailures(errors.append)
     )
+    return exporter, calls, errors
+
+
+def test_metric_export_failure_result_reports_error_and_passes_result_through(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    exporter, calls, errors = _metric_exporter(monkeypatch, MetricExportResult.FAILURE)
     metrics_data = _metrics_data_with_data_points(1)
 
     result = exporter.export(metrics_data)
@@ -258,23 +262,8 @@ def test_metric_export_failure_result_reports_error_and_passes_result_through(
 def test_metric_export_exception_reports_original_error_and_returns_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    errors: list[BaseException] = []
-    calls: list[MetricsData] = []
     boom = TimeoutError("metric transport down")
-
-    def export_raises(
-        self: OTLPMetricExporter,
-        metrics_data: MetricsData,
-        timeout_millis: float | None = 10_000,
-        **kwargs: Any,
-    ) -> MetricExportResult:
-        calls.append(metrics_data)
-        raise boom
-
-    monkeypatch.setattr(OTLPMetricExporter, "export", export_raises)
-    exporter = GuardedOTLPMetricExporter(
-        "http://example.test/v1/metrics", failures=ExportFailures(errors.append)
-    )
+    exporter, calls, errors = _metric_exporter(monkeypatch, boom)
     metrics_data = _metrics_data_with_data_points(1)
 
     result = exporter.export(metrics_data)
@@ -285,22 +274,7 @@ def test_metric_export_exception_reports_original_error_and_returns_failure(
 
 
 def test_metric_export_success_does_not_report_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    errors: list[BaseException] = []
-    calls: list[MetricsData] = []
-
-    def export_success(
-        self: OTLPMetricExporter,
-        metrics_data: MetricsData,
-        timeout_millis: float | None = 10_000,
-        **kwargs: Any,
-    ) -> MetricExportResult:
-        calls.append(metrics_data)
-        return MetricExportResult.SUCCESS
-
-    monkeypatch.setattr(OTLPMetricExporter, "export", export_success)
-    exporter = GuardedOTLPMetricExporter(
-        "http://example.test/v1/metrics", failures=ExportFailures(errors.append)
-    )
+    exporter, calls, errors = _metric_exporter(monkeypatch, MetricExportResult.SUCCESS)
     metrics_data = _metrics_data_with_data_points(1)
 
     result = exporter.export(metrics_data)
@@ -313,22 +287,7 @@ def test_metric_export_success_does_not_report_error(monkeypatch: pytest.MonkeyP
 def test_metric_export_skips_empty_collections_without_reporting_or_ending_a_failure_series(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    errors: list[BaseException] = []
-    calls: list[MetricsData] = []
-
-    def export_failure(
-        self: OTLPMetricExporter,
-        metrics_data: MetricsData,
-        timeout_millis: float | None = 10_000,
-        **kwargs: Any,
-    ) -> MetricExportResult:
-        calls.append(metrics_data)
-        return MetricExportResult.FAILURE
-
-    monkeypatch.setattr(OTLPMetricExporter, "export", export_failure)
-    exporter = GuardedOTLPMetricExporter(
-        "http://example.test/v1/metrics", failures=ExportFailures(errors.append)
-    )
+    exporter, calls, errors = _metric_exporter(monkeypatch, MetricExportResult.FAILURE)
     empty = _metrics_data_with_data_points(0)
     failing = _metrics_data_with_data_points(1)
 
@@ -350,14 +309,7 @@ def test_an_ingest_outage_is_one_report_until_an_export_reaches_the_ingest_again
 
     with otlp_capture_server() as ingest:
         ingest.status = 503
-        telemetry_dev.init(
-            api_key="td_live_test",
-            base_url=ingest.url,
-            export_mode="immediate",
-            log_level="error",
-            disable_atexit=True,
-            on_error=errors.append,
-        )
+        _init(ingest.url, export_mode="immediate", log_level="error", on_error=errors.append)
 
         # One outage stops traces, logs, and metrics.
         telemetry_dev.start_span("chat", type="generation").end()
@@ -431,13 +383,8 @@ def test_a_refused_export_reports_the_message_of_the_ingest(
         ingest.status = status
         ingest.error_type = content_type
         ingest.error_body = body
-        client = telemetry_dev.init(
-            api_key="[REDACTED:api-key]",
-            base_url=ingest.url,
-            export_mode="immediate",
-            log_level="error",
-            disable_atexit=True,
-            on_error=errors.append,
+        client = _init(
+            ingest.url, export_mode="immediate", log_level="error", on_error=errors.append
         )
         telemetry_dev.start_span("step").end()
         result = telemetry_dev.flush()
@@ -492,13 +439,7 @@ def test_a_refusal_that_may_pass_soon_is_tried_twice_more_within_seconds(
     with otlp_capture_server() as ingest:
         ingest.status = status
         ingest.retry_after = retry_after
-        telemetry_dev.init(
-            api_key="td_live_test",
-            base_url=ingest.url,
-            log_level="error",
-            disable_atexit=True,
-            metric_reader=InMemoryMetricReader(),
-        )
+        _init(ingest.url, log_level="error", metric_reader=InMemoryMetricReader())
         telemetry_dev.start_span("step").end()
         result = telemetry_dev.flush()
         assert recorded == waits
@@ -527,13 +468,7 @@ def test_a_retry_after_date_without_a_zone_is_read_as_gmt(
             ingest.retry_after = time.strftime(
                 "%a %b %d %H:%M:%S %Y", time.gmtime(time.time() - 3600)
             )
-            telemetry_dev.init(
-                api_key="[REDACTED:api-key]",
-                base_url=ingest.url,
-                log_level="silent",
-                disable_atexit=True,
-                metric_reader=InMemoryMetricReader(),
-            )
+            _init(ingest.url, metric_reader=InMemoryMetricReader())
             telemetry_dev.start_span("step").end()
             telemetry_dev.flush()
             telemetry_dev.shutdown()
@@ -550,13 +485,7 @@ def test_an_ingest_that_cannot_be_reached_ends_the_export_within_seconds(
     with socket.socket() as closed:
         closed.bind(("127.0.0.1", 0))
         port = closed.getsockname()[1]
-    telemetry_dev.init(
-        api_key="td_live_test",
-        base_url=f"http://127.0.0.1:{port}",
-        log_level="error",
-        disable_atexit=True,
-        metric_reader=InMemoryMetricReader(),
-    )
+    _init(f"http://127.0.0.1:{port}", log_level="error", metric_reader=InMemoryMetricReader())
     telemetry_dev.start_span("step").end()
     result = telemetry_dev.flush()
     assert recorded == [0.1, 0.5]
@@ -572,11 +501,8 @@ def test_an_ingest_that_does_not_answer_in_time_is_not_reported_as_unreached() -
         # Connections complete in the backlog, and no answer comes.
         silent.bind(("127.0.0.1", 0))
         silent.listen()
-        telemetry_dev.init(
-            api_key="[REDACTED:api-key]",
-            base_url=f"http://127.0.0.1:{silent.getsockname()[1]}",
-            log_level="silent",
-            disable_atexit=True,
+        _init(
+            f"http://127.0.0.1:{silent.getsockname()[1]}",
             timeout=0.3,
             metric_reader=InMemoryMetricReader(),
         )
@@ -589,9 +515,8 @@ def test_an_ingest_that_does_not_answer_in_time_is_not_reported_as_unreached() -
 # Immediate mode exports when the span ends, before the flush starts.
 @pytest.mark.parametrize("export_mode", ["batched", "immediate"])
 def test_a_failed_export_of_an_exporter_override_fails_only_the_next_flush(
-    monkeypatch: pytest.MonkeyPatch, export_mode: Literal["batched", "immediate"]
+    export_mode: Literal["batched", "immediate"],
 ) -> None:
-    monkeypatch.delenv("TELEMETRY_DEV_API_KEY", raising=False)
     errors: list[BaseException] = []
     spans = FakeSpanExporter(SpanExportResult.FAILURE)
     telemetry_dev.init(
@@ -617,13 +542,10 @@ def test_a_failed_export_of_an_exporter_override_fails_only_the_next_flush(
     telemetry_dev.shutdown()
 
 
-def test_a_log_exporter_override_with_the_deprecated_result_fails_the_flush(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_a_log_exporter_override_with_the_deprecated_result_fails_the_flush() -> None:
     deprecated = getattr(log_export, "LogExportResult", None)
     if deprecated is None or deprecated is LogRecordExportResult:
         pytest.skip("this OpenTelemetry has no separate LogExportResult")
-    monkeypatch.delenv("TELEMETRY_DEV_API_KEY", raising=False)
     errors: list[BaseException] = []
     telemetry_dev.init(
         log_level="silent",
@@ -642,10 +564,7 @@ def test_a_log_exporter_override_with_the_deprecated_result_fails_the_flush(
     assert errors == [result.error]
 
 
-def test_shutdown_reports_a_failed_final_export_of_an_exporter_override(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.delenv("TELEMETRY_DEV_API_KEY", raising=False)
+def test_shutdown_reports_a_failed_final_export_of_an_exporter_override() -> None:
     errors: list[BaseException] = []
     telemetry_dev.init(
         log_level="silent",
@@ -665,11 +584,8 @@ def test_a_flush_reports_a_failure_of_an_override_next_to_a_refusal_of_the_inges
     errors: list[BaseException] = []
     with otlp_capture_server() as ingest:
         ingest.path_status["/v1/logs"] = 400
-        telemetry_dev.init(
-            api_key="td_live_test",
-            base_url=ingest.url,
-            log_level="silent",
-            disable_atexit=True,
+        _init(
+            ingest.url,
             on_error=errors.append,
             span_exporter=FakeSpanExporter(SpanExportResult.FAILURE),
             metric_reader=InMemoryMetricReader(),
@@ -744,25 +660,14 @@ def test_a_retry_that_fails_otherwise_does_not_report_the_earlier_unreached_inge
         raise next(failures)
 
     monkeypatch.setattr(requests.Session, "request", request)
-    telemetry_dev.init(
-        api_key="[REDACTED:api-key]",
-        log_level="silent",
-        disable_atexit=True,
-        metric_reader=InMemoryMetricReader(),
-    )
+    _init(metric_reader=InMemoryMetricReader())
     telemetry_dev.start_span("step").end()
     result = telemetry_dev.flush()
     assert str(result.error) == "telemetry.dev trace export failed (ChunkedEncodingError)"
 
 
 def test_an_ingest_url_without_a_scheme_names_the_ingest_url() -> None:
-    telemetry_dev.init(
-        api_key="[REDACTED:api-key]",
-        base_url="api.telemetry.dev",
-        log_level="silent",
-        disable_atexit=True,
-        metric_reader=InMemoryMetricReader(),
-    )
+    _init("api.telemetry.dev", metric_reader=InMemoryMetricReader())
     telemetry_dev.start_span("step").end()
     result = telemetry_dev.flush()
     assert "TELEMETRY_DEV_BASE_URL or base_url" in str(result.error)
@@ -778,14 +683,7 @@ def test_a_retry_wait_that_outlasts_the_timeout_ends_with_the_refusal(
     monkeypatch.setattr(export_module, "_sleep", overshoot)
     with otlp_capture_server() as ingest:
         ingest.status = 503
-        telemetry_dev.init(
-            api_key="[REDACTED:api-key]",
-            base_url=ingest.url,
-            log_level="silent",
-            disable_atexit=True,
-            timeout=0.5,
-            metric_reader=InMemoryMetricReader(),
-        )
+        _init(ingest.url, timeout=0.5, metric_reader=InMemoryMetricReader())
         telemetry_dev.start_span("step").end()
         result = telemetry_dev.flush()
         assert len(ingest.requests_for("/v1/traces")) == 1
@@ -798,14 +696,7 @@ def test_an_export_with_no_response_does_not_report_an_earlier_refusal_of_its_th
 
     with otlp_capture_server() as ingest:
         ingest.path_status["/v1/traces"] = 401
-        client = telemetry_dev.init(
-            api_key="[REDACTED:api-key]",
-            base_url=ingest.url,
-            log_level="silent",
-            disable_atexit=True,
-            timeout=0.5,
-            on_error=errors.append,
-        )
+        client = _init(ingest.url, timeout=0.5, on_error=errors.append)
         # A flush exports on the thread that calls it. The span exports run on one thread, and the
         # log export on another.
         with ThreadPoolExecutor(1) as span_thread:
@@ -823,10 +714,8 @@ def test_an_export_with_no_response_does_not_report_an_earlier_refusal_of_its_th
         telemetry_dev.shutdown()
 
     assert str(errors[0]) == "telemetry.dev trace ingest failed: 401"
-    # The generic message, or the timeout itself from the exporter versions that raise it. The
-    # timeout's message names the server's port, which can contain "401".
     assert len(errors) == 2
-    assert getattr(errors[1], "status", None) is None
+    assert str(errors[1]).startswith("telemetry.dev trace export failed (")
 
 
 def test_a_failure_during_a_slow_report_on_another_thread_is_quiet_and_does_not_wait() -> None:
@@ -860,12 +749,7 @@ def test_a_flush_reports_a_refused_signal_even_when_another_reaches_the_ingest_a
     with otlp_capture_server() as ingest:
         # A flush exports traces, then logs, then metrics.
         ingest.path_status["/v1/logs"] = 400
-        telemetry_dev.init(
-            api_key="[REDACTED:api-key]",
-            base_url=ingest.url,
-            log_level="silent",
-            disable_atexit=True,
-        )
+        _init(ingest.url)
         telemetry_dev.start_span("chat", type="generation", model="gpt-4o").end()
         telemetry_dev.log("refused")
         result = telemetry_dev.flush()
@@ -880,13 +764,7 @@ def test_a_flush_from_on_error_does_not_hide_the_refusal_of_the_flush_that_faile
 
     with otlp_capture_server() as ingest:
         ingest.path_status["/v1/traces"] = 400
-        telemetry_dev.init(
-            api_key="[REDACTED:api-key]",
-            base_url=ingest.url,
-            log_level="silent",
-            disable_atexit=True,
-            on_error=flush_on_error,
-        )
+        _init(ingest.url, on_error=flush_on_error)
         telemetry_dev.start_span("refused").end()
         # The log export, after the refused trace export, reaches the ingest.
         telemetry_dev.log("delivered")
@@ -931,14 +809,7 @@ def test_batches_over_the_ingest_limit_are_split_into_requests_that_fit_and_time
     with otlp_capture_server() as ingest:
         # Two requests take longer than one timeout, so a timeout over the whole export fails this.
         ingest.post_delay = 0.6
-        telemetry_dev.init(
-            api_key="td_live_test",
-            base_url=ingest.url,
-            log_level="error",
-            disable_atexit=True,
-            timeout=1.0,
-            on_error=errors.append,
-        )
+        _init(ingest.url, log_level="error", timeout=1.0, on_error=errors.append)
         # Two 9 MB spans: together they exceed the 16 MiB limit, each one fits.
         for name in ("first", "second"):
             telemetry_dev.start_span(name, attributes={"payload": "p" * 9_000_000}).end()
@@ -960,14 +831,7 @@ def test_a_record_over_the_ingest_limit_is_sent_with_its_longest_attribute_cut(
     errors: list[BaseException] = []
     attributes = {"first": "a" * 10_000_000, "other": "z" * 9_000_000, "keep": "kept"}
     with otlp_capture_server() as ingest:
-        telemetry_dev.init(
-            api_key="td_live_test",
-            base_url=ingest.url,
-            export_mode="immediate",
-            log_level="error",
-            disable_atexit=True,
-            on_error=errors.append,
-        )
+        _init(ingest.url, export_mode="immediate", log_level="error", on_error=errors.append)
         if kind == "span":
             telemetry_dev.start_span("oversized", attributes=attributes).end()
         else:
@@ -990,14 +854,7 @@ def test_a_record_over_the_ingest_limit_is_sent_with_its_longest_attribute_cut(
 def test_a_log_record_whose_message_is_over_the_ingest_limit_is_sent_with_its_message_cut() -> None:
     errors: list[BaseException] = []
     with otlp_capture_server() as ingest:
-        telemetry_dev.init(
-            api_key="td_live_test",
-            base_url=ingest.url,
-            export_mode="immediate",
-            log_level="error",
-            disable_atexit=True,
-            on_error=errors.append,
-        )
+        _init(ingest.url, export_mode="immediate", log_level="error", on_error=errors.append)
         telemetry_dev.log("b" * 17_000_000, attributes={"keep": "kept"})
         telemetry_dev.shutdown()
 
@@ -1019,7 +876,7 @@ def test_a_span_that_fits_once_its_multi_byte_text_is_cut_is_sent_not_dropped() 
     span = finished.get_finished_spans()[0]
 
     def with_payload(length: int) -> ReadableSpan:
-        return _span_with_attributes(span, {"payload": ["p" * length], "emoji": "\U0001f916" * 100})
+        return copy_span(span, {"payload": ["p" * length], "emoji": "\U0001f916" * 100})
 
     # The array cannot be cut. Cutting the emoji to the marker removes 386 bytes but only 186
     # UTF-16 units, so the count of units alone says the span still does not fit.
@@ -1097,13 +954,7 @@ def test_the_size_bound_of_a_record_is_at_least_its_encoded_size() -> None:
         span.set_status(trace.Status(trace.StatusCode.ERROR, "東" * rng.randrange(10)))
         span.end()
     logs = InMemoryLogRecordExporter()
-    client = telemetry_dev.init(
-        api_key="[REDACTED:api-key]",
-        log_level="silent",
-        disable_atexit=True,
-        log_exporter=logs,
-        export_mode="immediate",
-    )
+    client = _init(log_exporter=logs, export_mode="immediate")
     for _ in range(200):
         telemetry_dev.log(
             "東" * rng.randrange(10),
@@ -1121,14 +972,7 @@ def test_the_size_bound_of_a_record_is_at_least_its_encoded_size() -> None:
     telemetry_dev.shutdown()
     # The first client's shutdown stopped its exporter.
     resource_logs = InMemoryLogRecordExporter()
-    telemetry_dev.init(
-        api_key="td_live_test",
-        log_level="silent",
-        disable_atexit=True,
-        log_exporter=resource_logs,
-        export_mode="immediate",
-        service_name=robots,
-    )
+    _init(log_exporter=resource_logs, export_mode="immediate", service_name=robots)
     telemetry_dev.log("resource")
     telemetry_dev.shutdown()
 
@@ -1160,13 +1004,13 @@ def test_a_batch_that_surely_fits_is_sent_without_encoding_it_to_measure_it(
     for name in ("small", "large"):
         provider.get_tracer("test").start_span(name, attributes={"payload": "é" * 5_000_000}).end()
     small, large = finished.get_finished_spans()
-    small = _span_with_attributes(small, {"payload": "small"})
+    small = copy_span(small, {"payload": "small"})
     inner = FakeSpanExporter(SpanExportResult.SUCCESS)
     exporter = ReportingSpanExporter(inner, ExportFailures(None))
 
     assert exporter.export([small] * 64) is SpanExportResult.SUCCESS
     # 5 MB of ASCII text is 5 MB as a bound, so two such spans are sent without measuring.
-    ascii_span = _span_with_attributes(small, {"payload": "p" * 5_000_000})
+    ascii_span = copy_span(small, {"payload": "p" * 5_000_000})
     assert exporter.export([ascii_span, ascii_span]) is SpanExportResult.SUCCESS
     assert measured == []
     # A bound over the limit measures the batch: 10 MB of "é" is 20 MB as a bound.
@@ -1185,13 +1029,7 @@ def test_a_split_batch_stops_at_its_first_failed_request(kind: str) -> None:
     errors: list[BaseException] = []
     with otlp_capture_server() as ingest:
         ingest.status = 400
-        telemetry_dev.init(
-            api_key="[REDACTED:api-key]",
-            base_url=ingest.url,
-            log_level="silent",
-            disable_atexit=True,
-            on_error=errors.append,
-        )
+        _init(ingest.url, on_error=errors.append)
         # Two 9 MB records: together they exceed the 16 MiB limit, so the batch splits in two.
         for name in ("first", "second"):
             if kind == "span":
@@ -1212,14 +1050,7 @@ def test_a_batch_whose_only_record_is_dropped_does_not_end_a_failure_series(kind
     errors: list[BaseException] = []
     with otlp_capture_server() as ingest:
         ingest.status = 400
-        telemetry_dev.init(
-            api_key="[REDACTED:api-key]",
-            base_url=ingest.url,
-            export_mode="immediate",
-            log_level="silent",
-            disable_atexit=True,
-            on_error=errors.append,
-        )
+        _init(ingest.url, export_mode="immediate", on_error=errors.append)
 
         def record(name: str, attributes: dict[str, Any] | None = None) -> None:
             if kind == "span":
@@ -1242,14 +1073,7 @@ def test_a_batch_whose_only_record_is_dropped_does_not_end_a_failure_series(kind
     # The processors ignore an export's result, so check that the drop alone does not fail.
     spans = InMemorySpanExporter()
     logs = InMemoryLogRecordExporter()
-    telemetry_dev.init(
-        api_key="td_live_test",
-        export_mode="immediate",
-        log_level="silent",
-        disable_atexit=True,
-        span_exporter=spans,
-        log_exporter=logs,
-    )
+    _init(export_mode="immediate", span_exporter=spans, log_exporter=logs)
     record("dropped", {"payload": ["p" * 17_000_000]})
     telemetry_dev.shutdown()
     assert len(spans.get_finished_spans() if kind == "span" else logs.get_finished_logs()) == 1
@@ -1399,26 +1223,14 @@ def test_a_forked_child_starts_with_an_empty_export_queue() -> None:
     tracer = provider.get_tracer("test")
     # The parent's queue is full by size when it forks.
     tracer.start_span("parent", attributes={"input": "i" * 1_000}).end()
-    pid = os.fork()
-    if pid == 0:
-        code = 1
-        try:
-            # The child's batch processor drops the parent's queue, so the queue has room again.
-            tracer.start_span("child", attributes={"input": "i" * 1_000}).end()
-            processor.force_flush()
-            names = [span.name for span in exporter.get_finished_spans()]
-            code = 0 if names == ["child"] and errors == [] else 2
-        finally:
-            # The child must not return into pytest.
-            os._exit(code)
-    deadline = time.monotonic() + 10
-    while (waited := os.waitpid(pid, os.WNOHANG)) == (0, 0):
-        if time.monotonic() > deadline:
-            os.kill(pid, signal.SIGKILL)
-            os.waitpid(pid, 0)
-            pytest.fail("The forked process did not end in 10 s")
-        time.sleep(0.01)
-    assert os.waitstatus_to_exitcode(waited[1]) == 0
+
+    def child() -> str:
+        # The child's batch processor drops the parent's queue, so the queue has room again.
+        tracer.start_span("child", attributes={"input": "i" * 1_000}).end()
+        processor.force_flush()
+        return f"{[span.name for span in exporter.get_finished_spans()]} {errors}"
+
+    assert in_fork(child) == "['child'] []"
     provider.shutdown()
 
 
@@ -1428,10 +1240,8 @@ def test_batched_logs_past_the_queue_bound_are_dropped_and_reported(
     monkeypatch.setattr("telemetry_dev._client.DEFAULT_MAX_QUEUE_BYTES", 2_500)
     errors: list[BaseException] = []
     logs = InMemoryLogRecordExporter()
-    telemetry_dev.init(
-        api_key="td_live_test",
+    _init(
         log_level="error",
-        disable_atexit=True,
         span_exporter=InMemorySpanExporter(),
         log_exporter=logs,
         on_error=errors.append,
@@ -1476,14 +1286,7 @@ def test_an_on_error_that_flushes_during_an_export_does_not_hang_and_flushes_aft
             ingest.path_status["/v1/metrics"] = 400
         else:
             ingest.status = 400
-        telemetry_dev.init(
-            api_key="td_live_test",
-            base_url=ingest.url,
-            log_level="silent",
-            disable_atexit=True,
-            timeout=1.0,
-            on_error=on_error,
-        )
+        _init(ingest.url, timeout=1.0, on_error=on_error)
         if kind == "log":
             telemetry_dev.log("failed export")
         # A chat span records metrics, which only a flush sends before the 60 s interval.
@@ -1528,14 +1331,7 @@ def test_an_on_error_that_shuts_down_during_an_export_ends_the_client_without_ha
         ingest.path_status[
             {"span": "/v1/traces", "log": "/v1/logs", "metric": "/v1/metrics"}[kind]
         ] = 400
-        client = telemetry_dev.init(
-            api_key="td_live_test",
-            base_url=ingest.url,
-            log_level="silent",
-            disable_atexit=True,
-            timeout=1.0,
-            on_error=on_error,
-        )
+        client = _init(ingest.url, timeout=1.0, on_error=on_error)
         telemetry_dev.log("queued log")
         # A chat span records metrics, which only a flush or the shutdown sends before the 60 s
         # interval.
@@ -1621,14 +1417,7 @@ def test_a_shutdown_from_on_error_runs_at_exit_when_its_thread_cannot_start(
 
     with otlp_capture_server() as ingest:
         ingest.path_status["/v1/traces"] = 400
-        telemetry_dev.init(
-            api_key="td_test",
-            base_url=ingest.url,
-            log_level="silent",
-            disable_atexit=True,
-            timeout=1.0,
-            on_error=on_error,
-        )
+        _init(ingest.url, timeout=1.0, on_error=on_error)
         monkeypatch.setattr(threading.Thread, "start", start_or_fail)
         monkeypatch.setattr(atexit, "register", at_exit.append)
         telemetry_dev.start_span("chat", type="generation", model="m", provider="p").end()
@@ -1674,33 +1463,17 @@ def test_a_forked_process_runs_the_work_that_its_parent_has_pending(hooks: bool)
     with exporting():
         assert after_export(key, lambda: release.wait(10))
     ran = threading.Event()
-    pid = os.fork() if hooks else _fork_without_hooks()
-    if pid == 0:
-        code = 1
-        try:
-            # The child has the key of the parent, but not its thread.
-            with exporting():
-                after_export(key, ran.set)
-            code = 0 if ran.wait(5) else 2
-        finally:
-            # The child must not return into pytest.
-            os._exit(code)
-    release.set()
-    # A fork hook that deadlocks the child fails the test instead of hanging the suite.
-    deadline = time.monotonic() + 10
-    while (waited := os.waitpid(pid, os.WNOHANG)) == (0, 0):
-        if time.monotonic() > deadline:
-            os.kill(pid, signal.SIGKILL)
-            os.waitpid(pid, 0)
-            pytest.fail("The forked process did not end in 10 s")
-        time.sleep(0.01)
-    assert os.waitstatus_to_exitcode(waited[1]) == 0
 
+    def child() -> str:
+        # The child has the key of the parent, but not its thread.
+        with exporting():
+            after_export(key, ran.set)
+        return str(ran.wait(5))
 
-def _fork_without_hooks() -> int:
-    """fork() of the C library, as C code that forks calls it: no os.register_at_fork hook runs.
-    PyDLL keeps the GIL across the call, so the child has it."""
-    return ctypes.PyDLL(None).fork()
+    try:
+        assert in_fork(child, os.fork if hooks else fork_without_hooks) == "True"
+    finally:
+        release.set()
 
 
 _SDK_LOCKS = (
@@ -1785,30 +1558,18 @@ def test_a_forked_child_does_not_wait_for_a_lock_that_a_thread_of_the_parent_hel
 
     holder = threading.Thread(target=hold, daemon=True)
     holder.start()
+
+    def child() -> str:
+        # The child has the lock as the holder left it, but not the holder.
+        take()
+        return "taken"
+
     try:
         assert held.wait(10)
-        pid = os.fork() if hooks else _fork_without_hooks()
-        if pid == 0:
-            code = 1
-            try:
-                # The child has the lock as the holder left it, but not the holder.
-                take()
-                code = 0
-            finally:
-                # The child must not return into pytest.
-                os._exit(code)
+        assert in_fork(child, os.fork if hooks else fork_without_hooks) == "taken"
     finally:
         release.set()
     holder.join(10)
-    # A child that waits for the lock fails the test instead of hanging the suite.
-    deadline = time.monotonic() + 10
-    while (waited := os.waitpid(pid, os.WNOHANG)) == (0, 0):
-        if time.monotonic() > deadline:
-            os.kill(pid, signal.SIGKILL)
-            os.waitpid(pid, 0)
-            pytest.fail("The forked process did not end in 10 s")
-        time.sleep(0.01)
-    assert os.waitstatus_to_exitcode(waited[1]) == 0
 
 
 @pytest.mark.parametrize(
@@ -1858,14 +1619,8 @@ def test_an_on_error_that_flushes_or_shuts_down_a_tracer_provider_during_an_expo
         if owner == "global":
             monkeypatch.setattr(trace, "_TRACER_PROVIDER", None)
             monkeypatch.setattr(trace, "_TRACER_PROVIDER_SET_ONCE", Once())
-            stamping = telemetry_dev.init(
-                api_key="td_test",
-                base_url=ingest.url,
-                register_global=True,
-                log_level="silent",
-                disable_atexit=True,
-                timeout=1.0,
-                on_error=on_error,
+            stamping = _init(
+                ingest.url, register_global=True, timeout=1.0, on_error=on_error
             ).processor
         else:
             byo_provider.add_span_processor(

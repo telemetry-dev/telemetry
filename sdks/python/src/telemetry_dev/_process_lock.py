@@ -16,9 +16,10 @@ class ProcessLock(Generic[_L]):
     copy, but a fork that runs no hooks, as uWSGI forks its workers by default, does not run it.
     The child has a new process ID in either case, so it makes its own lock.
 
-    The first use in a process drops the locks of other processes. Unlike the prompt cache, no
-    fork hook clears them, so a process forked before that first use in its parent, which then
-    gets the ID of an ended process whose lock the copy still holds, uses that lock.
+    The first use in a process drops the locks of other processes. Only the prompt cache clears
+    them in a fork hook, so with another lock, a process forked before that first use in its
+    parent, which then gets the ID of an ended process whose lock the copy still holds, uses that
+    lock.
 
     Use ``with lock():``, so that the release is on the lock that the acquire took, also when a
     fork in the block, as in a signal handler, changes the process ID in between.
@@ -39,3 +40,6 @@ class ProcessLock(Generic[_L]):
             # setdefault, so that threads that get here at the same time share one lock.
             lock = self._locks.setdefault(pid, self._factory())
         return lock
+
+    def clear(self) -> None:
+        self._locks.clear()

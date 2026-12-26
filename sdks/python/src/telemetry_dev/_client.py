@@ -178,7 +178,6 @@ class Client:
             str(uuid.uuid4()) if enabled and session_mode == "process" else None
         )
         self._shutdown = False
-        self._atexit_registered = False
         self.disabled_reason: DisabledReason | None = None if enabled else "disabled"
 
         self.processor: StampingSpanProcessor | None = None
@@ -262,7 +261,6 @@ class Client:
                     session=session,
                 ),
                 failures,
-                on_error,
                 capture=capture,
                 probe=capture_probe(capture, session, endpoint, headers, timeout, "resourceSpans"),
             )
@@ -297,7 +295,6 @@ class Client:
                     session=session,
                 ),
                 failures,
-                on_error,
                 capture=capture,
                 probe=capture_probe(capture, session, endpoint, headers, timeout, "resourceLogs"),
             )
@@ -325,7 +322,6 @@ class Client:
 
         if not disable_atexit:
             atexit.register(self.shutdown)
-            self._atexit_registered = True
 
     def report(self, message: str, exc: BaseException) -> None:
         report_error(self.on_error, message, exc)
@@ -407,11 +403,10 @@ class Client:
                 # The reason first: flush() reads both without the lock.
                 _shut_down_reason = self.disabled_reason or "shut_down"
                 _client = None
-        if self._atexit_registered:
-            try:
-                atexit.unregister(self.shutdown)
-            except BaseException:
-                pass
+        try:
+            atexit.unregister(self.shutdown)
+        except BaseException:
+            pass
         if not after_export(
             (self, "shutdown"), lambda: self._shut_down_providers(timeout_s), shutdown=True
         ):

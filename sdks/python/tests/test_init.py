@@ -99,40 +99,29 @@ def test_enabled_false_kill_switch_beats_exporter_seams(make: MakeClient) -> Non
     assert env.log_exporter.get_finished_logs() == ()
 
 
-@pytest.mark.parametrize("max_attribute_length", [-1, 1.5, float("nan"), float("inf"), True])
-def test_invalid_max_attribute_length_fails_open_through_on_error(
-    max_attribute_length: Any,
-) -> None:
+@pytest.mark.parametrize(
+    ("option", "value"),
+    [
+        *(("max_attribute_length", value) for value in (-1, 1.5, float("nan"), float("inf"), True)),
+        *(("max_stream_bytes", value) for value in (-1, 2.5, float("nan"), True, "64")),
+    ],
+)
+def test_an_invalid_limit_fails_open_through_on_error(option: str, value: Any) -> None:
     errors: list[BaseException] = []
+    options: dict[str, Any] = {option: value}
 
     client = telemetry_dev.init(
-        api_key="[REDACTED:api-key]",
-        max_attribute_length=max_attribute_length,
+        api_key="td_live_test",
         on_error=errors.append,
         log_level="silent",
         disable_atexit=True,
-    )
-
-    assert client.enabled is False
-    assert isinstance(errors[0], ValueError)
-
-
-@pytest.mark.parametrize("max_stream_bytes", [-1, 2.5, float("nan"), True, "64"])
-def test_invalid_max_stream_bytes_fails_open_through_on_error(max_stream_bytes: Any) -> None:
-    errors: list[BaseException] = []
-
-    client = telemetry_dev.init(
-        api_key="[REDACTED:api-key]",
-        max_stream_bytes=max_stream_bytes,
-        on_error=errors.append,
-        log_level="silent",
-        disable_atexit=True,
+        **options,
     )
 
     assert client.enabled is False
     assert len(errors) == 1
     assert isinstance(errors[0], ValueError)
-    assert "max_stream_bytes" in str(errors[0])
+    assert option in str(errors[0])
 
 
 def test_none_max_stream_bytes_selects_the_default(

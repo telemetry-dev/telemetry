@@ -1135,10 +1135,10 @@ def _under_mark(score: ExperimentScore) -> str:
 
     def rounded(number: float, digits: int) -> float:
         # float() first: a whole number from the JSON is an int, which JavaScript holds as a float.
-        return _js_fixed(float(number) * 100 if rate else float(number), digits)
+        return float(_js_fixed(float(number) * 100 if rate else float(number), digits))
 
     def text(number: float) -> str:
-        return _js_string(number) + ("%" if rate else "")
+        return json_dumps(number) + ("%" if rate else "")
 
     mark = None if score.min_score is None else rounded(score.min_score, 10)
     mark_text = "no score" if mark is None else text(mark)
@@ -1150,29 +1150,11 @@ def _under_mark(score: ExperimentScore) -> str:
     return f"{score.name} is {text(rounded(score.value, digits))}, under the pass mark {mark_text}"
 
 
-def _js_fixed(number: float, digits: int) -> float:
-    # +number.toFixed(digits) of JavaScript: the exact value with a half rounded away from zero.
+def _js_fixed(number: float, digits: int) -> Decimal:
+    # number.toFixed(digits) of JavaScript: the exact value with a half rounded away from zero.
     # The precision holds the 309 whole digits of the largest float and the decimals.
     step = Decimal(1).scaleb(-digits)
-    return float(Decimal(number).quantize(step, ROUND_HALF_UP, DecimalContext(prec=400)))
-
-
-def _js_string(number: float) -> str:
-    """String(number) of JavaScript: the digits of repr(), with an exponent under 1e-6 and from
-    1e21 only, and no ".0" or "-0"."""
-    _, digit_tuple, exponent = Decimal(repr(abs(number))).normalize().as_tuple()
-    digits = "".join(map(str, digit_tuple))
-    point = len(digits) + int(exponent)
-    if len(digits) <= point <= 21:
-        text = digits + "0" * (point - len(digits))
-    elif 0 < point <= 21:
-        text = f"{digits[:point]}.{digits[point:]}"
-    elif -6 < point <= 0:
-        text = f"0.{'0' * -point}{digits}"
-    else:
-        mantissa = digits if len(digits) == 1 else f"{digits[0]}.{digits[1:]}"
-        text = f"{mantissa}e{'+' if point > 0 else '-'}{abs(point - 1)}"
-    return f"{'-' if number < 0 else ''}{text}"
+    return Decimal(number).quantize(step, ROUND_HALF_UP, DecimalContext(prec=400))
 
 
 def _describe(result: ExperimentResult, runs_per_item: int) -> str:
@@ -1200,9 +1182,7 @@ def _format(kind: str | None, value: float | None) -> str:
         return "no score"
     if kind in _RATE_KINDS:
         return f"{_js_round(value * 100)}%"
-    # toFixed(1) of JavaScript: the exact value, its sign apart, with a half rounded up.
-    tenths = math.floor(Decimal(abs(value)) * 10 + Decimal("0.5"))
-    return f"{'-' if value < 0 else ''}{tenths // 10}.{tenths % 10}"
+    return str(_js_fixed(value, 1))
 
 
 def _js_round(value: float) -> int:
@@ -1295,9 +1275,9 @@ def _parse_result(body: object) -> ExperimentResult:
         or not isinstance(fields.get("status"), str)
         or not isinstance(fields.get("url"), str)
         or check_status not in (None, "passed", "failed")
-        or not _is_number(fields.get("itemsTotal"))
-        or not _is_number(fields.get("itemsDone"))
-        or not _is_number(items_failed)
+        or not is_finite(fields.get("itemsTotal"))
+        or not is_finite(fields.get("itemsDone"))
+        or not is_finite(items_failed)
         or not (error is None or isinstance(error, str))
         or scores is None
         or any(score is None for score in scores)
@@ -1330,9 +1310,9 @@ def _parse_score(raw: object) -> ExperimentScore | None:
     if (
         not isinstance(name, str)
         or not (kind is None or isinstance(kind, str))
-        or not _is_number(pass_count)
-        or not _is_number(fail_count)
-        or not all(value is None or _is_number(value) for value in nullable)
+        or not is_finite(pass_count)
+        or not is_finite(fail_count)
+        or not all(value is None or is_finite(value) for value in nullable)
         or not (passed is None or isinstance(passed, bool))
     ):
         return None
@@ -1349,7 +1329,3 @@ def _parse_score(raw: object) -> ExperimentScore | None:
         passed=passed,
         items_failed=None if items_failed is None else int(cast("float", items_failed)),
     )
-
-
-def _is_number(value: object) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool)

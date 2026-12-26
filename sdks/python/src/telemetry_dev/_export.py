@@ -86,21 +86,17 @@ def _fit_values(
             return None
 
 
-def _span_with_attributes(span: ReadableSpan, attributes: Mapping[str, Any]) -> ReadableSpan:
-    return copy_span(span, attributes)
-
-
 def _fit_span(span: ReadableSpan) -> ReadableSpan | None:
     fitted = _fit_values(
         span.attributes or {},
-        lambda attributes, _: encode_spans([_span_with_attributes(span, attributes)]).ByteSize(),
+        lambda attributes, _: encode_spans([copy_span(span, attributes)]).ByteSize(),
     )
-    return None if fitted is None else _span_with_attributes(span, fitted[0])
+    return None if fitted is None else copy_span(span, fitted[0])
 
 
 def _log_with_values(item: Any, attributes: Mapping[str, Any], body: Any) -> Any:
-    # Copies keep the caller's record intact. The record type differs across OpenTelemetry
-    # releases (LogData, then a frozen ReadableLogRecord), and both hold log_record.
+    # Copies keep the caller's record intact. ReadableLogRecord is frozen, thus
+    # object.__setattr__ sets the log_record of its copy.
     log_record = copy.copy(item.log_record)
     # A BoundedAttributes, as OpenTelemetry's records hold, keeps the count of attributes that
     # the record dropped at its limits, which is read only from one.
@@ -119,15 +115,6 @@ def _log_without_content(item: Any) -> Any:
     return item if attributes is None else _log_with_values(item, attributes, item.log_record.body)
 
 
-def _record_resource(item: Any) -> Any:
-    """The resource of a span or log record. A log record of OpenTelemetry before the frozen
-    ReadableLogRecord holds it in log_record."""
-    resource = getattr(item, "resource", None)
-    if resource is None:
-        resource = getattr(getattr(item, "log_record", None), "resource", None)
-    return resource
-
-
 def _follow_capture(
     records: list[Any],
     capture: CapturePolicy | None,
@@ -139,7 +126,7 @@ def _follow_capture(
     count as the export's."""
     if capture is None or probe is None or not records:
         return records
-    if capture.allows(lambda: probe(_record_resource(records[0]))):
+    if capture.allows(lambda: probe(records[0].resource)):
         return records
     return [without_content(record) for record in records]
 
@@ -633,13 +620,8 @@ def otlp_session(capture: CapturePolicy | None = None) -> requests.Session:
     thread. With ``capture``, each response updates the project's capture answer, unless a
     response to a request sent later already did."""
     session = _OtlpSession()
-    session.hooks["response"].append(_keep_refused)
     session.capture = capture
     return session
-
-
-def _keep_refused(response: requests.Response, *args: Any, **kwargs: Any) -> None:
-    _export_state.refused = None if response.ok else response
 
 
 def export_failure(label: str, exc: BaseException) -> BaseException:
@@ -831,7 +813,7 @@ class ExportFailures:
     """
 
     def __init__(self, on_error: Callable[[BaseException], None] | None) -> None:
-        self._on_error = on_error
+        self.on_error = on_error
         self._lock = ProcessLock(threading.Lock)
         self._reported = False
         self._rejected: IngestError | None = None
@@ -864,7 +846,7 @@ class ExportFailures:
         # A failure built from the response, or from no response, was never raised: its
         # traceback would add only its type. A raised exception keeps its traceback.
         report_error(
-            self._on_error,
+            self.on_error,
             _failure_line(message, exc),
             exc,
             traceback_shown=exc.__traceback__ is not None,
@@ -911,13 +893,11 @@ class ReportingSpanExporter(SpanExporter):
         self,
         inner: SpanExporter,
         failures: ExportFailures,
-        on_error: Callable[[BaseException], None] | None = None,
         capture: CapturePolicy | None = None,
         probe: Callable[[Any], None] | None = None,
     ) -> None:
         self._inner = inner
         self._failures = failures
-        self._on_error = on_error
         self._capture = capture
         self._probe = probe
 
@@ -937,7 +917,7 @@ class ReportingSpanExporter(SpanExporter):
                     send=self._inner.export,
                     failure=SpanExportResult.FAILURE,
                     label="span",
-                    on_error=self._on_error,
+                    on_error=self._failures.on_error,
                 )
             except BaseException as exc:
                 self._failures.report("span export failed", export_failure("span", exc))
@@ -1006,13 +986,11 @@ class ReportingLogExporter(LogRecordExporter):
         self,
         inner: LogRecordExporter,
         failures: ExportFailures,
-        on_error: Callable[[BaseException], None] | None = None,
         capture: CapturePolicy | None = None,
         probe: Callable[[Any], None] | None = None,
     ) -> None:
         self._inner = inner
         self._failures = failures
-        self._on_error = on_error
         self._capture = capture
         self._probe = probe
 
@@ -1032,7 +1010,7 @@ class ReportingLogExporter(LogRecordExporter):
                     send=self._inner.export,
                     failure=LogRecordExportResult.FAILURE,
                     label="log",
-                    on_error=self._on_error,
+                    on_error=self._failures.on_error,
                 )
             except BaseException as exc:
                 self._failures.report("log export failed", export_failure("log", exc))

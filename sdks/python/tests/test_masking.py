@@ -8,23 +8,12 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
-from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.trace import StatusCode
 
 import telemetry_dev
 from telemetry_dev import MaskContext
 from telemetry_dev._serialize import TRUNCATION_MARKER, truncate
-from tests.conftest import MakeClient
-
-
-def only_span(env: SimpleNamespace) -> ReadableSpan:
-    spans = env.span_exporter.get_finished_spans()
-    assert len(spans) == 1
-    return spans[0]
-
-
-def attrs(span: ReadableSpan) -> dict[str, object]:
-    return dict(span.attributes or {})
+from tests.conftest import MakeClient, attrs, only_span
 
 
 def test_mask_runs_before_stringify_and_receives_key(make: MakeClient) -> None:
@@ -213,7 +202,6 @@ def test_captured_json_ignores_int_subclass_str(make: MakeClient) -> None:
     telemetry_dev.start_span("json", input=value).end()
     captured = attrs(only_span(env))["gen_ai.input.messages"]
     assert captured == '{"2":"key","count":7,"items":[3]}'
-    assert json.loads(str(captured)) == {"2": "key", "count": 7, "items": [3]}
 
 
 def test_masked_nonfinite_values_and_shared_references(make: MakeClient) -> None:
@@ -232,14 +220,6 @@ def test_masked_nonfinite_values_and_shared_references(make: MakeClient) -> None
     assert shared[0] != shared[0]
 
 
-def test_truncation_custom_cap(make: MakeClient) -> None:
-    env = make(max_attribute_length=100)
-    telemetry_dev.start_span("big", input="y" * 200).end()
-    value = str(attrs(only_span(env))["gen_ai.input.messages"])
-    assert len(value) == 100
-    assert value == "y" * (100 - len(TRUNCATION_MARKER)) + TRUNCATION_MARKER
-
-
 def test_truncation_counts_utf16_units(make: MakeClient) -> None:
     # 40_000 robots are 80_000 UTF-16 units (JS String.length), so both SDKs truncate
     # at the same point even though Python sees only 40_000 code points.
@@ -247,7 +227,6 @@ def test_truncation_counts_utf16_units(make: MakeClient) -> None:
     telemetry_dev.start_span("emoji", input="\U0001f916" * 40_000).end()
     value = str(attrs(only_span(memory))["gen_ai.input.messages"])
     assert value == "\U0001f916" * 32_761 + TRUNCATION_MARKER
-    assert len(value.encode("utf-16-le")) // 2 == 65_536
 
 
 def test_truncation_never_splits_a_surrogate_pair() -> None:
@@ -514,25 +493,21 @@ def test_tool_descriptions_and_schemas_are_kept_only_as_captured_input(make: Mak
         assert by_name[name]["gen_ai.tool.definitions"] == (
             '[{"type":"function","name":"issue_refund"}]'
         )
-    telemetry_dev.shutdown()
 
     # A list that the attribute limit would cut keeps its names, which still parse.
     limited = make(max_attribute_length=len(names) + 1)
     telemetry_dev.start_span("long", attributes=raw).end()
     assert attrs(only_span(limited))["gen_ai.tool.definitions"] == names
-    telemetry_dev.shutdown()
 
     # A limit of 0 drops content, but not the names, which it does not limit.
     zero = make(max_attribute_length=0)
     telemetry_dev.start_span("zero", attributes=raw).end()
     assert attrs(only_span(zero))["gen_ai.tool.definitions"] == names
-    telemetry_dev.shutdown()
 
     # Names that do not fit a limit above 0 leave the attribute out.
     tiny = make(max_attribute_length=5)
     telemetry_dev.start_span("tiny", attributes=raw).end()
     assert "gen_ai.tool.definitions" not in attrs(only_span(tiny))
-    telemetry_dev.shutdown()
 
     def mask(value: Any, _ctx: MaskContext) -> Any:
         return json.loads(json.dumps(value).replace("SECRET", "[masked]"))

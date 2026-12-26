@@ -10,9 +10,9 @@ import pytest
 from opentelemetry.proto.collector.metrics.v1.metrics_service_pb2 import (
     ExportMetricsServiceRequest,
 )
+from opentelemetry.proto.metrics.v1.metrics_pb2 import AGGREGATION_TEMPORALITY_DELTA
 from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter
 from opentelemetry.sdk.metrics.export import (
-    AggregationTemporality,
     Histogram,
     HistogramDataPoint,
     Metric,
@@ -95,7 +95,6 @@ def test_generation_records_duration_and_tokens(memory: SimpleNamespace) -> None
 
     duration = metrics["gen_ai.client.operation.duration"]
     assert duration.unit == "s"
-    assert duration.data.aggregation_temporality == AggregationTemporality.DELTA  # type: ignore[union-attr]
     (duration_point,) = histogram_points(duration)
     assert duration_point.explicit_bounds == DURATION_BUCKETS
     assert dict(duration_point.attributes or {}) == {
@@ -107,7 +106,6 @@ def test_generation_records_duration_and_tokens(memory: SimpleNamespace) -> None
 
     tokens = metrics["gen_ai.client.token.usage"]
     assert tokens.unit == "{token}"
-    assert tokens.data.aggregation_temporality == AggregationTemporality.DELTA  # type: ignore[union-attr]
     points = {
         dict(point.attributes or {})["gen_ai.token.type"]: point
         for point in histogram_points(tokens)
@@ -130,7 +128,6 @@ def test_streaming_first_chunk_seconds(memory: SimpleNamespace) -> None:
     metric = collect_metrics(memory)["gen_ai.client.operation.time_to_first_chunk"]
     assert metric.unit == "s"
     assert isinstance(metric.data, Histogram)
-    assert metric.data.aggregation_temporality == AggregationTemporality.DELTA
     points = histogram_points(metric)
     assert len(points) == 2
     streamed = next(
@@ -261,14 +258,20 @@ def test_builtin_exporter_merges_exact_output_chunk_histogram(
         (request,) = server.requests_for("/v1/metrics")
         decoded = ExportMetricsServiceRequest()
         decoded.ParseFromString(request.decompressed())
-        matching = [
+        exported = [
             (scope_metrics.scope, metric)
             for resource_metrics in decoded.resource_metrics
             for scope_metrics in resource_metrics.scope_metrics
             for metric in scope_metrics.metrics
+        ]
+        assert {metric.histogram.aggregation_temporality for _, metric in exported} == {
+            AGGREGATION_TEMPORALITY_DELTA
+        }
+        [(scope, metric)] = [
+            (scope, metric)
+            for scope, metric in exported
             if metric.name == "gen_ai.client.operation.time_per_output_chunk"
         ]
-        [(scope, metric)] = matching
         assert scope.name == "telemetry_dev"
         assert len(metric.histogram.data_points) == 1
         point = metric.histogram.data_points[0]

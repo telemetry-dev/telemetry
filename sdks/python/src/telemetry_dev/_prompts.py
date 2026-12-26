@@ -31,6 +31,7 @@ from ._api import NoRedirect, api_error, auth_headers, resolve_api, retry_after
 from ._client import Client, get_client
 from ._config import report_error
 from ._context import propagated_attributes
+from ._process_lock import ProcessLock
 from ._semconv import (
     ATTR_PROMPT_LABEL,
     ATTR_PROMPT_NAME,
@@ -622,29 +623,12 @@ class _Entry:
 
 
 _cache: OrderedDict[tuple[str, str, str, str], _Entry] = OrderedDict()
-# The cache lock of each process, by process ID. A forked process gets a copy of the lock of its
-# parent, and when a thread of the parent held it, no thread in the child can release the copy. A
-# fork that runs no hooks, as a fork in C code, does not reset it, but the child has a new ID.
-_cache_locks: dict[int, threading.RLock] = {}
+# Reentrant, so that a fork in a thread that holds the lock, for example in a signal handler, does
+# not wait for itself in _lock_for_fork.
+_cache_lock = ProcessLock(threading.RLock)
 # Whether _lock_for_fork got the lock in this thread. os.fork() runs the after hooks also when a
 # before hook raises, for example in a signal handler.
 _forking = threading.local()
-
-
-def _cache_lock() -> threading.RLock:
-    """Reentrant, so that a fork in a thread that holds the lock, for example in a signal handler,
-    does not wait for itself in _lock_for_fork."""
-    pid = os.getpid()
-    lock = _cache_locks.get(pid)
-    if lock is None:
-        # The first call in this process. The locks of other processes are of no use here.
-        # list() copies the keys at once: other threads can change the dict.
-        for other in list(_cache_locks):
-            if other != pid:
-                _cache_locks.pop(other, None)
-        # setdefault, so that threads that get here at the same time share one lock.
-        lock = _cache_locks.setdefault(pid, threading.RLock())
-    return lock
 
 
 def _lock_for_fork() -> None:
@@ -660,9 +644,9 @@ def _unlock_after_fork() -> None:
 
 def _reset_in_child() -> None:
     """Drop the locks and the fetches of the parent: the child has none of its threads. The locks
-    go too, because the child can get the ID of an ended process whose lock _cache_locks keeps."""
+    go too, because the child can get the ID of an ended process whose lock _cache_lock keeps."""
     _forking.locked = False
-    _cache_locks.clear()
+    _cache_lock.clear()
     for entry in _cache.values():
         entry.pending = None
 

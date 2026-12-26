@@ -72,15 +72,18 @@ def answer(item: ExperimentItem) -> str:
     return f"answer to {item.input['question']}"
 
 
-def experiment(api: FakeApi, **options: Any) -> ExperimentResult:
-    arguments: dict[str, Any] = {
+def options_for(api: FakeApi, **options: Any) -> dict[str, Any]:
+    return {
         "api_key": "td_live_test",
         "base_url": api.url,
         "dataset": "support-golden",
         "task": answer,
+        **options,
     }
-    arguments.update(options)
-    return run_experiment(**arguments)
+
+
+def experiment(api: FakeApi, **options: Any) -> ExperimentResult:
+    return run_experiment(**options_for(api, **options))
 
 
 def answer_with(status: int, body: object, headers: dict[str, str] | None = None) -> Reply:
@@ -306,14 +309,23 @@ def run_both(api: FakeApi, asynchronous: bool, **options: Any) -> ExperimentResu
     """``experiment`` through run_experiment or run_experiment_async."""
     if not asynchronous:
         return experiment(api, **options)
-    arguments: dict[str, Any] = {
-        "api_key": "td_live_test",
-        "base_url": api.url,
-        "dataset": "support-golden",
-        "task": answer,
-    }
-    arguments.update(options)
-    return asyncio.run(run_experiment_async(**arguments))
+    return asyncio.run(run_experiment_async(**options_for(api, **options)))
+
+
+async def cancel_when(api: FakeApi, ready: threading.Event) -> None:
+    """Cancel a run after ``ready``, while the task of item 2 waits."""
+
+    async def task(item: ExperimentItem) -> str:
+        if item.number == 2:
+            await asyncio.sleep(30)
+        return "ok"
+
+    running = asyncio.create_task(
+        run_experiment_async(**options_for(api, task=task, concurrency=2))
+    )
+    assert await asyncio.to_thread(ready.wait, 10)
+    running.cancel()
+    await running
 
 
 def unknown_item(request: ApiRequest) -> Reply | None:
@@ -488,32 +500,13 @@ def test_a_cancelled_async_run_posts_the_runs_that_finished_and_stays_cancelled(
                 return answer_with(422, {"error": {"code": "invalid_cursor", "message": "gone"}})
         return None
 
-    async def task(item: ExperimentItem) -> str:
-        if item.number == 2:
-            await asyncio.sleep(30)
-        return "ok"
-
-    async def run(api: FakeApi) -> None:
-        running = asyncio.create_task(
-            run_experiment_async(
-                api_key="td_live_test",
-                base_url=api.url,
-                dataset="support-golden",
-                task=task,
-                concurrency=2,
-            )
-        )
-        # The worker of item 1 asks for the second page only after its result is in the batch,
-        # and records the refusal of that page before the cancel.
-        assert await asyncio.to_thread((stopped if page_fails else second_page).wait, 10)
-        running.cancel()
-        await running
-
     items = [dataset_item(n) for n in range(1, 6)]
     with fake_api(items=items, page_size=2, override=page) as api:
         # The cancel reaches the caller, also after an error of the run.
         with pytest.raises(asyncio.CancelledError):
-            asyncio.run(run(api))
+            # The worker of item 1 asks for the second page only after its result is in the batch,
+            # and records the refusal of that page before the cancel.
+            asyncio.run(cancel_when(api, stopped if page_fails else second_page))
 
     posted = [run["itemId"] for items in api.posts() for run in items]
     # Without a failed page, the worker of item 1 may run more items before the cancel.
@@ -553,29 +546,11 @@ def test_a_result_that_is_being_added_when_the_run_is_cancelled_is_still_posted(
             completed.set()
         return None
 
-    # The worker of item 2 ends at once on the cancel, while the result of item 1 is being added.
-    async def task(item: ExperimentItem) -> str:
-        if item.number == 2:
-            await asyncio.sleep(30)
-        return "ok"
-
-    async def run(api: FakeApi) -> None:
-        running = asyncio.create_task(
-            run_experiment_async(
-                api_key="td_live_test",
-                base_url=api.url,
-                dataset="support-golden",
-                task=task,
-                concurrency=2,
-            )
-        )
-        assert await asyncio.to_thread(adding.wait, 10)
-        running.cancel()
-        await running
-
     with fake_api(items=[dataset_item(1), dataset_item(2)], override=complete) as api:
         with pytest.raises(asyncio.CancelledError):
-            asyncio.run(run(api))
+            # The worker of item 2 ends at once on the cancel, while the result of item 1 is being
+            # added.
+            asyncio.run(cancel_when(api, adding))
 
     assert [run["itemId"] for items in api.posts() for run in items] == [item_id(1)]
 
@@ -1117,8 +1092,12 @@ def test_in_ci_mode_a_failed_check_raises_with_the_result(monkeypatch: pytest.Mo
     )
 
 
-def _near_mark(
-    name: str, kind: str | None, value: float | None, min_score: float
+def _score(
+    name: str,
+    kind: str | None,
+    value: float | None,
+    min_score: float | None,
+    passed: bool | None = False,
 ) -> dict[str, Any]:
     return {
         "name": name,
@@ -1129,7 +1108,7 @@ def _near_mark(
         "baselineValue": None,
         "delta": None,
         "minScore": min_score,
-        "passed": False,
+        "passed": passed,
         "itemsFailed": 5,
     }
 
@@ -1144,77 +1123,33 @@ def test_in_ci_mode_a_check_that_failed_items_failed_names_their_count_and_score
         itemsDone=6,
         itemsFailed=5,
         scores=[
-            {
-                "name": "correctness",
-                "kind": "pass_fail",
-                "value": 1,
-                "passCount": 1,
-                "failCount": 0,
-                "baselineValue": None,
-                "delta": None,
-                "minScore": 0.9,
-                "passed": True,
-                "itemsFailed": 5,
-            },
-            {
-                # toFixed(1) of the exact value, as in the comment of the action:
-                # the float 4.35 is just under 4.35.
-                "name": "helpfulness",
-                "kind": "number",
-                "value": 4.35,
-                "passCount": 0,
-                "failCount": 0,
-                "baselineValue": None,
-                "delta": None,
-                "minScore": 4.5,
-                "passed": False,
-                "itemsFailed": 5,
-            },
-            {
-                # An exact tie rounds away from zero, where f"{value:.1f}" rounds it to even.
-                "name": "tone",
-                "kind": "number",
-                "value": 4.25,
-                "passCount": 0,
-                "failCount": 0,
-                "baselineValue": None,
-                "delta": None,
-                "minScore": None,
-                "passed": None,
-                "itemsFailed": 5,
-            },
-            {
-                "name": "length",
-                "kind": "number",
-                "value": 12,
-                "passCount": 0,
-                "failCount": 0,
-                "baselineValue": None,
-                "delta": None,
-                "minScore": 10,
-                "passed": True,
-                "itemsFailed": 5,
-            },
+            {**_score("correctness", "pass_fail", 1, 0.9, passed=True), "passCount": 1},
+            # toFixed(1) of the exact value, as in the comment of the action: the float 4.35 is
+            # just under 4.35.
+            _score("helpfulness", "number", 4.35, 4.5),
+            # An exact tie rounds away from zero, where f"{value:.1f}" rounds it to even.
+            _score("tone", "number", 4.25, None, passed=None),
+            _score("length", "number", 12, 10, passed=True),
             # The error gives more decimals than the result lines, as the annotation of the action
             # does, and more again while the value reads as the mark.
-            _near_mark("accuracy", "pass_fail", 0.8958, 0.9),
-            _near_mark("relevance", "number", 3.96, 4),
-            _near_mark("faithfulness", "number", 0.79996, 0.8),
+            _score("accuracy", "pass_fail", 0.8958, 0.9),
+            _score("relevance", "number", 3.96, 4),
+            _score("faithfulness", "number", 0.79996, 0.8),
             # The float 4.0625 is exact: toFixed rounds the tie away from zero, not to even.
-            _near_mark("brevity", "number", 4.0625, 4.5),
+            _score("brevity", "number", 4.0625, 4.5),
             # String() of JavaScript writes a number under 1e-6 with an exponent, as 2e-7.
-            _near_mark("cost", "number", 1e-7, 2e-7),
+            _score("cost", "number", 1e-7, 2e-7),
             # 0.00155 rounds up to 0.002, over the mark, so it gets a fourth decimal.
-            _near_mark("tokens", "number", 0.00155, 0.0016),
-            _near_mark("groundedness", "pass_fail", 0.5, 0.57),
-            _near_mark("precision", "pass_fail", 43 / 48, 0.9),
-            _near_mark("clarity", "number", 3.9995, 4),
-            _near_mark("drift", "number", -1.0625, 0),
-            _near_mark("noise", "number", 1e-17, 2e-17),
+            _score("tokens", "number", 0.00155, 0.0016),
+            _score("groundedness", "pass_fail", 0.5, 0.57),
+            _score("precision", "pass_fail", 43 / 48, 0.9),
+            _score("clarity", "number", 3.9995, 4),
+            _score("drift", "number", -1.0625, 0),
+            _score("noise", "number", 1e-17, 2e-17),
             # A score with no values has no kind, and a mark of 1 or less on it is a pass rate.
-            _near_mark("coverage", None, None, 0.9),
-            _near_mark("exact", None, None, 1),
-            _near_mark("helpfulness_unscored", None, None, 4),
+            _score("coverage", None, None, 0.9),
+            _score("exact", None, None, 1),
+            _score("helpfulness_unscored", None, None, 4),
         ],
     )
     with fake_api(results=[failed_items]) as api:

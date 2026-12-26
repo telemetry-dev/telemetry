@@ -15,17 +15,13 @@ TRACE_ID = "4bf92f3577b34da6a3ce929d0e0e4736"
 SPAN_ID = "00f067aa0ba902b7"
 
 
-def replying(reply: Reply) -> Generator[FakeApi]:
-    def answer(request: ApiRequest) -> Reply:
-        return reply
-
-    with fake_api(override=answer) as api:
-        yield api
-
-
 @pytest.fixture
 def accepted() -> Generator[FakeApi]:
-    yield from replying((202, {"id": "score-1"}, {}))
+    def accept(request: ApiRequest) -> Reply:
+        return 202, {"id": "score-1"}, {}
+
+    with fake_api(override=accept) as api:
+        yield api
 
 
 @pytest.fixture
@@ -168,7 +164,10 @@ FAILURES: list[tuple[Reply, str, int | None]] = [
 def test_reports_the_failure_tries_once_and_returns_none(
     errors: list[ScoreError], reply: Reply, code: str, status: int | None
 ) -> None:
-    for api in replying(reply):
+    def answer(request: ApiRequest) -> Reply:
+        return reply
+
+    with fake_api(override=answer) as api:
         assert (
             score(
                 api_key="td_live_key", base_url=api.url, name="helpful", trace_id=TRACE_ID, value=1

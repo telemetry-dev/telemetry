@@ -13,12 +13,12 @@ from opentelemetry.sdk.trace.export import (
 )
 
 from ._capture import DEFAULT_MAX_STREAM_BYTES, stream_budget
+from ._capture_policy import copy_span
 from ._config import report_error
 from ._context import propagated_attributes
 from ._export import (
     DEFAULT_MAX_QUEUE_BYTES,
     ExportQueueBudget,
-    _span_with_attributes,  # pyright: ignore[reportPrivateUsage]
     after_export,
     resolve_byte_bound,
 )
@@ -46,7 +46,7 @@ def _without_replaced_scope_sandbox(span: ReadableSpan, scope: Mapping[str, Any]
         for key, value in attributes.items()
         if key == "sandbox.provider" or key not in scope or value != scope[key]
     }
-    return _span_with_attributes(span, kept)
+    return copy_span(span, kept)
 
 
 ExportMode = Literal["batched", "immediate"]
@@ -63,16 +63,13 @@ class StampingSpanProcessor(SpanProcessor):
         max_export_batch_size: int = 64,
         schedule_delay_millis: float = 1000,
         max_queue_size: int = 2048,
-        max_queue_bytes: float | None = DEFAULT_MAX_QUEUE_BYTES,
+        max_queue_bytes: int = DEFAULT_MAX_QUEUE_BYTES,
         max_stream_bytes: float | None = DEFAULT_MAX_STREAM_BYTES,
         export_timeout_millis: float = 30000,
         span_filter: Callable[[ReadableSpan], bool] | None = None,
         metrics_recorder: MetricsRecorder | None = None,
         on_error: Callable[[BaseException], None] | None = None,
     ) -> None:
-        max_queue_bytes = resolve_byte_bound(
-            "max_queue_bytes", max_queue_bytes, DEFAULT_MAX_QUEUE_BYTES
-        )
         stream_budget.max_bytes = resolve_byte_bound(
             "max_stream_bytes", max_stream_bytes, DEFAULT_MAX_STREAM_BYTES
         )

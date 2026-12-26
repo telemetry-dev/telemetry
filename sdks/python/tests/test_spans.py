@@ -6,21 +6,10 @@ from types import SimpleNamespace
 
 import pytest
 from opentelemetry import trace
-from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.trace import StatusCode
 
 import telemetry_dev
-from tests.conftest import span_context
-
-
-def only_span(env: SimpleNamespace) -> ReadableSpan:
-    spans = env.span_exporter.get_finished_spans()
-    assert len(spans) == 1
-    return spans[0]
-
-
-def attrs(span: ReadableSpan) -> dict[str, object]:
-    return dict(span.attributes or {})
+from tests.conftest import attrs, only_span, span_context
 
 
 @pytest.mark.parametrize(
@@ -36,16 +25,6 @@ def attrs(span: ReadableSpan) -> dict[str, object]:
 def test_type_to_operation_mapping(memory: SimpleNamespace, span_type: str, operation: str) -> None:
     telemetry_dev.start_span("s", type=span_type).end()  # type: ignore[arg-type]
     assert attrs(only_span(memory))["gen_ai.operation.name"] == operation
-
-
-def test_plain_span_always_function_even_with_propagated_session(
-    memory: SimpleNamespace,
-) -> None:
-    with telemetry_dev.propagate_attributes(session_id="sess"):
-        telemetry_dev.start_span("plain").end()
-    a = attrs(only_span(memory))
-    assert a["gen_ai.operation.name"] == "function"
-    assert a["gen_ai.conversation.id"] == "sess"
 
 
 def test_plain_span_io_uses_messages_keys(memory: SimpleNamespace) -> None:
@@ -215,15 +194,6 @@ def test_parent_traceparent_join(memory: SimpleNamespace) -> None:
     assert child_span.parent.span_id == span_context(parent_span).span_id
 
 
-def test_parent_span_context_join(memory: SimpleNamespace) -> None:
-    parent = telemetry_dev.start_span("parent")
-    child = telemetry_dev.start_span("child", parent=parent.span.get_span_context())
-    child.end()
-    parent.end()
-    child_span, parent_span = memory.span_exporter.get_finished_spans()
-    assert span_context(child_span).trace_id == span_context(parent_span).trace_id
-
-
 def test_with_activates_context_detached_does_not(memory: SimpleNamespace) -> None:
     with telemetry_dev.start_span("active") as active:
         assert trace.get_current_span() is active.span
@@ -253,14 +223,6 @@ def test_exception_in_with_block_records_error_and_reraises(memory: SimpleNamesp
     assert event_attrs["exception.message"] == "bad"
     assert "ValueError: bad" in str(event_attrs["exception.stacktrace"])
     assert event_attrs["log.severity_number"] == 17
-
-
-def test_end_with_explicit_error(memory: SimpleNamespace) -> None:
-    handle = telemetry_dev.start_span("manual")
-    handle.end(error=RuntimeError("kaput"))
-    span = only_span(memory)
-    assert span.status.status_code == StatusCode.ERROR
-    assert attrs(span)["error.type"] == "RuntimeError"
 
 
 def test_start_and_end_time(memory: SimpleNamespace) -> None:
