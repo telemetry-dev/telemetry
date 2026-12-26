@@ -12,7 +12,6 @@ import {
   captureMaskedBeforeStart,
   isRecord,
   mergeFields,
-  modeledStreamError,
   numberValue,
   omitUndefined,
   PROVIDER,
@@ -32,8 +31,7 @@ import {
  */
 export function agentInputMessages<T, S>(inputText: T, sessionState?: S): JsonValue {
   const text = stringValue(inputText);
-  const state: unknown = sessionState;
-  const session = isRecord(state) ? state : undefined;
+  const session = isRecord(sessionState) ? sessionState : undefined;
   const results = arrayValue<JsonValue>(session?.returnControlInvocationResults);
   const invocationId = stringValue(session?.invocationId);
 
@@ -91,8 +89,6 @@ export class AgentStreamState implements StreamState {
   private returnControlRejected = false;
   private readonly traces: unknown[] = [];
   private tracesCut = false;
-  private error: Error | undefined;
-  private errorFields: SpanFields | undefined;
   private citationCount = 0;
   private readonly outputFiles: unknown[] = [];
   outputRecorded = false;
@@ -111,19 +107,8 @@ export class AgentStreamState implements StreamState {
   constructor(private readonly options: BedrockInstrumentationOptions) {}
 
   feed<T>(event: T): void {
-    const raw: unknown = event;
-
-    if (!isRecord(raw)) return;
-    const streamError = modeledStreamError(raw);
-
-    if (streamError) {
-      this.error = streamError.error;
-      this.errorFields = streamError.fields;
-
-      return;
-    }
-
-    const chunk = isRecord(raw.chunk) ? raw.chunk : undefined;
+    if (!isRecord(event)) return;
+    const chunk = isRecord(event.chunk) ? event.chunk : undefined;
     const bytes = chunk?.bytes;
 
     const piece =
@@ -138,7 +123,7 @@ export class AgentStreamState implements StreamState {
       else this.textRejected = true;
     }
 
-    const returnControl = isRecord(raw.returnControl) ? raw.returnControl : undefined;
+    const returnControl = isRecord(event.returnControl) ? event.returnControl : undefined;
 
     if (returnControl) {
       this.sawReturnControl = true;
@@ -162,7 +147,7 @@ export class AgentStreamState implements StreamState {
 
     if (citations) this.citationCount += citations.length;
 
-    const files = isRecord(raw.files) ? arrayValue<JsonValue>(raw.files.files) : undefined;
+    const files = isRecord(event.files) ? arrayValue<JsonValue>(event.files.files) : undefined;
 
     if (files) {
       let sanitizedFiles: JsonValue[];
@@ -179,7 +164,7 @@ export class AgentStreamState implements StreamState {
       else this.metadataLost = true;
     }
 
-    const traceEvent = isRecord(raw.trace) ? raw.trace : undefined;
+    const traceEvent = isRecord(event.trace) ? event.trace : undefined;
 
     if (traceEvent) {
       this.traceEventCount += 1;
@@ -264,33 +249,24 @@ export class AgentStreamState implements StreamState {
       return_control: this.sawReturnControl ? true : undefined,
       citation_count: this.citationCount || undefined,
       output_files: this.outputFiles.length > 0 ? this.outputFiles : undefined,
-      agent_trace:
-        this.options.captureAgentTrace !== false && this.traces.length > 0
-          ? this.traces
-          : undefined,
+      agent_trace: this.traces.length > 0 ? this.traces : undefined,
     });
 
-    return mergeFields(
-      omitUndefined({
-        output: this.returnControl
-          ? { returnControl: this.returnControl }
-          : this.text
-            ? [{ role: "assistant", parts: [{ type: "text", content: this.text }] }]
-            : undefined,
-        usage: Object.keys(this.usage).length > 0 ? this.usage : undefined,
-        metadata,
-        error: this.error,
-      }),
-      this.errorFields,
-    );
+    return omitUndefined({
+      output: this.returnControl
+        ? { returnControl: this.returnControl }
+        : this.text
+          ? [{ role: "assistant", parts: [{ type: "text", content: this.text }] }]
+          : undefined,
+      usage: Object.keys(this.usage).length > 0 ? this.usage : undefined,
+      metadata,
+    });
   }
   private addUsage<T>(value: T): void {
-    const raw: unknown = value;
-
-    if (!isRecord(raw)) return;
-    const inputTokens = numberValue(raw.inputTokens);
-    const outputTokens = numberValue(raw.outputTokens);
-    const totalTokens = numberValue(raw.totalTokens);
+    if (!isRecord(value)) return;
+    const inputTokens = numberValue(value.inputTokens);
+    const outputTokens = numberValue(value.outputTokens);
+    const totalTokens = numberValue(value.totalTokens);
 
     if (inputTokens !== undefined)
       this.usage.inputTokens = (this.usage.inputTokens ?? 0) + inputTokens;
@@ -307,13 +283,11 @@ export class AgentStreamState implements StreamState {
 }
 
 function sanitizeOutputFile<T>(value: T, keepName: boolean): JsonValue {
-  const raw: unknown = value;
-
-  if (!isRecord(raw)) return undefined;
+  if (!isRecord(value)) return undefined;
 
   return omitUndefined({
-    name: keepName ? stringValue(raw.name) : undefined,
-    type: stringValue(raw.type),
+    name: keepName ? stringValue(value.name) : undefined,
+    type: stringValue(value.type),
   });
 }
 
@@ -326,8 +300,7 @@ export function retrieveRequestFields(input: JsonRecord): SpanFields {
 }
 
 export function retrieveResponseFields<T>(output: T): SpanFields {
-  const raw: unknown = output;
-  const result = isRecord(raw) ? raw : {};
+  const result: JsonRecord = isRecord(output) ? output : {};
   const retrievalResults = arrayValue<unknown>(result.retrievalResults);
 
   return mergeFields(awsMetadataFields(result.$metadata), {
@@ -354,12 +327,8 @@ function rerankConfiguration(input: JsonRecord) {
   };
 }
 
-export function rerankModel(input: JsonRecord): string | undefined {
-  return stringValue(rerankConfiguration(input).model?.modelArn);
-}
-
 export function rerankName(input: JsonRecord): string {
-  const model = rerankModel(input);
+  const model = stringValue(rerankConfiguration(input).model?.modelArn);
 
   return `rerank ${model?.split("/").at(-1) ?? "unknown"}`;
 }
@@ -393,8 +362,7 @@ export function rerankRequestFields(input: JsonRecord): SpanFields {
 }
 
 export function rerankResponseFields<T>(output: T): SpanFields {
-  const raw: unknown = output;
-  const result = isRecord(raw) ? raw : {};
+  const result: JsonRecord = isRecord(output) ? output : {};
   const results = arrayValue<unknown>(result.results);
   const capture = captureEnabled("output") ? boundedCapture(results) : undefined;
 
@@ -436,8 +404,7 @@ export function ragRequestFields(input: JsonRecord): SpanFields {
 }
 
 export function ragResponseFields<T>(output: T): SpanFields {
-  const raw: unknown = output;
-  const result = isRecord(raw) ? raw : {};
+  const result: JsonRecord = isRecord(output) ? output : {};
   const text = isRecord(result.output) ? stringValue(result.output.text) : undefined;
 
   return mergeFields(awsMetadataFields(result.$metadata), {
@@ -455,46 +422,29 @@ export class RagStreamState implements StreamState {
   private text = "";
   private citationCount = 0;
   private guardrailAction: string | undefined;
-  private error: Error | undefined;
-  private errorFields: SpanFields | undefined;
 
   feed<T>(event: T): void {
-    const raw: unknown = event;
-
-    if (!isRecord(raw)) return;
-    const streamError = modeledStreamError(raw);
-
-    if (streamError) {
-      this.error = streamError.error;
-      this.errorFields = streamError.fields;
-
-      return;
-    }
-
-    const output = isRecord(raw.output) ? raw.output : undefined;
+    if (!isRecord(event)) return;
+    const output = isRecord(event.output) ? event.output : undefined;
     const text = stringValue(output?.text);
 
     if (text && this.retention.accept(text)) this.text += text;
 
-    if (raw.citation) this.citationCount += 1;
-    const guardrail = isRecord(raw.guardrail) ? raw.guardrail : undefined;
+    if (event.citation) this.citationCount += 1;
+    const guardrail = isRecord(event.guardrail) ? event.guardrail : undefined;
     this.guardrailAction = stringValue(guardrail?.action) ?? this.guardrailAction;
   }
 
   finish(): SpanFields {
-    return mergeFields(
-      omitUndefined({
-        output: this.text
-          ? [{ role: "assistant", parts: [{ type: "text", content: this.text }] }]
-          : undefined,
-        metadata: omitUndefined({
-          citation_count: this.citationCount || undefined,
-          guardrail_action: this.guardrailAction,
-        }),
-        error: this.error,
+    return omitUndefined({
+      output: this.text
+        ? [{ role: "assistant", parts: [{ type: "text", content: this.text }] }]
+        : undefined,
+      metadata: omitUndefined({
+        citation_count: this.citationCount || undefined,
+        guardrail_action: this.guardrailAction,
       }),
-      this.errorFields,
-    );
+    });
   }
 }
 
@@ -510,47 +460,30 @@ export class FlowStreamState implements StreamState {
   readonly retention = new StreamRetention();
   private outputs: unknown[] = [];
   private completionReason: string | undefined;
-  private error: Error | undefined;
-  private errorFields: SpanFields | undefined;
 
   feed<T>(event: T): void {
-    const raw: unknown = event;
-
-    if (!isRecord(raw)) return;
-    const streamError = modeledStreamError(raw);
-
-    if (streamError) {
-      this.error = streamError.error;
-      this.errorFields = streamError.fields;
-
-      return;
-    }
-
-    const output = isRecord(raw.flowOutputEvent) ? raw.flowOutputEvent : undefined;
+    if (!isRecord(event)) return;
+    const output = isRecord(event.flowOutputEvent) ? event.flowOutputEvent : undefined;
 
     if (output && this.retention.accept(output.content)) this.outputs.push(output.content);
 
-    const inputRequest = isRecord(raw.flowMultiTurnInputRequestEvent)
-      ? raw.flowMultiTurnInputRequestEvent
+    const inputRequest = isRecord(event.flowMultiTurnInputRequestEvent)
+      ? event.flowMultiTurnInputRequestEvent
       : undefined;
 
     if (inputRequest && this.retention.accept(inputRequest.content)) {
       this.outputs.push(inputRequest.content);
     }
 
-    const completion = isRecord(raw.flowCompletionEvent) ? raw.flowCompletionEvent : undefined;
+    const completion = isRecord(event.flowCompletionEvent) ? event.flowCompletionEvent : undefined;
     this.completionReason = stringValue(completion?.completionReason) ?? this.completionReason;
   }
 
   finish(): SpanFields {
-    return mergeFields(
-      omitUndefined({
-        output: this.outputs.length > 0 ? this.outputs : undefined,
-        finishReason: this.completionReason,
-        error: this.error,
-      }),
-      this.errorFields,
-    );
+    return omitUndefined({
+      output: this.outputs.length > 0 ? this.outputs : undefined,
+      finishReason: this.completionReason,
+    });
   }
 }
 

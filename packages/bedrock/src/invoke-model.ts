@@ -6,7 +6,6 @@ import {
   bytesToString,
   isRecord,
   mergeFields,
-  modeledStreamError,
   numberValue,
   omitUndefined,
   parseJson,
@@ -298,21 +297,10 @@ export class InvokeModelStreamState implements StreamState {
   private startUsage: NonNullable<SpanFields["usage"]> = {};
   private compaction: SpanFields = {};
   private finishReason: string | undefined;
-  private error: Error | undefined;
-  private errorFields: SpanFields | undefined;
   outputRecorded = false;
   reportError?: (cause: unknown) => void;
   feed<T>(event: T): boolean {
     if (!isRecord(event)) return false;
-    const streamError = modeledStreamError(event);
-
-    if (streamError) {
-      this.error = streamError.error;
-      this.errorFields = streamError.fields;
-
-      return false;
-    }
-
     const chunk = isRecord(event.chunk) ? event.chunk : undefined;
     const text = bytesToString(chunk?.bytes, true);
 
@@ -424,35 +412,31 @@ export class InvokeModelStreamState implements StreamState {
         usage[key] = (usage[key] ?? 0) + value;
       }
     }
-    return mergeFields(
-      omitUndefined({
-        output:
-          this.text || this.toolCalls.size > 0
-            ? [
-                {
-                  role: "assistant",
-                  parts: [
-                    ...(this.text ? [{ type: "text", content: this.text }] : []),
-                    ...[...this.toolCalls.values()].map((call) =>
-                      omitUndefined({
-                        type: "tool_call",
-                        id: call.id,
-                        name: call.name,
-                        arguments: call.input ? (parseJson(call.input) ?? call.input) : {},
-                      }),
-                    ),
-                  ],
-                  finish_reason: this.finishReason,
-                },
-              ]
-            : this.chunks,
-        finishReason: this.finishReason,
-        usage,
-        attributes: this.compaction.attributes,
-        error: this.error,
-      }),
-      this.errorFields,
-    );
+    return omitUndefined({
+      output:
+        this.text || this.toolCalls.size > 0
+          ? [
+              {
+                role: "assistant",
+                parts: [
+                  ...(this.text ? [{ type: "text", content: this.text }] : []),
+                  ...[...this.toolCalls.values()].map((call) =>
+                    omitUndefined({
+                      type: "tool_call",
+                      id: call.id,
+                      name: call.name,
+                      arguments: call.input ? (parseJson(call.input) ?? call.input) : {},
+                    }),
+                  ),
+                ],
+                finish_reason: this.finishReason,
+              },
+            ]
+          : this.chunks,
+      finishReason: this.finishReason,
+      usage,
+      attributes: this.compaction.attributes,
+    });
   }
 }
 

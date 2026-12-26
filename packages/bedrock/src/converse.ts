@@ -5,7 +5,6 @@ import {
   awsMetadataFields,
   isRecord,
   mergeFields,
-  modeledStreamError,
   numberValue,
   omitUndefined,
   parseJson,
@@ -301,21 +300,10 @@ export class ConverseStreamState implements StreamState {
   private usage: SpanFields["usage"];
   private metadata: JsonRecord = {};
   private responseModel: string | undefined;
-  private error: Error | undefined;
-  private errorFields: SpanFields | undefined;
   outputRecorded = false;
 
   feed<T>(event: T): void {
     if (!isRecord(event)) return;
-    const streamError = modeledStreamError(event);
-
-    if (streamError) {
-      this.error = streamError.error;
-      this.errorFields = streamError.fields;
-
-      return;
-    }
-
     const messageStart = isRecord(event.messageStart) ? event.messageStart : undefined;
 
     if (messageStart) this.role = stringValue(messageStart.role) ?? this.role;
@@ -444,26 +432,22 @@ export class ConverseStreamState implements StreamState {
       .sort(([left], [right]) => left - right)
       .map(([, block]) => blockToPart(block));
 
-    return mergeFields(
-      omitUndefined({
-        output:
-          parts.length > 0
-            ? [
-                omitUndefined({
-                  role: this.role,
-                  parts,
-                  finish_reason: partial ? undefined : this.stopReason,
-                }),
-              ]
-            : undefined,
-        finishReason: partial ? undefined : this.stopReason,
-        usage: this.usage,
-        responseModel: this.responseModel,
-        metadata: Object.keys(this.metadata).length > 0 ? this.metadata : undefined,
-        error: this.error,
-      }),
-      this.errorFields,
-    );
+    return omitUndefined({
+      output:
+        parts.length > 0
+          ? [
+              omitUndefined({
+                role: this.role,
+                parts,
+                finish_reason: partial ? undefined : this.stopReason,
+              }),
+            ]
+          : undefined,
+      finishReason: partial ? undefined : this.stopReason,
+      usage: this.usage,
+      responseModel: this.responseModel,
+      metadata: Object.keys(this.metadata).length > 0 ? this.metadata : undefined,
+    });
   }
 }
 

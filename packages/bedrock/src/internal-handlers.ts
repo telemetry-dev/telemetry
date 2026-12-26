@@ -1,4 +1,4 @@
-import type { JsonRecord, JsonValue, OpHandler } from "./internal.ts";
+import type { JsonRecord, OpHandler, StreamState } from "./internal.ts";
 import {
   AgentStreamState,
   FlowStreamState,
@@ -52,27 +52,7 @@ export const RUNTIME_HANDLERS = {
     spanName: (input) => `chat ${stringValue(input.modelId) ?? "unknown"}`,
     spanType: () => "generation",
     requestFields: converseRequestFields,
-    onResult(result, span, t0, _input, _options, reportError) {
-      const response = result as { stream?: unknown; $metadata?: unknown };
-
-      if (!response.stream) {
-        endSpan(span, awsMetadataFields(response.$metadata));
-
-        return result;
-      }
-
-      return {
-        ...response,
-        stream: wrapAsyncIterable(
-          response.stream,
-          new ConverseStreamState(),
-          span,
-          t0,
-          streamResponseFields(response, reportError, () => awsMetadataFields(response.$metadata)),
-          reportError,
-        ),
-      };
-    },
+    onResult: streamResult("stream", () => new ConverseStreamState(), { trackOutputChunks: true }),
   },
   InvokeModelCommand: {
     spanName: invokeModelSpanName,
@@ -88,27 +68,7 @@ export const RUNTIME_HANDLERS = {
     spanName: invokeModelSpanName,
     spanType: (input) => (isEmbeddingModel(input.modelId) ? "embedding" : "generation"),
     requestFields: invokeModelRequestFields,
-    onResult(result, span, t0, _input, _options, reportError) {
-      const response = result as { body?: unknown; $metadata?: unknown };
-
-      if (!response.body) {
-        endSpan(span, awsMetadataFields(response.$metadata));
-
-        return result;
-      }
-
-      return {
-        ...response,
-        body: wrapAsyncIterable(
-          response.body,
-          new InvokeModelStreamState(),
-          span,
-          t0,
-          streamResponseFields(response, reportError, () => awsMetadataFields(response.$metadata)),
-          reportError,
-        ),
-      };
-    },
+    onResult: streamResult("body", () => new InvokeModelStreamState(), { trackOutputChunks: true }),
   },
   ApplyGuardrailCommand: {
     spanName: (input) => `apply_guardrail ${stringValue(input.guardrailIdentifier) ?? "unknown"}`,
@@ -145,13 +105,13 @@ export const AGENT_HANDLERS = {
     spanName: (input) => `invoke_agent ${stringValue(input.agentId) ?? "unknown"}`,
     spanType: () => "agent",
     requestFields: agentRequestFields,
-    onResult: streamAgentResult("completion"),
+    onResult: streamResult("completion", (options) => new AgentStreamState(options)),
   },
   InvokeInlineAgentCommand: {
     spanName: (input) => `invoke_agent ${stringValue(input.agentName) ?? "inline-agent"}`,
     spanType: () => "agent",
     requestFields: inlineAgentRequestFields,
-    onResult: streamAgentResult("completion"),
+    onResult: streamResult("completion", (options) => new AgentStreamState(options)),
   },
   RerankCommand: {
     spanName: rerankName,
@@ -187,78 +147,24 @@ export const AGENT_HANDLERS = {
     spanName: ragName,
     spanType: () => "generation",
     requestFields: ragRequestFields,
-    onResult(result, span, t0, _input, _options, reportError) {
-      const response = result as { stream?: unknown; $metadata?: unknown; sessionId?: string };
-
-      const base = () =>
-        mergeFields(awsMetadataFields(response.$metadata), {
-          metadata: omitUndefined({ bedrock_session_id: stringValue(response.sessionId) }),
-        });
-
-      if (!response.stream) {
-        endSpan(span, base());
-
-        return result;
-      }
-
-      return {
-        ...response,
-        stream: wrapAsyncIterable(
-          response.stream,
-          new RagStreamState(),
-          span,
-          t0,
-          streamResponseFields(response, reportError, base),
-          reportError,
-          false,
-        ),
-      };
-    },
+    onResult: streamResult("stream", () => new RagStreamState()),
   },
   InvokeFlowCommand: {
     spanName: flowName,
     spanType: () => "agent",
     requestFields: flowRequestFields,
-    onResult(result, span, t0, _input, _options, reportError) {
-      const response = result as { responseStream?: unknown; $metadata?: unknown };
-
-      if (!response.responseStream) {
-        endSpan(span, awsMetadataFields(response.$metadata));
-
-        return result;
-      }
-
-      return {
-        ...response,
-        responseStream: wrapAsyncIterable(
-          response.responseStream,
-          new FlowStreamState(),
-          span,
-          t0,
-          streamResponseFields(response, reportError, () => awsMetadataFields(response.$metadata)),
-          reportError,
-          false,
-        ),
-      };
-    },
+    onResult: streamResult("responseStream", () => new FlowStreamState()),
   },
 } satisfies Record<string, OpHandler>;
 
-function streamAgentResult(key: "completion") {
-  return (
-    result: JsonValue,
-    span: Parameters<OpHandler["onResult"]>[1],
-    t0: number,
-    _input: JsonRecord,
-    options: BedrockInstrumentationOptions,
-    reportError: (cause: unknown) => void,
-  ) => {
-    const response = result as JsonRecord & {
-      completion?: JsonValue;
-      $metadata?: JsonValue;
-      sessionId?: string;
-      memoryId?: string;
-    };
+/** Records the stream that a response has under `key`; without one, the span ends at once. */
+function streamResult(
+  key: string,
+  createState: (options: BedrockInstrumentationOptions) => StreamState,
+  { trackOutputChunks = false } = {},
+): OpHandler["onResult"] {
+  return (result, span, t0, _input, options, reportError) => {
+    const response = result as JsonRecord;
 
     const base = () =>
       mergeFields(awsMetadataFields(response.$metadata), {
@@ -278,12 +184,12 @@ function streamAgentResult(key: "completion") {
       ...response,
       [key]: wrapAsyncIterable(
         response[key],
-        new AgentStreamState(options),
+        createState(options),
         span,
         t0,
         streamResponseFields(response, reportError, base),
         reportError,
-        false,
+        trackOutputChunks,
       ),
     };
   };

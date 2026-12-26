@@ -283,9 +283,7 @@ export function metadataOf<T>(value: T): JsonValue {
   return value.$metadata;
 }
 
-export function modeledStreamError(
-  event: JsonRecord,
-): { error: Error; fields: SpanFields } | undefined {
+function modeledStreamError(event: JsonRecord): SpanFields | undefined {
   const keys = {
     accessDeniedException: "AccessDeniedException",
     badGatewayException: "BadGatewayException",
@@ -313,20 +311,18 @@ export function modeledStreamError(
 
     error.name = stringValue(exception.name) ?? name;
 
-    return { error, fields: awsMetadataFields(exception.$metadata) };
+    return { ...awsMetadataFields(exception.$metadata), error };
   }
 
   return undefined;
 }
 
 export function awsMetadataFields<T>(metadata: T): SpanFields {
-  const raw: unknown = metadata;
-
-  if (!isRecord(raw)) return {};
-  const requestId = stringValue(raw.requestId);
-  const attempts = numberValue(raw.attempts);
-  const httpStatusCode = numberValue(raw.httpStatusCode);
-  const totalRetryDelay = numberValue(raw.totalRetryDelay);
+  if (!isRecord(metadata)) return {};
+  const requestId = stringValue(metadata.requestId);
+  const attempts = numberValue(metadata.attempts);
+  const httpStatusCode = numberValue(metadata.httpStatusCode);
+  const totalRetryDelay = numberValue(metadata.totalRetryDelay);
   const attributes: SpanFields["attributes"] = {};
 
   if (httpStatusCode !== undefined) attributes["aws.http.status_code"] = httpStatusCode;
@@ -503,12 +499,13 @@ function finishStream(
   state: StreamState,
   span: SpanHandle,
   partial: boolean,
+  streamError: SpanFields | undefined,
   reportError: (cause: unknown) => void,
 ): SpanFields {
   let fields: SpanFields;
 
   try {
-    fields = state.finish(partial);
+    fields = mergeFields(state.finish(partial), streamError);
   } catch (cause) {
     // The output that the stream kept is lost.
     reportError(cause);
@@ -537,7 +534,7 @@ export function wrapAsyncIterable<T>(
   t0: number,
   baseFields: SpanFields,
   reportError: (cause: unknown) => void,
-  trackOutputChunks = true,
+  trackOutputChunks: boolean,
 ): T {
   if (!iterable || !isAsyncIterable(iterable)) {
     endSpan(span, baseFields);
@@ -548,6 +545,7 @@ export function wrapAsyncIterable<T>(
   state.reportError = reportError;
   let ended = false;
   let first = false;
+  let streamError: SpanFields | undefined;
   const unregisterToken = {};
   const wrapperToken = {};
 
@@ -584,7 +582,10 @@ export function wrapAsyncIterable<T>(
         let stateHasOutput: boolean | void | undefined;
 
         try {
-          stateHasOutput = state.feed(event);
+          const modeled = isRecord(event) ? modeledStreamError(event) : undefined;
+
+          if (modeled) streamError = modeled;
+          else stateHasOutput = state.feed(event);
         } catch (cause) {
           reportError(cause);
 
@@ -613,19 +614,14 @@ export function wrapAsyncIterable<T>(
     } catch (error) {
       endOnce(
         mergeFields(
-          finishStream(state, span, true, reportError),
+          finishStream(state, span, true, streamError, reportError),
           awsMetadataFields(metadataOf(error)),
           { error: asError(error) },
         ),
       );
       throw error;
     } finally {
-      try {
-        if (!ended) endOnce(finishStream(state, span, !completed, reportError));
-      } finally {
-        // Also when finishing the stream throws before the span could end.
-        state.retention.release();
-      }
+      if (!ended) endOnce(finishStream(state, span, !completed, streamError, reportError));
     }
   };
 
@@ -637,7 +633,8 @@ export function wrapAsyncIterable<T>(
     }
   }
 
-  const finishAbandoned = () => endOnce(safe(() => finishStream(state, span, true, reportError)));
+  const finishAbandoned = () =>
+    endOnce(safe(() => finishStream(state, span, true, streamError, reportError)));
   // A caller may keep only the iterator, so once one exists the wrapper is not watched.
   wrapped[Symbol.asyncIterator] = () => {
     const iterator = generator();
