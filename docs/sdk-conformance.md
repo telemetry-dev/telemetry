@@ -721,21 +721,6 @@ do not sanitize raw OpenTelemetry events or arbitrary attributes.
 | C31 | The item runs leave the caller: the trace of the `experiment-caller` session holds only `experiment-caller`                                                                                                                                                                                                                                                                                                               |
 | C32 | Capture off (a separate run in the `capture-off` environment, whose capture is off): the first post is the probe, answered 200 with `x-telemetry-dev-capture: off`; no export body holds the secret input or output; the stored generation keeps its model and carries `telemetry.dev.capture.omitted = "project"`                                                                                                        |
 
-## Modality publication gate
-
-Do not publish any TypeScript or Python package version that emits the modality attributes in this
-contract until the product rollout has completed all of these steps:
-
-1. ClickHouse migration 015 is applied.
-2. Every pre-feature ingest replica has drained.
-3. The modality-aware trace and span projections are materialized and verified ready.
-4. Modality extraction is enabled on every ingest replica and the matching web capability is ready.
-
-Publishing the SDK packages is the final rollout step. Telemetry received before modality extraction
-is enabled on ingest is not parsed into modality columns, and later rollout steps do not backfill it.
-After extraction is enabled, modality values are stored but are not view-ready until both trace and
-span projections and the matching web capability are ready.
-
 ## Running
 
 Run the standalone SDK suites from this workspace:
