@@ -1,4 +1,5 @@
 import {
+  activeContext,
   captureEnabled,
   MAX_RECORD_BYTES,
   startSpan,
@@ -8,7 +9,6 @@ import {
   StreamCapture,
 } from "@telemetry-dev/sdk";
 import * as telemetrySdk from "@telemetry-dev/sdk";
-import { activeContext } from "@telemetry-dev/otel";
 import { Chat } from "@openrouter/sdk/sdk/chat.js";
 import { Embeddings } from "@openrouter/sdk/sdk/embeddings.js";
 import { Responses } from "@openrouter/sdk/sdk/responses.js";

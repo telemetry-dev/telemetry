@@ -572,20 +572,10 @@ importers:
         version: '@voidzero-dev/vite-plus-test@0.1.20(@opentelemetry/api@1.9.1)(@types/node@25.6.0)(@voidzero-dev/vite-plus-core@0.1.20(@types/node@25.6.0)(esbuild@0.27.7)(jiti@2.7.0)(tsx@4.21.0)(typescript@6.0.3)(yaml@2.9.0))(esbuild@0.27.7)(jiti@2.7.0)(jsdom@28.1.0(@noble/hashes@2.2.0))(tsx@4.21.0)(typescript@6.0.3)(yaml@2.9.0)'
 
   packages/openrouter:
-    dependencies:
-      '@telemetry-dev/otel':
-        specifier: workspace:^
-        version: link:../otel
     devDependencies:
       '@openrouter/sdk':
         specifier: 1.1.2
         version: 1.1.2
-      '@opentelemetry/sdk-logs':
-        specifier: 'catalog:'
-        version: 0.223.0(@opentelemetry/api@1.9.1)
-      '@opentelemetry/sdk-metrics':
-        specifier: 'catalog:'
-        version: 2.12.0(@opentelemetry/api@1.9.1)
       '@opentelemetry/sdk-trace-base':
         specifier: 'catalog:'
         version: 2.12.0(@opentelemetry/api@1.9.1)
