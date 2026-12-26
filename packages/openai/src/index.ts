@@ -1802,7 +1802,7 @@ function serializedJsonCharacterLength(character: string): number {
 }
 
 /** Cuts text so that its JSON string, without the quotes, is at most `maxContentLength` UTF-8 bytes. */
-function boundedTranscriptText(value: string, maxContentLength: number) {
+function boundedText(value: string, maxContentLength: number) {
   let cutoff = 0;
   let serializedLength = 0;
 
@@ -1909,7 +1909,7 @@ function observeMediaStream(
             incrementalText &&
             !deltaCaptureStopped
           ) {
-            const capture = boundedTranscriptText(
+            const capture = boundedText(
               incrementalText,
               Math.max(retained.limit - retained.bytes, 0),
             );
@@ -1921,7 +1921,7 @@ function observeMediaStream(
           }
 
           if (completeText !== undefined) {
-            const capture = boundedTranscriptText(completeText, Math.max(retained.limit - 2, 0));
+            const capture = boundedText(completeText, Math.max(retained.limit - 2, 0));
             terminalText = capture.value;
             captureTruncated = capture.truncated;
             textChunks.length = 0;
@@ -2241,7 +2241,6 @@ interface RealtimeOutputState {
   itemBytes: Map<number, number>;
   capture: StreamCapture;
   truncated: boolean;
-  stopped: boolean;
 }
 
 /** An event id for a response.create, which the server names in its error when it rejects one. */
@@ -2300,11 +2299,6 @@ const realtimeOutputIndex = (event: JsonRecord): number | undefined => {
     : undefined;
 };
 
-const stopRealtimeOutputCapture = (state: RealtimeOutputState) => {
-  state.truncated = true;
-  state.stopped = true;
-};
-
 const jsonByteLength = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)).length;
 
 const setRealtimeItem = (state: RealtimeOutputState, index: number, item: JsonRecord) => {
@@ -2314,7 +2308,7 @@ const setRealtimeItem = (state: RealtimeOutputState, index: number, item: JsonRe
   const nextBytes = state.capture.bytes - previousBytes + itemBytes + separatorBytes;
 
   if (nextBytes > state.capture.limit) {
-    stopRealtimeOutputCapture(state);
+    state.truncated = true;
 
     return false;
   }
@@ -2332,24 +2326,6 @@ const refreshRealtimeItemBytes = (state: RealtimeOutputState, index: number) => 
   return item ? setRealtimeItem(state, index, item) : false;
 };
 
-const serializedJsonUtf8Length = (character: string) => {
-  const code = character.codePointAt(0)!;
-
-  if (character === '"' || character === "\\") return 2;
-
-  if (code === 0x08 || code === 0x09 || code === 0x0a || code === 0x0c || code === 0x0d) return 2;
-
-  if (code <= 0x1f || (code >= 0xd800 && code <= 0xdfff)) return 6;
-
-  if (code <= 0x7f) return 1;
-
-  if (code <= 0x7ff) return 2;
-
-  if (code <= 0xffff) return 3;
-
-  return 4;
-};
-
 const appendRealtimeText = (
   state: RealtimeOutputState,
   index: number,
@@ -2360,29 +2336,19 @@ const appendRealtimeText = (
   const overhead = current === undefined ? jsonByteLength({ [key]: "" }) - 1 : 0;
 
   if (state.capture.bytes + overhead > state.capture.limit) {
-    stopRealtimeOutputCapture(state);
+    state.truncated = true;
 
     return current;
   }
 
-  const available = Math.max(0, state.capture.limit - state.capture.bytes - overhead);
-  let used = 0;
-  let cutoff = 0;
+  const text = boundedText(value, state.capture.limit - state.capture.bytes - overhead);
+  const addedBytes = overhead + text.serializedLength;
+  state.capture.bytes += addedBytes;
+  state.itemBytes.set(index, (state.itemBytes.get(index) ?? 0) + addedBytes);
 
-  for (const character of value) {
-    const length = serializedJsonUtf8Length(character);
+  if (text.truncated) state.truncated = true;
 
-    if (used + length > available) break;
-    used += length;
-    cutoff += character.length;
-  }
-
-  state.capture.bytes += overhead + used;
-  state.itemBytes.set(index, (state.itemBytes.get(index) ?? 0) + overhead + used);
-
-  if (cutoff < value.length) stopRealtimeOutputCapture(state);
-
-  return `${current ?? ""}${value.slice(0, cutoff)}`;
+  return `${current ?? ""}${text.value}`;
 };
 
 const realtimeOutputCapture = (state: RealtimeOutputState | undefined) => {
@@ -2417,7 +2383,7 @@ const realtimeItem = (
   const index = realtimeOutputIndex(event);
 
   if (index === undefined) {
-    stopRealtimeOutputCapture(state);
+    state.truncated = true;
 
     return undefined;
   }
@@ -2447,7 +2413,7 @@ const realtimeContentPart = (state: RealtimeOutputState, event: JsonRecord) => {
     contentIndex! < 0 ||
     contentIndex! >= REALTIME_CAPTURE_MAX_ITEMS
   ) {
-    stopRealtimeOutputCapture(state);
+    state.truncated = true;
 
     return undefined;
   }
@@ -2457,7 +2423,7 @@ const realtimeContentPart = (state: RealtimeOutputState, event: JsonRecord) => {
 
   if (currentPart && !Array.isArray(currentContent?.[contentIndex!])) return currentPart;
 
-  if (state.stopped) return undefined;
+  if (state.truncated) return undefined;
 
   const content = [...(currentContent ?? [])];
 
@@ -2472,6 +2438,31 @@ const realtimeContentPart = (state: RealtimeOutputState, event: JsonRecord) => {
   return part;
 };
 
+/** Appends a delta event's text to `target[key]`, or replaces it with a done event's text. */
+const updateRealtimeText = (
+  state: RealtimeOutputState,
+  event: JsonRecord,
+  target: JsonRecord,
+  key: "text" | "transcript" | "arguments",
+) => {
+  const index = realtimeOutputIndex(event)!;
+  const done = readString(event.type)?.endsWith(".done");
+  const text = readString(done ? event[key] : event.delta);
+
+  if (text === undefined) return;
+
+  if (!done) {
+    target[key] = appendRealtimeText(state, index, readString(target[key]), key, text);
+
+    return;
+  }
+
+  const previous = target[key];
+  target[key] = text;
+
+  if (!refreshRealtimeItemBytes(state, index)) target[key] = previous;
+};
+
 const updateRealtimeOutput = (state: RealtimeOutputState, event: JsonRecord) => {
   if (typeof event.type !== "string") return;
   const type = event.type;
@@ -2481,7 +2472,7 @@ const updateRealtimeOutput = (state: RealtimeOutputState, event: JsonRecord) => 
     const snapshot = capturedRealtimeRecord(event.item);
 
     if (index === undefined) {
-      stopRealtimeOutputCapture(state);
+      state.truncated = true;
 
       return;
     }
@@ -2490,7 +2481,7 @@ const updateRealtimeOutput = (state: RealtimeOutputState, event: JsonRecord) => 
       if (!setRealtimeItem(state, index, snapshot.record)) return;
     }
 
-    if (snapshot.truncated) stopRealtimeOutputCapture(state);
+    if (snapshot.truncated) state.truncated = true;
   } else if (type === "response.content_part.added" || type === "response.content_part.done") {
     const part = realtimeContentPart(state, event);
     const snapshot = capturedRealtimeRecord(event.part);
@@ -2511,9 +2502,9 @@ const updateRealtimeOutput = (state: RealtimeOutputState, event: JsonRecord) => 
       }
     }
 
-    if (snapshot.truncated) stopRealtimeOutputCapture(state);
+    if (snapshot.truncated) state.truncated = true;
   } else if (type === "response.output_text.delta" || type === "response.output_text.done") {
-    if (state.stopped && type.endsWith(".delta")) return;
+    if (state.truncated && type.endsWith(".delta")) return;
     const part = realtimeContentPart(state, event);
 
     if (part) {
@@ -2523,26 +2514,13 @@ const updateRealtimeOutput = (state: RealtimeOutputState, event: JsonRecord) => 
         if (!refreshRealtimeItemBytes(state, realtimeOutputIndex(event)!)) return;
       }
 
-      const text = type.endsWith(".done") ? readString(event.text) : readString(event.delta);
-
-      if (text !== undefined) {
-        const index = realtimeOutputIndex(event)!;
-
-        if (type.endsWith(".done")) {
-          const previousText = part.text;
-          part.text = text;
-
-          if (!refreshRealtimeItemBytes(state, index)) part.text = previousText;
-        } else {
-          part.text = appendRealtimeText(state, index, readString(part.text), "text", text);
-        }
-      }
+      updateRealtimeText(state, event, part, "text");
     }
   } else if (
     type === "response.output_audio_transcript.delta" ||
     type === "response.output_audio_transcript.done"
   ) {
-    if (state.stopped && type.endsWith(".delta")) return;
+    if (state.truncated && type.endsWith(".delta")) return;
     const part = realtimeContentPart(state, event);
 
     if (part) {
@@ -2552,34 +2530,13 @@ const updateRealtimeOutput = (state: RealtimeOutputState, event: JsonRecord) => 
         if (!refreshRealtimeItemBytes(state, realtimeOutputIndex(event)!)) return;
       }
 
-      const transcript = type.endsWith(".done")
-        ? readString(event.transcript)
-        : readString(event.delta);
-
-      if (transcript !== undefined) {
-        const index = realtimeOutputIndex(event)!;
-
-        if (type.endsWith(".done")) {
-          const previousTranscript = part.transcript;
-          part.transcript = transcript;
-
-          if (!refreshRealtimeItemBytes(state, index)) part.transcript = previousTranscript;
-        } else {
-          part.transcript = appendRealtimeText(
-            state,
-            index,
-            readString(part.transcript),
-            "transcript",
-            transcript,
-          );
-        }
-      }
+      updateRealtimeText(state, event, part, "transcript");
     }
   } else if (
     type === "response.function_call_arguments.delta" ||
     type === "response.function_call_arguments.done"
   ) {
-    if (state.stopped && type.endsWith(".delta")) return;
+    if (state.truncated && type.endsWith(".delta")) return;
     const item = realtimeItem(state, event, "function_call");
 
     if (item) {
@@ -2607,55 +2564,16 @@ const updateRealtimeOutput = (state: RealtimeOutputState, event: JsonRecord) => 
         return;
       }
 
-      const value = type.endsWith(".done") ? readString(event.arguments) : readString(event.delta);
-
-      if (value !== undefined) {
-        if (type.endsWith(".done")) {
-          const previousArguments = item.arguments;
-          item.arguments = value;
-
-          if (!refreshRealtimeItemBytes(state, index)) item.arguments = previousArguments;
-        } else {
-          item.arguments = appendRealtimeText(
-            state,
-            index,
-            readString(item.arguments),
-            "arguments",
-            value,
-          );
-        }
-      }
+      updateRealtimeText(state, event, item, "arguments");
     }
   } else if (
     type === "response.mcp_call_arguments.delta" ||
     type === "response.mcp_call_arguments.done"
   ) {
-    if (state.stopped && type.endsWith(".delta")) return;
+    if (state.truncated && type.endsWith(".delta")) return;
     const item = realtimeItem(state, event, "mcp_call");
 
-    if (item) {
-      const index = realtimeOutputIndex(event)!;
-      const value = type.endsWith(".done") ? readString(event.arguments) : readString(event.delta);
-
-      if (value !== undefined) {
-        if (type.endsWith(".done")) {
-          const previousArguments = item.arguments;
-          item.arguments = value;
-
-          if (!refreshRealtimeItemBytes(state, index)) item.arguments = previousArguments;
-        } else {
-          item.arguments = appendRealtimeText(
-            state,
-            index,
-            readString(item.arguments),
-            "arguments",
-            value,
-          );
-        }
-      }
-    }
-  } else {
-    return;
+    if (item) updateRealtimeText(state, event, item, "arguments");
   }
 };
 
@@ -3047,13 +2965,7 @@ export function wrapOpenAIRealtime<T extends OpenAIRealtimeEmitter>(
       } else newItemsDropped = true;
     }
 
-    if (event?.type !== "response.create") {
-      originalSend(value);
-
-      return;
-    }
-
-    if (closed) {
+    if (event?.type !== "response.create" || closed) {
       originalSend(value);
 
       return;
@@ -3181,7 +3093,6 @@ export function wrapOpenAIRealtime<T extends OpenAIRealtimeEmitter>(
             itemBytes: new Map(),
             capture: new StreamCapture(2),
             truncated: false,
-            stopped: false,
           }
         : undefined,
     });
