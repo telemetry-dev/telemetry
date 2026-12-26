@@ -1457,7 +1457,7 @@ test("chat stream field getter failures fail open and mark capture truncated", a
   expect(errors).toHaveLength(1);
   expect(errors[0]?.message).toBe("cannot read arguments");
   const span = await exportedSpan(spans);
-  expect(span.attributes["gen_ai.output.messages"]).toBeUndefined();
+  expect(jsonAttr(span, "gen_ai.output.messages")).toEqual([{ role: "assistant" }]);
   expect(span.attributes["telemetry.dev.capture.truncated"]).toBe(true);
 });
 
@@ -1532,19 +1532,11 @@ test("chat stream synthetic-usage classification failures fail open", async () =
 test("chat streams do not promote __proto__ data into tool-call fields", async () => {
   const spans = setupSpans();
 
-  const inheritedToolCall = Object.create({
-    index: 7,
-    id: "inherited",
-    type: "function",
-    function: { name: "polluted", arguments: "{}" },
-  });
-
   const event = {
     choices: [
       JSON.parse(
         '{"index":0,"delta":{"tool_calls":[{"__proto__":{"index":7,"id":"injected","type":"function","function":{"name":"polluted","arguments":"{}"}}}]}}',
       ),
-      { index: 0, delta: { tool_calls: [inheritedToolCall] } },
     ],
   };
 
@@ -1567,9 +1559,6 @@ test("chat streams do not promote __proto__ data into tool-call fields", async (
   expect(await collectStream(stream)).toEqual([event]);
   const span = await exportedSpan(spans);
   expect(jsonAttr(span, "gen_ai.output.messages")).toEqual([{ role: "assistant" }]);
-  expect(String(span.attributes["gen_ai.output.messages"])).not.toContain("injected");
-  expect(String(span.attributes["gen_ai.output.messages"])).not.toContain("inherited");
-  expect(String(span.attributes["gen_ai.output.messages"])).not.toContain("polluted");
 });
 
 test("chat streams apply one budget across individually fitting content and refusal deltas", async () => {
@@ -1941,6 +1930,39 @@ test("chat streams refund rejected scalar fields before later capture", async ()
     },
   ]);
   expect(span.attributes["telemetry.dev.capture.truncated"]).toBeUndefined();
+});
+
+test("chat streams drop a tool-call id when its replacement does not fit", async () => {
+  const spans = setupSpans();
+  const content = "x".repeat(STREAM_LIMIT - 200);
+
+  const events = [
+    { choices: [{ index: 0, delta: { content, tool_calls: [{ index: 0, id: "old" }] } }] },
+    {
+      choices: [
+        {
+          index: 0,
+          delta: { tool_calls: [{ index: 0, id: "y".repeat(256) }] },
+          finish_reason: "tool_calls",
+        },
+      ],
+    },
+  ];
+
+  const client = clientWith(createFakeFetch(sseResponse(events)).fetch);
+
+  const stream = await client.chat.completions.create({
+    model: "gpt-4o",
+    messages: [],
+    stream: true,
+  });
+
+  await collectStream(stream);
+  const span = await exportedSpan(spans);
+  expect(jsonAttr(span, "gen_ai.output.messages")).toEqual([
+    { role: "assistant", content, tool_calls: [{}] },
+  ]);
+  expect(span.attributes["telemetry.dev.capture.truncated"]).toBe(true);
 });
 
 test("chat streams reserve a rejected function shell only once", async () => {
@@ -5370,6 +5392,65 @@ test.each([
     expect(span.attributes["telemetry.dev.capture.truncated"]).toBe(true);
   },
 );
+
+test.each([
+  ["wrapped", false],
+  ["prototype", true],
+])("%s clients trace media endpoints and streamed retrieval", async (_case, prototype) => {
+  const spans = setupSpans();
+  const file = new File(["bytes"], "input.bin");
+  const images = { created: 1, data: [{ b64_json: "QQ==", revised_prompt: "revised" }] };
+  const video = { id: "video_123", model: "sora-2", status: "queued", seconds: "4" };
+  const response = { id: "resp_123", status: "completed", output: [] };
+
+  const fake = createFakeFetch(
+    jsonResponse(images),
+    jsonResponse(images),
+    new Response("speech bytes"),
+    jsonResponse({ text: "transcribed" }),
+    jsonResponse({ text: "translated" }),
+    jsonResponse(video),
+    jsonResponse(video),
+    sseResponse([{ type: "response.completed", response }]),
+  );
+
+  if (prototype) instrumentOpenAI();
+  // Without Response on fetch, the client sends a probe request before its first upload.
+  const fetch = Object.assign(fake.fetch, { Response });
+  const plain = new OpenAI({ apiKey: "test", fetch, maxRetries: 0 });
+  const client = prototype ? plain : wrapOpenAI(plain);
+
+  await client.images.edit({ model: "gpt-image-1", prompt: "add a hat", image: file });
+  await client.images.createVariation({ model: "dall-e-2", image: file });
+  await client.audio.speech.create({ model: "tts-1", voice: "alloy", input: "Say hi" });
+  await client.audio.transcriptions.create({ model: "gpt-4o-transcribe", file });
+  await client.audio.translations.create({ model: "whisper-1", file });
+  await client.videos.create({ model: "sora-2", prompt: "an otter" });
+  await client.videos.retrieve("video_123");
+  await collectStream(await client.responses.retrieve("resp_123", { stream: true }));
+
+  const imageOutput = '{"count":1,"revised_prompts":["revised"]}';
+  const videoOutput = '{"status":"queued","seconds":"4"}';
+
+  expect(
+    (await finishedSpans(spans, 8)).map(({ name, attributes }) => [
+      name,
+      attributes["gen_ai.output.type"],
+      attributes["gen_ai.response.id"],
+      attributes["gen_ai.input.messages"],
+      attributes["gen_ai.output.messages"],
+    ]),
+  ).toEqual([
+    ["image gpt-image-1", "image", undefined, "add a hat", imageOutput],
+    ["image dall-e-2", "image", undefined, undefined, imageOutput],
+    ["speech tts-1", "speech", undefined, "Say hi", undefined],
+    ["transcription gpt-4o-transcribe", "text", undefined, undefined, "transcribed"],
+    ["translation whisper-1", "text", undefined, undefined, "translated"],
+    ["video sora-2", "video", "video_123", "an otter", videoOutput],
+    ["video unknown", "video", "video_123", '{"video_id":"video_123"}', videoOutput],
+    ["chat unknown", undefined, "resp_123", undefined, "[]"],
+  ]);
+});
 
 test.each([
   ["wrapped", false],

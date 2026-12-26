@@ -10,7 +10,7 @@ import {
 } from "@telemetry-dev/sdk";
 import * as telemetrySdk from "@telemetry-dev/sdk";
 import OpenAI from "openai";
-import { Stream } from "openai/core/streaming";
+import type { Stream } from "openai/core/streaming";
 import { Speech } from "openai/resources/audio/speech";
 import { Transcriptions } from "openai/resources/audio/transcriptions";
 import { Translations } from "openai/resources/audio/translations";
@@ -54,14 +54,29 @@ type JsonValue =
 
 type JsonRecord = { [key: string]: JsonValue | undefined };
 
-type WrappedFunction = ((...args: never[]) => JsonValue | Promise<JsonValue>) & {
+type Method = (...args: never[]) => JsonValue | Promise<JsonValue>;
+
+type WrappedFunction = Method & {
   [WRAPPED]?: true;
-  [ORIGINAL]?: (...args: never[]) => JsonValue | Promise<JsonValue>;
+  [ORIGINAL]?: Method;
 };
 
 type ProviderResolver = <T>(resource: T) => string;
 
+type MethodWrapper = (original: Method, provider: ProviderResolver) => WrappedFunction;
+
 type Operation = "chat" | "responses" | "embeddings" | "images" | "transcriptions";
+
+type TracedResource =
+  | "completions"
+  | "responses"
+  | "embeddings"
+  | "images"
+  | "speech"
+  | "transcriptions"
+  | "translations"
+  | "videos"
+  | "batches";
 
 interface OpenAIClient {
   chat: { completions: object };
@@ -98,28 +113,6 @@ function readString<T>(value: T): string | undefined {
 
 function readNumber<T>(value: T): number | undefined {
   return Number(value) === value ? Number(value) : undefined;
-}
-
-function readOwn(
-  record: JsonRecord,
-  key: string,
-  budget?: ChatCaptureBudget,
-  failure?: { value: boolean },
-  reportError?: (cause: unknown) => void,
-): unknown {
-  try {
-    if (!Object.hasOwn(record, key)) return undefined;
-    const descriptor = Object.getOwnPropertyDescriptor(record, key);
-
-    return descriptor?.get ? descriptor.get.call(record) : descriptor?.value;
-  } catch (error) {
-    if (budget) budget.truncated = true;
-
-    if (failure) failure.value = true;
-    reportError?.(error);
-
-    return undefined;
-  }
 }
 
 function sanitizeResponsesCapture(value: unknown, maxBytes = MAX_RECORD_BYTES) {
@@ -679,10 +672,7 @@ function isWrapped<T>(fn: T): fn is T & WrappedFunction {
   return fn instanceof Function && (fn as T & WrappedFunction)[WRAPPED] === true;
 }
 
-function markWrapped<T extends WrappedFunction>(
-  fn: T,
-  original: (...args: never[]) => JsonValue | Promise<JsonValue>,
-): T {
+function markWrapped<T extends WrappedFunction>(fn: T, original: Method): T {
   Object.defineProperty(fn, WRAPPED, { value: true });
   Object.defineProperty(fn, ORIGINAL, { value: original });
 
@@ -762,11 +752,9 @@ function rejectMissing(method: string): Promise<never> {
 }
 
 function makeTracedPromise<T>(
-  inner: InnerAPIPromise<T>,
+  source: InnerAPIPromise<T>,
   ctx: TracePromiseContext,
 ): TracedResult<T> {
-  const source = inner;
-
   const handleError = <TError>(cause: TError): never => {
     ctx.end({ error: asError(cause) });
     throw cause;
@@ -827,14 +815,7 @@ function makeTracedPromise<T>(
 
       if (property === "_thenUnwrap") {
         return <U>(transform: (data: T, ...args: never[]) => U): TracedResult<U> => {
-          if (!target._thenUnwrap) {
-            const missing = makeTracedPromise<U>(
-              Promise.reject(new TypeError("wrapped result has no _thenUnwrap")),
-              ctx,
-            );
-
-            return missing;
-          }
+          if (!target._thenUnwrap) return makeTracedPromise<U>(rejectMissing("_thenUnwrap"), ctx);
 
           return makeTracedPromise(target._thenUnwrap(transform), ctx);
         };
@@ -898,7 +879,6 @@ interface ChatToolCallDelta {
   functionArguments?: string;
   customName?: string;
   customInput?: string;
-  readFailed: boolean;
 }
 
 function reserveChatStructure(budget: ChatCaptureBudget, bytes: number): boolean {
@@ -917,10 +897,10 @@ function captureChatString(
   value: string,
   budget: ChatCaptureBudget,
   structureBytes: number,
-  includeQuotes: boolean,
   recoverable = false,
 ): string | undefined {
-  const quoteRefund = includeQuotes ? 0 : 2;
+  // Text without structure bytes extends a string whose quotes the budget already counts.
+  const quoteRefund = structureBytes > 0 ? 0 : 2;
   const availableBytes = budget.remainingBytes - structureBytes + quoteRefund;
 
   if (budget.truncated || availableBytes < 0) {
@@ -948,25 +928,12 @@ function releaseCapturedChatString(
   value: string,
   budget: ChatCaptureBudget,
   structureBytes: number,
-  includeQuotes: boolean,
 ): void {
-  const capture = boundedCaptureDetails(value);
-  budget.remainingBytes += capture.bytes - (includeQuotes ? 0 : 2) + structureBytes;
-}
-
-function releaseCapturedChatField(
-  key: string,
-  value: string,
-  budget: ChatCaptureBudget,
-  hasSibling: boolean,
-): void {
-  const retained = boundedCaptureDetails({ [key]: value });
-  const empty = boundedCaptureDetails({});
-  budget.remainingBytes += retained.bytes - empty.bytes + (hasSibling ? 1 : 0);
+  budget.remainingBytes += boundedCaptureDetails(value).bytes + structureBytes;
 }
 
 function replaceChatString(
-  current: string,
+  current: string | null,
   value: string,
   budget: ChatCaptureBudget,
 ): string | undefined {
@@ -981,20 +948,36 @@ function replaceChatString(
   return captured;
 }
 
-function replaceChatNullWithString(value: string, budget: ChatCaptureBudget): string | undefined {
-  const held = boundedCaptureDetails(null);
-  const capture = boundedCaptureDetails(value, { maxBytes: budget.remainingBytes + held.bytes });
-  const captured = readString(capture.value);
+/**
+ * Sets a string field, replacing the string it holds. If the new value does not fit, drops the
+ * field, gives its bytes back to the budget, and returns false.
+ */
+function captureChatScalar(
+  target: JsonRecord,
+  key: "id" | "type" | "name",
+  value: string,
+  budget: ChatCaptureBudget,
+): boolean {
+  const structureBytes = JSON.stringify(key).length + 2;
+  const current = readString(target[key]);
 
-  if (capture.truncated || captured === undefined) {
-    budget.truncated = true;
+  const captured =
+    current === undefined
+      ? captureChatString(value, budget, structureBytes, true)
+      : replaceChatString(current, value, budget);
 
-    return undefined;
+  if (captured !== undefined) {
+    target[key] = captured;
+
+    return true;
   }
 
-  budget.remainingBytes += held.bytes - capture.bytes;
+  if (current !== undefined) {
+    releaseCapturedChatString(current, budget, structureBytes);
+    delete target[key];
+  }
 
-  return captured;
+  return false;
 }
 
 function replaceFinishReason(
@@ -1033,32 +1016,18 @@ function replaceFinishReason(
   rejected.delete(capturedIndex);
 }
 
-function readChatToolCallDelta(
-  delta: JsonRecord,
-  budget: ChatCaptureBudget | undefined,
-  reportError: (cause: unknown) => void,
-): ChatToolCallDelta {
-  const failure = { value: false };
-  const incomingFunction = asRecord(readOwn(delta, "function", budget, failure, reportError));
-  const incomingCustom = asRecord(readOwn(delta, "custom", budget, failure, reportError));
+function readChatToolCallDelta(delta: JsonRecord): ChatToolCallDelta {
+  const incomingFunction = asRecord(delta.function);
+  const incomingCustom = asRecord(delta.custom);
 
   return {
-    index: readNumber(readOwn(delta, "index", budget, failure, reportError)),
-    id: readString(readOwn(delta, "id", budget, failure, reportError)),
-    type: readString(readOwn(delta, "type", budget, failure, reportError)),
-    functionName: incomingFunction
-      ? readString(readOwn(incomingFunction, "name", budget, failure, reportError))
-      : undefined,
-    functionArguments: incomingFunction
-      ? readString(readOwn(incomingFunction, "arguments", budget, failure, reportError))
-      : undefined,
-    customName: incomingCustom
-      ? readString(readOwn(incomingCustom, "name", budget, failure, reportError))
-      : undefined,
-    customInput: incomingCustom
-      ? readString(readOwn(incomingCustom, "input", budget, failure, reportError))
-      : undefined,
-    readFailed: failure.value,
+    index: readNumber(delta.index),
+    id: readString(delta.id),
+    type: readString(delta.type),
+    functionName: readString(incomingFunction?.name),
+    functionArguments: readString(incomingFunction?.arguments),
+    customName: readString(incomingCustom?.name),
+    customInput: readString(incomingCustom?.input),
   };
 }
 
@@ -1070,41 +1039,19 @@ function captureToolCallPayload(
   valueText: string | undefined,
   unresolved: Set<"id" | "type" | "function.name" | "custom.name">,
   budget: ChatCaptureBudget,
-): boolean {
-  if (name === undefined && valueText === undefined) return false;
+): void {
+  if (name === undefined && valueText === undefined) return;
 
-  let changed = false;
-  const unresolvedName = `${payloadKey}.name` as "function.name" | "custom.name";
-  const hadPayload = asRecord(current[payloadKey]) !== undefined;
-  const payload = { ...asRecord(current[payloadKey]) };
+  const captured = asRecord(current[payloadKey]);
 
-  if (!hadPayload) {
-    if (!reserveChatStructure(budget, JSON.stringify(payloadKey).length + 4)) return false;
-    current[payloadKey] = payload;
-    changed = true;
-  }
+  if (!captured && !reserveChatStructure(budget, JSON.stringify(payloadKey).length + 4)) return;
+  const payload = { ...captured };
 
   if (name !== undefined) {
-    const currentName = readString(payload.name);
+    const unresolvedName = `${payloadKey}.name` as "function.name" | "custom.name";
 
-    const capturedName =
-      currentName === undefined
-        ? captureChatString(name, budget, JSON.stringify("name").length + 2, true, true)
-        : replaceChatString(currentName, name, budget);
-
-    if (capturedName !== undefined) {
-      payload.name = capturedName;
-      unresolved.delete(unresolvedName);
-      changed = true;
-    } else {
-      if (currentName !== undefined) {
-        releaseCapturedChatString(currentName, budget, JSON.stringify("name").length + 2, true);
-        delete payload.name;
-        changed = true;
-      }
-
-      unresolved.add(unresolvedName);
-    }
+    if (captureChatScalar(payload, "name", name, budget)) unresolved.delete(unresolvedName);
+    else unresolved.add(unresolvedName);
   }
 
   if (!budget.truncated && valueText !== undefined) {
@@ -1114,18 +1061,12 @@ function captureToolCallPayload(
       valueText,
       budget,
       existingValue === undefined ? JSON.stringify(valueKey).length + 2 : 0,
-      existingValue === undefined,
     );
 
-    if (capturedValue !== undefined) {
-      payload[valueKey] = `${existingValue ?? ""}${capturedValue}`;
-      changed = true;
-    }
+    if (capturedValue !== undefined) payload[valueKey] = `${existingValue ?? ""}${capturedValue}`;
   }
 
   current[payloadKey] = payload;
-
-  return changed;
 }
 
 function captureToolCallDelta(
@@ -1134,18 +1075,9 @@ function captureToolCallDelta(
   budget: ChatCaptureBudget,
 ): void {
   const index = delta.index ?? state.toolCalls.size;
-  const hadToolCall = state.toolCalls.has(index);
   const current = { ...state.toolCalls.get(index) };
   const unresolved = new Set(state.unresolvedToolScalars.get(index));
   const { id, type, functionName, functionArguments, customName, customInput } = delta;
-  let changed = false;
-
-  const save = () => {
-    if (changed || unresolved.size > 0 || !hadToolCall) state.toolCalls.set(index, current);
-
-    if (unresolved.size > 0) state.unresolvedToolScalars.set(index, unresolved);
-    else state.unresolvedToolScalars.delete(index);
-  };
 
   if (
     id === undefined &&
@@ -1175,74 +1107,30 @@ function captureToolCallDelta(
   }
 
   if (id !== undefined) {
-    const currentId = readString(current.id);
-
-    const capturedId =
-      currentId === undefined
-        ? captureChatString(id, budget, JSON.stringify("id").length + 2, true, true)
-        : replaceChatString(currentId, id, budget);
-
-    if (capturedId !== undefined) {
-      current.id = capturedId;
-      unresolved.delete("id");
-      changed = true;
-    } else {
-      if (currentId !== undefined) {
-        releaseCapturedChatString(currentId, budget, JSON.stringify("id").length + 2, true);
-        delete current.id;
-        changed = true;
-      }
-
-      unresolved.add("id");
-    }
+    if (captureChatScalar(current, "id", id, budget)) unresolved.delete("id");
+    else unresolved.add("id");
   }
 
   if (type !== undefined) {
-    const currentType = readString(current.type);
-
-    const capturedType =
-      currentType === undefined
-        ? captureChatString(type, budget, JSON.stringify("type").length + 2, true, true)
-        : replaceChatString(currentType, type, budget);
-
-    if (capturedType !== undefined) {
-      current.type = capturedType;
-      unresolved.delete("type");
-      changed = true;
-    } else {
-      if (currentType !== undefined) {
-        releaseCapturedChatString(currentType, budget, JSON.stringify("type").length + 2, true);
-        delete current.type;
-        changed = true;
-      }
-
-      unresolved.add("type");
-    }
+    if (captureChatScalar(current, "type", type, budget)) unresolved.delete("type");
+    else unresolved.add("type");
   }
 
-  changed =
-    captureToolCallPayload(
-      current,
-      "function",
-      functionName,
-      "arguments",
-      functionArguments,
-      unresolved,
-      budget,
-    ) || changed;
+  captureToolCallPayload(
+    current,
+    "function",
+    functionName,
+    "arguments",
+    functionArguments,
+    unresolved,
+    budget,
+  );
+  captureToolCallPayload(current, "custom", customName, "input", customInput, unresolved, budget);
 
-  changed =
-    captureToolCallPayload(
-      current,
-      "custom",
-      customName,
-      "input",
-      customInput,
-      unresolved,
-      budget,
-    ) || changed;
+  state.toolCalls.set(index, current);
 
-  save();
+  if (unresolved.size > 0) state.unresolvedToolScalars.set(index, unresolved);
+  else state.unresolvedToolScalars.delete(index);
 }
 
 function captureFunctionCallDelta(
@@ -1272,24 +1160,9 @@ function captureFunctionCallDelta(
   }
 
   if (name !== undefined) {
-    const currentName = readString(current.name);
-
-    const capturedName =
-      currentName === undefined
-        ? captureChatString(name, budget, JSON.stringify("name").length + 2, true, true)
-        : replaceChatString(currentName, name, budget);
-
-    if (capturedName !== undefined) {
-      current.name = capturedName;
+    if (captureChatScalar(current, "name", name, budget))
       state.unresolvedFunctionScalars.delete("name");
-    } else {
-      if (currentName !== undefined) {
-        releaseCapturedChatString(currentName, budget, JSON.stringify("name").length + 2, true);
-        delete current.name;
-      }
-
-      state.unresolvedFunctionScalars.add("name");
-    }
+    else state.unresolvedFunctionScalars.add("name");
   }
 
   if (!budget.truncated && argumentsText !== undefined) {
@@ -1299,7 +1172,6 @@ function captureFunctionCallDelta(
       argumentsText,
       budget,
       existingArguments === undefined ? JSON.stringify("arguments").length + 2 : 0,
-      existingArguments === undefined,
     );
 
     if (capturedArguments !== undefined)
@@ -1319,38 +1191,12 @@ function chatMessage(state: ChatChoiceState) {
 
   if (state.refusal.length > 0) fields.refusal = state.refusal;
 
-  if (state.functionCall) {
-    const functionCall = { ...state.functionCall };
-
-    if (state.unresolvedFunctionScalars.has("name")) delete functionCall.name;
-    fields.function_call = functionCall;
-  }
+  if (state.functionCall) fields.function_call = state.functionCall;
 
   if (state.toolCalls.size > 0) {
     fields.tool_calls = [...state.toolCalls.entries()]
       .sort(([left], [right]) => left - right)
-      .map(([index, toolCall]) => {
-        const captured = { ...toolCall };
-        const unresolved = state.unresolvedToolScalars.get(index);
-
-        if (unresolved?.has("id")) delete captured.id;
-
-        if (unresolved?.has("type")) delete captured.type;
-
-        if (unresolved?.has("function.name")) {
-          const fn = { ...asRecord(captured.function) };
-          delete fn.name;
-          captured.function = fn;
-        }
-
-        if (unresolved?.has("custom.name")) {
-          const custom = { ...asRecord(captured.custom) };
-          delete custom.name;
-          captured.custom = custom;
-        }
-
-        return captured;
-      });
+      .map(([, toolCall]) => toolCall);
   }
 
   return fields;
@@ -1411,54 +1257,23 @@ function recordChatChunk<T>(
   outputBudget: ChatCaptureBudget,
   finishReasonBudget: ChatCaptureBudget,
   captureOutput: boolean,
-  reportError: (cause: unknown) => void,
 ) {
   const c = asRecord(chunk) ?? {};
-  const fieldReadFailed = { value: false };
   let hasOutput = false;
   let remainingToolCalls = CHAT_STREAM_CAPTURE_MAX_ITEMS;
-  const choices = asArray(readOwn(c, "choices", outputBudget, fieldReadFailed, reportError)) ?? [];
+  const choices = asArray(c.choices) ?? [];
 
   for (const choice of choices.slice(0, CHAT_STREAM_CAPTURE_MAX_ITEMS)) {
     const choiceRecord = asRecord(choice) ?? {};
-    const captureBudget = captureOutput ? outputBudget : undefined;
-
-    const choiceIndex =
-      readNumber(readOwn(choiceRecord, "index", captureBudget, fieldReadFailed, reportError)) ?? 0;
-
-    const delta =
-      asRecord(readOwn(choiceRecord, "delta", captureBudget, fieldReadFailed, reportError)) ?? {};
-
-    const content = readString(
-      readOwn(delta, "content", captureBudget, fieldReadFailed, reportError),
-    );
-
-    const refusal = readString(
-      readOwn(delta, "refusal", captureBudget, fieldReadFailed, reportError),
-    );
-
-    const audio = asRecord(readOwn(delta, "audio", undefined, fieldReadFailed, reportError));
-
-    const audioData = audio
-      ? readString(readOwn(audio, "data", undefined, fieldReadFailed, reportError))
-      : undefined;
-
-    const legacyFunction = asRecord(
-      readOwn(delta, "function_call", captureBudget, fieldReadFailed, reportError),
-    );
-
-    const legacyName = legacyFunction
-      ? readString(readOwn(legacyFunction, "name", captureBudget, fieldReadFailed, reportError))
-      : undefined;
-
-    const legacyArguments = legacyFunction
-      ? readString(
-          readOwn(legacyFunction, "arguments", captureBudget, fieldReadFailed, reportError),
-        )
-      : undefined;
-
-    const toolCallDeltas =
-      asArray(readOwn(delta, "tool_calls", captureBudget, fieldReadFailed, reportError)) ?? [];
+    const choiceIndex = readNumber(choiceRecord.index) ?? 0;
+    const delta = asRecord(choiceRecord.delta) ?? {};
+    const content = readString(delta.content);
+    const refusal = readString(delta.refusal);
+    const audioData = readString(asRecord(delta.audio)?.data);
+    const legacyFunction = asRecord(delta.function_call);
+    const legacyName = readString(legacyFunction?.name);
+    const legacyArguments = readString(legacyFunction?.arguments);
+    const toolCallDeltas = asArray(delta.tool_calls) ?? [];
 
     if (
       (content !== undefined && content.length > 0) ||
@@ -1469,9 +1284,7 @@ function recordChatChunk<T>(
       hasOutput = true;
     }
 
-    const finishReason = readString(
-      readOwn(choiceRecord, "finish_reason", finishReasonBudget, fieldReadFailed, reportError),
-    )?.slice(0, FINISH_REASON_MAX_LENGTH);
+    const finishReason = readString(choiceRecord.finish_reason)?.slice(0, FINISH_REASON_MAX_LENGTH);
 
     if (finishReason !== undefined) {
       unterminatedChoices.delete(choiceIndex);
@@ -1494,7 +1307,6 @@ function recordChatChunk<T>(
       }
     }
 
-    const hadState = states.has(choiceIndex);
     const retainedState = captureOutput ? states.get(choiceIndex) : undefined;
 
     if (retainedState && finishReason !== undefined) retainedState.terminal = true;
@@ -1526,33 +1338,23 @@ function recordChatChunk<T>(
       }
     }
 
-    const role = state
-      ? readString(readOwn(delta, "role", outputBudget, fieldReadFailed, reportError))
-      : undefined;
+    const role = state ? readString(delta.role) : undefined;
 
     if (
       state &&
       role !== undefined &&
       (!state.roleResolved || role !== (state.role ?? "assistant"))
     ) {
+      const structureBytes =
+        JSON.stringify("role").length + (chatStateHasFieldBesidesRole(state) ? 2 : 1);
+
       const capturedRole = state.roleResolved
         ? replaceChatString(state.role ?? "assistant", role, outputBudget)
-        : captureChatString(
-            role,
-            outputBudget,
-            JSON.stringify("role").length + (chatStateHasFieldBesidesRole(state) ? 2 : 1),
-            true,
-            true,
-          );
+        : captureChatString(role, outputBudget, structureBytes, true);
 
       if (capturedRole === undefined) {
         if (state.roleResolved)
-          releaseCapturedChatField(
-            "role",
-            state.role ?? "assistant",
-            outputBudget,
-            chatStateHasFieldBesidesRole(state),
-          );
+          releaseCapturedChatString(state.role ?? "assistant", outputBudget, structureBytes);
         state.role = undefined;
         state.roleResolved = false;
       } else {
@@ -1566,15 +1368,15 @@ function recordChatChunk<T>(
 
       const capturedContent =
         !hasContent && (state.functionCall !== undefined || state.toolCalls.size > 0)
-          ? replaceChatNullWithString(content, outputBudget)
+          ? replaceChatString(null, content, outputBudget)
           : captureChatString(
               content,
               outputBudget,
               hasContent ? 0 : JSON.stringify("content").length + 2,
-              !hasContent,
             );
 
       if (capturedContent !== undefined) state.content += capturedContent;
+      else outputBudget.truncated = true;
     }
 
     if (state && !outputBudget.truncated && refusal) {
@@ -1584,7 +1386,6 @@ function recordChatChunk<T>(
         refusal,
         outputBudget,
         hasRefusal ? 0 : JSON.stringify("refusal").length + 2,
-        !hasRefusal,
       );
 
       if (capturedRefusal !== undefined) state.refusal += capturedRefusal;
@@ -1604,25 +1405,7 @@ function recordChatChunk<T>(
     for (const rawToolCall of retainedToolCallDeltas) {
       if (hasOutput && !state) break;
 
-      const toolCall = readChatToolCallDelta(
-        asRecord(rawToolCall) ?? {},
-        captureBudget,
-        reportError,
-      );
-
-      if (toolCall.readFailed) {
-        if (
-          !hadState &&
-          state &&
-          state.role === undefined &&
-          state.content.length === 0 &&
-          state.refusal.length === 0 &&
-          state.functionCall === undefined &&
-          state.toolCalls.size === 0
-        )
-          states.delete(choiceIndex);
-        break;
-      }
+      const toolCall = readChatToolCallDelta(asRecord(rawToolCall) ?? {});
 
       if (toolCall.functionArguments || toolCall.customInput) hasOutput = true;
 
@@ -1637,19 +1420,10 @@ function recordChatChunk<T>(
     finishReasonBudget.truncated = true;
   }
 
-  const responseId = readString(readOwn(c, "id", undefined, fieldReadFailed, reportError));
-  const responseModel = readString(readOwn(c, "model", undefined, fieldReadFailed, reportError));
-  const usage = chatUsage(readOwn(c, "usage", undefined, fieldReadFailed, reportError));
-
-  if (fieldReadFailed.value) {
-    outputBudget.truncated = true;
-    finishReasonBudget.truncated = true;
-  }
-
   return {
-    responseId,
-    responseModel,
-    usage,
+    responseId: readString(c.id),
+    responseModel: readString(c.model),
+    usage: chatUsage(c.usage),
     hasOutput,
   };
 }
@@ -1737,13 +1511,13 @@ function isSyntheticUsageChunk<T>(chunk: T): boolean {
   return !!c?.usage && (asArray(c.choices)?.length ?? 0) === 0;
 }
 
-function createObservedChatStream(
+function observeChatStream(
   source: Stream<JsonValue>,
   span: SpanHandle,
   startedAt: number,
   end: (fields?: SpanFields) => void,
   hideSyntheticUsage: boolean,
-): Stream<JsonValue> {
+): () => AsyncIterator<JsonValue> {
   const capturePolicy = span.capturePolicy ?? LEGACY_CAPTURE_POLICY;
   const captureOutput = capturePolicy.output;
   const maskOutputWhenIncomplete = capturePolicy.mask;
@@ -1785,7 +1559,6 @@ function createObservedChatStream(
             outputBudget,
             finishReasonBudget,
             captureOutput,
-            reportError,
           );
         } catch (cause) {
           outputBudget.truncated = true;
@@ -1866,7 +1639,7 @@ function createObservedChatStream(
     }
   }
 
-  return new Stream(() => iterator(), source.controller);
+  return iterator;
 }
 
 function markResponsesCaptureIncomplete(fields: SpanFields, maskOutput: boolean): void {
@@ -1878,12 +1651,12 @@ function markResponsesCaptureIncomplete(fields: SpanFields, maskOutput: boolean)
   if (maskOutput) delete fields.output;
 }
 
-function createObservedResponsesStream(
+function observeResponsesStream(
   source: Stream<JsonValue>,
   span: SpanHandle,
   startedAt: number,
   end: (fields?: SpanFields) => void,
-): Stream<JsonValue> {
+): () => AsyncIterator<JsonValue> {
   const capturePolicy = span.capturePolicy ?? LEGACY_CAPTURE_POLICY;
   const maskOutputWhenIncomplete = capturePolicy.mask;
   const reportError = createSpanErrorReporter(span);
@@ -1987,7 +1760,7 @@ function createObservedResponsesStream(
     }
   }
 
-  return new Stream(() => iterator(), source.controller);
+  return iterator;
 }
 
 function responseEventHasOutput(event: JsonRecord): boolean {
@@ -2029,7 +1802,7 @@ function serializedJsonCharacterLength(character: string): number {
 }
 
 /** Cuts text so that its JSON string, without the quotes, is at most `maxContentLength` UTF-8 bytes. */
-function boundedTranscriptText(value: string, maxContentLength: number) {
+function boundedText(value: string, maxContentLength: number) {
   let cutoff = 0;
   let serializedLength = 0;
 
@@ -2047,13 +1820,13 @@ function boundedTranscriptText(value: string, maxContentLength: number) {
   return { value, serializedLength, truncated: false };
 }
 
-function createObservedMediaStream(
+function observeMediaStream(
   source: Stream<JsonValue>,
   operation: "images" | "transcriptions",
   span: SpanHandle,
   startedAt: number,
   end: (fields?: SpanFields) => void,
-): Stream<JsonValue> {
+): () => AsyncIterator<JsonValue> {
   const capturePolicy = span.capturePolicy ?? LEGACY_CAPTURE_POLICY;
   const captureOutput = capturePolicy.output;
   const maskOutputWhenIncomplete = capturePolicy.mask;
@@ -2136,7 +1909,7 @@ function createObservedMediaStream(
             incrementalText &&
             !deltaCaptureStopped
           ) {
-            const capture = boundedTranscriptText(
+            const capture = boundedText(
               incrementalText,
               Math.max(retained.limit - retained.bytes, 0),
             );
@@ -2148,7 +1921,7 @@ function createObservedMediaStream(
           }
 
           if (completeText !== undefined) {
-            const capture = boundedTranscriptText(completeText, Math.max(retained.limit - 2, 0));
+            const capture = boundedText(completeText, Math.max(retained.limit - 2, 0));
             terminalText = capture.value;
             captureTruncated = capture.truncated;
             textChunks.length = 0;
@@ -2190,7 +1963,7 @@ function createObservedMediaStream(
     }
   }
 
-  return new Stream(() => iterator(), source.controller);
+  return iterator;
 }
 
 function wrapStream<T>(
@@ -2213,22 +1986,20 @@ function wrapStream<T>(
 
   const end = endOnce(span);
   const source = value as Stream<JsonValue>;
-  let observed: Stream<JsonValue>;
+  let iterator: () => AsyncIterator<JsonValue>;
 
   if (operation === "chat") {
-    observed = createObservedChatStream(source, span, startedAt, end, injectedUsage);
+    iterator = observeChatStream(source, span, startedAt, end, injectedUsage);
   } else if (operation === "images" || operation === "transcriptions") {
-    observed = createObservedMediaStream(source, operation, span, startedAt, end);
+    iterator = observeMediaStream(source, operation, span, startedAt, end);
   } else {
-    observed = createObservedResponsesStream(source, span, startedAt, end);
+    iterator = observeResponsesStream(source, span, startedAt, end);
   }
 
   const StreamConstructor = source.constructor as new (
     iterator: () => AsyncIterator<JsonValue>,
     controller: AbortController,
   ) => Stream<JsonValue>;
-
-  const iterator = () => observed[Symbol.asyncIterator]();
 
   return new StreamConstructor(iterator, source.controller);
 }
@@ -2247,104 +2018,54 @@ function withChatUsageInjection(body: JsonRecord) {
   };
 }
 
-function wrapCreate<Fn extends (...args: never[]) => JsonValue | Promise<JsonValue>>(
-  original: Fn,
+function traced(
   operation: Operation,
-  mapRequest: (body: JsonRecord) => RequestMapping,
+  mapRequest: (body: JsonRecord, args: JsonValue[]) => RequestMapping,
   mapResponse: <R>(response: R) => SpanFields,
-  provider: ProviderResolver,
-  injectUsage: boolean,
-): Fn {
-  if (isWrapped(original)) return original;
+  injectUsage = false,
+): MethodWrapper {
+  return (original, provider) => {
+    if (isWrapped(original)) return original;
 
-  const wrapped = function <This>(this: This, ...args: JsonValue[]) {
-    const originalBody = asRecord(args[0]) ?? {};
-    const streaming = originalBody.stream === true;
+    const wrapped = function <This>(this: This, ...args: JsonValue[]) {
+      const originalBody = asRecord(args[0]) ?? {};
+      const streaming = originalBody.stream === true;
 
-    const { body, injected } =
-      operation === "chat" && streaming && injectUsage
-        ? withChatUsageInjection(originalBody)
-        : { body: originalBody, injected: false };
+      const { body, injected } =
+        streaming && injectUsage
+          ? withChatUsageInjection(originalBody)
+          : { body: originalBody, injected: false };
 
-    const callArgs = body === originalBody ? args : [body, ...args.slice(1)];
-    const request = mapRequest(body);
-    const span = startRequestSpan(request.name, { ...request.fields, provider: provider(this) });
-    const end = endOnce(span);
-    const startedAt = performance.now();
+      const callArgs = body === originalBody ? args : [body, ...args.slice(1)];
+      const request = mapRequest(body, args);
+      const span = startRequestSpan(request.name, { ...request.fields, provider: provider(this) });
+      const end = endOnce(span);
+      const startedAt = performance.now();
 
-    try {
-      const result = original.apply(this, callArgs as never[]);
-      const promise = result instanceof Promise ? result : Promise.resolve(result);
+      try {
+        const result = original.apply(this, callArgs as never[]);
+        const promise = result instanceof Promise ? result : Promise.resolve(result);
 
-      return makeTracedPromise(promise, {
-        end,
-        span,
-        startedAt,
-        streaming,
-        operation,
-        injectedUsage: injected,
-        mapResponse,
-      });
-    } catch (cause) {
-      end({ error: asError(cause) });
-      throw cause;
-    }
-  };
+        return makeTracedPromise(promise, {
+          end,
+          span,
+          startedAt,
+          streaming,
+          operation,
+          injectedUsage: injected,
+          mapResponse,
+        });
+      } catch (cause) {
+        end({ error: asError(cause) });
+        throw cause;
+      }
+    };
 
-  const marked = markWrapped(wrapped as WrappedFunction, original);
-
-  return marked as Fn;
-}
-
-function wrapLifecycleMethod<Fn extends (...args: never[]) => JsonValue | Promise<JsonValue>>(
-  original: Fn,
-  request: (args: JsonValue[]) => RequestMapping,
-  response: <R>(value: R) => SpanFields,
-  provider: ProviderResolver,
-): Fn {
-  if (isWrapped(original)) return original;
-
-  const wrapped = function <This>(this: This, ...args: JsonValue[]) {
-    const mapping = request(args);
-    const span = startRequestSpan(mapping.name, { ...mapping.fields, provider: provider(this) });
-    const end = endOnce(span);
-
-    try {
-      const result = original.apply(this, args as never[]);
-      const promise = result instanceof Promise ? result : Promise.resolve(result);
-
-      return makeTracedPromise(promise, {
-        end,
-        span,
-        startedAt: performance.now(),
-        streaming: false,
-        operation: "responses",
-        injectedUsage: false,
-        mapResponse: response,
-      });
-    } catch (cause) {
-      end({ error: asError(cause) });
-      throw cause;
-    }
-  };
-
-  return markWrapped(wrapped as WrappedFunction, original) as Fn;
-}
-
-function responseRetrieveRequest<T>(responseId: T): RequestMapping {
-  return {
-    name: "chat unknown",
-    fields: {
-      type: "generation",
-      responseId: readString(responseId),
-    },
+    return markWrapped(wrapped as WrappedFunction, original);
   };
 }
 
-function wrapResponseRetrieve<Fn extends (...args: never[]) => JsonValue | Promise<JsonValue>>(
-  original: Fn,
-  provider: ProviderResolver,
-): Fn {
+function wrapResponseRetrieve(original: Method, provider: ProviderResolver): WrappedFunction {
   if (isWrapped(original)) return original;
 
   const wrapped = function <This>(this: This, ...args: JsonValue[]) {
@@ -2356,8 +2077,12 @@ function wrapResponseRetrieve<Fn extends (...args: never[]) => JsonValue | Promi
       return original.apply(this, args as never[]);
     }
 
-    const request = responseRetrieveRequest(args[0]);
-    const span = startSpan(request.name, { ...request.fields, provider: provider(this) });
+    const span = startSpan("chat unknown", {
+      type: "generation",
+      responseId: readString(args[0]),
+      provider: provider(this),
+    });
+
     const end = endOnce(span);
     const startedAt = performance.now();
 
@@ -2380,17 +2105,83 @@ function wrapResponseRetrieve<Fn extends (...args: never[]) => JsonValue | Promi
     }
   };
 
-  return markWrapped(wrapped as WrappedFunction, original) as Fn;
+  return markWrapped(wrapped as WrappedFunction, original);
 }
 
-function patchInstanceMethod<T extends JsonRecord>(
-  target: T,
-  key: keyof T,
-  operation: Operation,
-  request: (body: JsonRecord) => RequestMapping,
-  response: <R>(value: R) => SpanFields,
-  injectUsage: boolean,
-): void {
+function tracedMethods(injectUsage: boolean): Array<[TracedResource, string, MethodWrapper]> {
+  return [
+    ["completions", "create", traced("chat", chatRequest, chatResponse, injectUsage)],
+    ["responses", "create", traced("responses", responsesRequest, responsesResponse)],
+    ["responses", "retrieve", wrapResponseRetrieve],
+    ["embeddings", "create", traced("embeddings", embeddingsRequest, embeddingsResponse)],
+    ["images", "generate", traced("images", imageRequest, imageResponse)],
+    ["images", "edit", traced("images", imageRequest, imageResponse)],
+    ["images", "createVariation", traced("images", imageRequest, imageResponse)],
+    [
+      "speech",
+      "create",
+      traced(
+        "responses",
+        (body) => audioRequest(body, "speech", "speech"),
+        () => ({}),
+      ),
+    ],
+    [
+      "transcriptions",
+      "create",
+      traced(
+        "transcriptions",
+        (body) => audioRequest(body, "transcription", "text"),
+        transcriptionResponse,
+      ),
+    ],
+    [
+      "translations",
+      "create",
+      traced(
+        "responses",
+        (body) => audioRequest(body, "translation", "text"),
+        transcriptionResponse,
+      ),
+    ],
+    ["videos", "create", traced("responses", videoCreateRequest, videoResponse)],
+    [
+      "videos",
+      "retrieve",
+      traced(
+        "responses",
+        (_body, args) => generationRequest({}, "video", "video", { video_id: args[0] }),
+        videoResponse,
+      ),
+    ],
+    [
+      "batches",
+      "create",
+      traced("responses", (body) => batchRequest(body, "create"), batchResponse),
+    ],
+    [
+      "batches",
+      "retrieve",
+      traced(
+        "responses",
+        (_body, args) => batchRequest({ batch_id: args[0] }, "retrieve"),
+        batchResponse,
+      ),
+    ],
+    [
+      "batches",
+      "cancel",
+      traced(
+        "responses",
+        (_body, args) => batchRequest({ batch_id: args[0] }, "cancel"),
+        batchResponse,
+      ),
+    ],
+  ];
+}
+
+function patchInstance(resource: object, key: string, wrap: MethodWrapper): void {
+  const target = resource as Record<string, WrappedFunction | undefined>;
   const current = target[key];
 
   // An own wrapper means this instance is already instrumented. A wrapper
@@ -2401,108 +2192,16 @@ function patchInstanceMethod<T extends JsonRecord>(
   const original = isWrapped(current) ? current[ORIGINAL] : current;
 
   if (!(original instanceof Function)) return;
-  const bound: (...args: never[]) => JsonValue | Promise<JsonValue> = original.bind(target);
-
-  const wrapped = wrapCreate(
-    bound,
-    operation,
-    request,
-    response,
-    () => providerForResource(target),
-    injectUsage,
-  );
-
-  Object.assign(target, { [key]: wrapped });
+  target[key] = wrap(original.bind(target), () => providerForResource(target));
 }
 
-function patchResponseRetrieveInstance(target: JsonRecord & { retrieve?: WrappedFunction }): void {
-  const current = target["retrieve"];
-
-  if (isWrapped(current) && Object.prototype.hasOwnProperty.call(target, "retrieve")) return;
-  const original = isWrapped(current) ? current[ORIGINAL] : current;
-
-  if (!(original instanceof Function)) return;
-  target["retrieve"] = wrapResponseRetrieve(
-    original.bind(target) as (...args: never[]) => JsonValue,
-    () => providerForResource(target),
-  );
-}
-
-function patchLifecycleInstance(
-  target: JsonRecord,
-  key: string,
-  request: (args: JsonValue[]) => RequestMapping,
-  response: <R>(value: R) => SpanFields,
-): void {
-  const current = target[key];
-
-  if (isWrapped(current) && Object.prototype.hasOwnProperty.call(target, key)) return;
-  const original = isWrapped(current) ? current[ORIGINAL] : current;
-
-  if (!(original instanceof Function)) return;
-  Object.assign(target, {
-    [key]: wrapLifecycleMethod(original.bind(target) as WrappedFunction, request, response, () =>
-      providerForResource(target),
-    ),
-  });
-}
-
-function patchResponseRetrievePrototype(): () => void {
-  const rawPrototype: unknown = Responses.prototype;
-  const prototype = rawPrototype as JsonRecord & { retrieve?: WrappedFunction };
-  const original = prototype.retrieve;
-
-  if (!(original instanceof Function)) return () => {};
-
-  const wrapped = wrapResponseRetrieve(original, providerForResource);
-  prototype.retrieve = wrapped;
-
-  return () => {
-    if (prototype.retrieve === wrapped) prototype.retrieve = original;
-  };
-}
-
-function patchPrototype(
-  klass: { prototype: object },
-  key: string,
-  operation: Operation,
-  request: (body: JsonRecord) => RequestMapping,
-  response: <R>(value: R) => SpanFields,
-  injectUsage: boolean,
-): () => void {
-  const prototype = klass.prototype as JsonRecord & { [key: string]: WrappedFunction | undefined };
-  const original = prototype[key];
-
-  if (!(original instanceof Function)) return () => {};
-
-  const wrapped = wrapCreate(
-    original,
-    operation,
-    request,
-    response,
-    providerForResource,
-    injectUsage,
-  );
-
-  prototype[key] = wrapped;
-
-  return () => {
-    if (prototype[key] === wrapped) prototype[key] = original;
-  };
-}
-
-function patchLifecyclePrototype(
-  klass: { prototype: object },
-  key: string,
-  request: (args: JsonValue[]) => RequestMapping,
-  response: <R>(value: R) => SpanFields,
-): () => void {
+function patchClass(klass: { prototype: object }, key: string, wrap: MethodWrapper): () => void {
   const prototype = klass.prototype as Record<string, WrappedFunction | undefined>;
   const original = prototype[key];
 
   if (!(original instanceof Function)) return () => {};
 
-  const wrapped = wrapLifecycleMethod(original, request, response, providerForResource);
+  const wrapped = wrap(original, providerForResource);
   prototype[key] = wrapped;
 
   return () => {
@@ -2542,7 +2241,6 @@ interface RealtimeOutputState {
   itemBytes: Map<number, number>;
   capture: StreamCapture;
   truncated: boolean;
-  stopped: boolean;
 }
 
 /** An event id for a response.create, which the server names in its error when it rejects one. */
@@ -2601,11 +2299,6 @@ const realtimeOutputIndex = (event: JsonRecord): number | undefined => {
     : undefined;
 };
 
-const stopRealtimeOutputCapture = (state: RealtimeOutputState) => {
-  state.truncated = true;
-  state.stopped = true;
-};
-
 const jsonByteLength = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)).length;
 
 const setRealtimeItem = (state: RealtimeOutputState, index: number, item: JsonRecord) => {
@@ -2615,7 +2308,7 @@ const setRealtimeItem = (state: RealtimeOutputState, index: number, item: JsonRe
   const nextBytes = state.capture.bytes - previousBytes + itemBytes + separatorBytes;
 
   if (nextBytes > state.capture.limit) {
-    stopRealtimeOutputCapture(state);
+    state.truncated = true;
 
     return false;
   }
@@ -2633,24 +2326,6 @@ const refreshRealtimeItemBytes = (state: RealtimeOutputState, index: number) => 
   return item ? setRealtimeItem(state, index, item) : false;
 };
 
-const serializedJsonUtf8Length = (character: string) => {
-  const code = character.codePointAt(0)!;
-
-  if (character === '"' || character === "\\") return 2;
-
-  if (code === 0x08 || code === 0x09 || code === 0x0a || code === 0x0c || code === 0x0d) return 2;
-
-  if (code <= 0x1f || (code >= 0xd800 && code <= 0xdfff)) return 6;
-
-  if (code <= 0x7f) return 1;
-
-  if (code <= 0x7ff) return 2;
-
-  if (code <= 0xffff) return 3;
-
-  return 4;
-};
-
 const appendRealtimeText = (
   state: RealtimeOutputState,
   index: number,
@@ -2661,29 +2336,19 @@ const appendRealtimeText = (
   const overhead = current === undefined ? jsonByteLength({ [key]: "" }) - 1 : 0;
 
   if (state.capture.bytes + overhead > state.capture.limit) {
-    stopRealtimeOutputCapture(state);
+    state.truncated = true;
 
     return current;
   }
 
-  const available = Math.max(0, state.capture.limit - state.capture.bytes - overhead);
-  let used = 0;
-  let cutoff = 0;
+  const text = boundedText(value, state.capture.limit - state.capture.bytes - overhead);
+  const addedBytes = overhead + text.serializedLength;
+  state.capture.bytes += addedBytes;
+  state.itemBytes.set(index, (state.itemBytes.get(index) ?? 0) + addedBytes);
 
-  for (const character of value) {
-    const length = serializedJsonUtf8Length(character);
+  if (text.truncated) state.truncated = true;
 
-    if (used + length > available) break;
-    used += length;
-    cutoff += character.length;
-  }
-
-  state.capture.bytes += overhead + used;
-  state.itemBytes.set(index, (state.itemBytes.get(index) ?? 0) + overhead + used);
-
-  if (cutoff < value.length) stopRealtimeOutputCapture(state);
-
-  return `${current ?? ""}${value.slice(0, cutoff)}`;
+  return `${current ?? ""}${text.value}`;
 };
 
 const realtimeOutputCapture = (state: RealtimeOutputState | undefined) => {
@@ -2718,7 +2383,7 @@ const realtimeItem = (
   const index = realtimeOutputIndex(event);
 
   if (index === undefined) {
-    stopRealtimeOutputCapture(state);
+    state.truncated = true;
 
     return undefined;
   }
@@ -2748,7 +2413,7 @@ const realtimeContentPart = (state: RealtimeOutputState, event: JsonRecord) => {
     contentIndex! < 0 ||
     contentIndex! >= REALTIME_CAPTURE_MAX_ITEMS
   ) {
-    stopRealtimeOutputCapture(state);
+    state.truncated = true;
 
     return undefined;
   }
@@ -2758,7 +2423,7 @@ const realtimeContentPart = (state: RealtimeOutputState, event: JsonRecord) => {
 
   if (currentPart && !Array.isArray(currentContent?.[contentIndex!])) return currentPart;
 
-  if (state.stopped) return undefined;
+  if (state.truncated) return undefined;
 
   const content = [...(currentContent ?? [])];
 
@@ -2773,6 +2438,31 @@ const realtimeContentPart = (state: RealtimeOutputState, event: JsonRecord) => {
   return part;
 };
 
+/** Appends a delta event's text to `target[key]`, or replaces it with a done event's text. */
+const updateRealtimeText = (
+  state: RealtimeOutputState,
+  event: JsonRecord,
+  target: JsonRecord,
+  key: "text" | "transcript" | "arguments",
+) => {
+  const index = realtimeOutputIndex(event)!;
+  const done = readString(event.type)?.endsWith(".done");
+  const text = readString(done ? event[key] : event.delta);
+
+  if (text === undefined) return;
+
+  if (!done) {
+    target[key] = appendRealtimeText(state, index, readString(target[key]), key, text);
+
+    return;
+  }
+
+  const previous = target[key];
+  target[key] = text;
+
+  if (!refreshRealtimeItemBytes(state, index)) target[key] = previous;
+};
+
 const updateRealtimeOutput = (state: RealtimeOutputState, event: JsonRecord) => {
   if (typeof event.type !== "string") return;
   const type = event.type;
@@ -2782,7 +2472,7 @@ const updateRealtimeOutput = (state: RealtimeOutputState, event: JsonRecord) => 
     const snapshot = capturedRealtimeRecord(event.item);
 
     if (index === undefined) {
-      stopRealtimeOutputCapture(state);
+      state.truncated = true;
 
       return;
     }
@@ -2791,7 +2481,7 @@ const updateRealtimeOutput = (state: RealtimeOutputState, event: JsonRecord) => 
       if (!setRealtimeItem(state, index, snapshot.record)) return;
     }
 
-    if (snapshot.truncated) stopRealtimeOutputCapture(state);
+    if (snapshot.truncated) state.truncated = true;
   } else if (type === "response.content_part.added" || type === "response.content_part.done") {
     const part = realtimeContentPart(state, event);
     const snapshot = capturedRealtimeRecord(event.part);
@@ -2812,9 +2502,9 @@ const updateRealtimeOutput = (state: RealtimeOutputState, event: JsonRecord) => 
       }
     }
 
-    if (snapshot.truncated) stopRealtimeOutputCapture(state);
+    if (snapshot.truncated) state.truncated = true;
   } else if (type === "response.output_text.delta" || type === "response.output_text.done") {
-    if (state.stopped && type.endsWith(".delta")) return;
+    if (state.truncated && type.endsWith(".delta")) return;
     const part = realtimeContentPart(state, event);
 
     if (part) {
@@ -2824,26 +2514,13 @@ const updateRealtimeOutput = (state: RealtimeOutputState, event: JsonRecord) => 
         if (!refreshRealtimeItemBytes(state, realtimeOutputIndex(event)!)) return;
       }
 
-      const text = type.endsWith(".done") ? readString(event.text) : readString(event.delta);
-
-      if (text !== undefined) {
-        const index = realtimeOutputIndex(event)!;
-
-        if (type.endsWith(".done")) {
-          const previousText = part.text;
-          part.text = text;
-
-          if (!refreshRealtimeItemBytes(state, index)) part.text = previousText;
-        } else {
-          part.text = appendRealtimeText(state, index, readString(part.text), "text", text);
-        }
-      }
+      updateRealtimeText(state, event, part, "text");
     }
   } else if (
     type === "response.output_audio_transcript.delta" ||
     type === "response.output_audio_transcript.done"
   ) {
-    if (state.stopped && type.endsWith(".delta")) return;
+    if (state.truncated && type.endsWith(".delta")) return;
     const part = realtimeContentPart(state, event);
 
     if (part) {
@@ -2853,34 +2530,13 @@ const updateRealtimeOutput = (state: RealtimeOutputState, event: JsonRecord) => 
         if (!refreshRealtimeItemBytes(state, realtimeOutputIndex(event)!)) return;
       }
 
-      const transcript = type.endsWith(".done")
-        ? readString(event.transcript)
-        : readString(event.delta);
-
-      if (transcript !== undefined) {
-        const index = realtimeOutputIndex(event)!;
-
-        if (type.endsWith(".done")) {
-          const previousTranscript = part.transcript;
-          part.transcript = transcript;
-
-          if (!refreshRealtimeItemBytes(state, index)) part.transcript = previousTranscript;
-        } else {
-          part.transcript = appendRealtimeText(
-            state,
-            index,
-            readString(part.transcript),
-            "transcript",
-            transcript,
-          );
-        }
-      }
+      updateRealtimeText(state, event, part, "transcript");
     }
   } else if (
     type === "response.function_call_arguments.delta" ||
     type === "response.function_call_arguments.done"
   ) {
-    if (state.stopped && type.endsWith(".delta")) return;
+    if (state.truncated && type.endsWith(".delta")) return;
     const item = realtimeItem(state, event, "function_call");
 
     if (item) {
@@ -2908,55 +2564,16 @@ const updateRealtimeOutput = (state: RealtimeOutputState, event: JsonRecord) => 
         return;
       }
 
-      const value = type.endsWith(".done") ? readString(event.arguments) : readString(event.delta);
-
-      if (value !== undefined) {
-        if (type.endsWith(".done")) {
-          const previousArguments = item.arguments;
-          item.arguments = value;
-
-          if (!refreshRealtimeItemBytes(state, index)) item.arguments = previousArguments;
-        } else {
-          item.arguments = appendRealtimeText(
-            state,
-            index,
-            readString(item.arguments),
-            "arguments",
-            value,
-          );
-        }
-      }
+      updateRealtimeText(state, event, item, "arguments");
     }
   } else if (
     type === "response.mcp_call_arguments.delta" ||
     type === "response.mcp_call_arguments.done"
   ) {
-    if (state.stopped && type.endsWith(".delta")) return;
+    if (state.truncated && type.endsWith(".delta")) return;
     const item = realtimeItem(state, event, "mcp_call");
 
-    if (item) {
-      const index = realtimeOutputIndex(event)!;
-      const value = type.endsWith(".done") ? readString(event.arguments) : readString(event.delta);
-
-      if (value !== undefined) {
-        if (type.endsWith(".done")) {
-          const previousArguments = item.arguments;
-          item.arguments = value;
-
-          if (!refreshRealtimeItemBytes(state, index)) item.arguments = previousArguments;
-        } else {
-          item.arguments = appendRealtimeText(
-            state,
-            index,
-            readString(item.arguments),
-            "arguments",
-            value,
-          );
-        }
-      }
-    }
-  } else {
-    return;
+    if (item) updateRealtimeText(state, event, item, "arguments");
   }
 };
 
@@ -3348,13 +2965,7 @@ export function wrapOpenAIRealtime<T extends OpenAIRealtimeEmitter>(
       } else newItemsDropped = true;
     }
 
-    if (event?.type !== "response.create") {
-      originalSend(value);
-
-      return;
-    }
-
-    if (closed) {
+    if (event?.type !== "response.create" || closed) {
       originalSend(value);
 
       return;
@@ -3482,7 +3093,6 @@ export function wrapOpenAIRealtime<T extends OpenAIRealtimeEmitter>(
             itemBytes: new Map(),
             capture: new StreamCapture(2),
             truncated: false,
-            stopped: false,
           }
         : undefined,
     });
@@ -3545,122 +3155,21 @@ export function wrapOpenAI<T extends OpenAIClient>(
   options?: InstrumentOpenAIOptions,
 ): T {
   if (wrappedClients.has(client)) return client;
-  const injectUsage = options?.injectStreamUsage === true;
-  const rawCompletions: unknown = client.chat.completions;
-  const completions = rawCompletions as JsonRecord & { create?: WrappedFunction };
-  const rawResponses: unknown = client.responses;
 
-  const responses = rawResponses as JsonRecord & {
-    create?: WrappedFunction;
-    retrieve?: WrappedFunction;
+  const resources: Record<TracedResource, object> = {
+    completions: client.chat.completions,
+    responses: client.responses,
+    embeddings: client.embeddings,
+    images: client.images ?? {},
+    speech: client.audio?.speech ?? {},
+    transcriptions: client.audio?.transcriptions ?? {},
+    translations: client.audio?.translations ?? {},
+    videos: client.videos ?? {},
+    batches: client.batches ?? {},
   };
 
-  const rawEmbeddings: unknown = client.embeddings;
-  const embeddings = rawEmbeddings as JsonRecord & { create?: WrappedFunction };
-  patchInstanceMethod(completions, "create", "chat", chatRequest, chatResponse, injectUsage);
-  patchInstanceMethod(
-    responses,
-    "create",
-    "responses",
-    responsesRequest,
-    responsesResponse,
-    injectUsage,
-  );
-  patchResponseRetrieveInstance(responses);
-  patchInstanceMethod(
-    embeddings,
-    "create",
-    "embeddings",
-    embeddingsRequest,
-    embeddingsResponse,
-    injectUsage,
-  );
-  const images = asRecord(client.images);
-
-  if (images) {
-    for (const key of ["generate", "edit", "createVariation"] as const) {
-      patchInstanceMethod(images, key, "images", imageRequest, imageResponse, injectUsage);
-    }
-  }
-
-  const audio = client.audio;
-  const speech = asRecord(audio?.speech);
-  const transcriptions = asRecord(audio?.transcriptions);
-  const translations = asRecord(audio?.translations);
-
-  if (speech) {
-    patchInstanceMethod(
-      speech,
-      "create",
-      "responses",
-      (body) => audioRequest(body, "speech", "speech"),
-      () => ({}),
-      injectUsage,
-    );
-  }
-
-  if (transcriptions) {
-    patchInstanceMethod(
-      transcriptions,
-      "create",
-      "transcriptions",
-      (body) => audioRequest(body, "transcription", "text"),
-      transcriptionResponse,
-      injectUsage,
-    );
-  }
-
-  if (translations) {
-    patchInstanceMethod(
-      translations,
-      "create",
-      "responses",
-      (body) => audioRequest(body, "translation", "text"),
-      transcriptionResponse,
-      injectUsage,
-    );
-  }
-
-  const videos = asRecord(client.videos);
-
-  if (videos) {
-    patchInstanceMethod(
-      videos,
-      "create",
-      "responses",
-      videoCreateRequest,
-      videoResponse,
-      injectUsage,
-    );
-    patchLifecycleInstance(
-      videos,
-      "retrieve",
-      (args) => generationRequest({ model: undefined }, "video", "video", { video_id: args[0] }),
-      videoResponse,
-    );
-  }
-
-  const batches = asRecord(client.batches);
-
-  if (batches) {
-    patchInstanceMethod(
-      batches,
-      "create",
-      "responses",
-      (body) => batchRequest(body, "create"),
-      batchResponse,
-      injectUsage,
-    );
-
-    for (const key of ["retrieve", "cancel"] as const) {
-      patchLifecycleInstance(
-        batches,
-        key,
-        (args) => batchRequest({ batch_id: args[0] }, key),
-        batchResponse,
-      );
-    }
-  }
+  for (const [resource, key, wrap] of tracedMethods(options?.injectStreamUsage === true))
+    patchInstance(resources[resource], key, wrap);
 
   wrappedClients.add(client);
 
@@ -3669,97 +3178,22 @@ export function wrapOpenAI<T extends OpenAIClient>(
 
 export function instrumentOpenAI(options?: InstrumentOpenAIOptions): void {
   if (installed) return;
-  const injectUsage = options?.injectStreamUsage === true;
-  const videos = (OpenAI as { Videos?: unknown }).Videos;
 
-  const videoClass = typeof videos === "function" ? videos : undefined;
+  const classes: Record<TracedResource, { prototype: object }> = {
+    completions: Completions,
+    responses: Responses,
+    embeddings: Embeddings,
+    images: Images,
+    speech: Speech,
+    transcriptions: Transcriptions,
+    translations: Translations,
+    videos: (OpenAI as { Videos?: { prototype: object } }).Videos ?? { prototype: {} },
+    batches: Batches,
+  };
 
-  restorePatches = [
-    patchPrototype(Completions, "create", "chat", chatRequest, chatResponse, injectUsage),
-    patchPrototype(
-      Responses,
-      "create",
-      "responses",
-      responsesRequest,
-      responsesResponse,
-      injectUsage,
-    ),
-    patchResponseRetrievePrototype(),
-    patchPrototype(
-      Embeddings,
-      "create",
-      "embeddings",
-      embeddingsRequest,
-      embeddingsResponse,
-      injectUsage,
-    ),
-    patchPrototype(Images, "generate", "images", imageRequest, imageResponse, injectUsage),
-    patchPrototype(Images, "edit", "images", imageRequest, imageResponse, injectUsage),
-    patchPrototype(Images, "createVariation", "images", imageRequest, imageResponse, injectUsage),
-    patchPrototype(
-      Speech,
-      "create",
-      "responses",
-      (body) => audioRequest(body, "speech", "speech"),
-      () => ({}),
-      injectUsage,
-    ),
-    patchPrototype(
-      Transcriptions,
-      "create",
-      "transcriptions",
-      (body) => audioRequest(body, "transcription", "text"),
-      transcriptionResponse,
-      injectUsage,
-    ),
-    patchPrototype(
-      Translations,
-      "create",
-      "responses",
-      (body) => audioRequest(body, "translation", "text"),
-      transcriptionResponse,
-      injectUsage,
-    ),
-    ...(videoClass
-      ? [
-          patchPrototype(
-            videoClass,
-            "create",
-            "responses",
-            videoCreateRequest,
-            videoResponse,
-            injectUsage,
-          ),
-          patchLifecyclePrototype(
-            videoClass,
-            "retrieve",
-            (args) =>
-              generationRequest({ model: undefined }, "video", "video", { video_id: args[0] }),
-            videoResponse,
-          ),
-        ]
-      : []),
-    patchPrototype(
-      Batches,
-      "create",
-      "responses",
-      (body) => batchRequest(body, "create"),
-      batchResponse,
-      injectUsage,
-    ),
-    patchLifecyclePrototype(
-      Batches,
-      "retrieve",
-      (args) => batchRequest({ batch_id: args[0] }, "retrieve"),
-      batchResponse,
-    ),
-    patchLifecyclePrototype(
-      Batches,
-      "cancel",
-      (args) => batchRequest({ batch_id: args[0] }, "cancel"),
-      batchResponse,
-    ),
-  ];
+  restorePatches = tracedMethods(options?.injectStreamUsage === true).map(([resource, key, wrap]) =>
+    patchClass(classes[resource], key, wrap),
+  );
   installed = true;
 }
 
