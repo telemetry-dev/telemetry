@@ -16,6 +16,7 @@ import { afterEach, expect, test, vi } from "vitest";
 
 import { AgentStreamState } from "../src/agent-handlers.ts";
 import {
+  type BedrockInstrumentationOptions,
   instrumentBedrockAgents,
   uninstrumentBedrockAgents,
   wrapBedrockAgents,
@@ -27,6 +28,8 @@ import {
   collect,
   jsonAttr,
   jsonRequestHandler,
+  mapperBroke,
+  recordingMask,
   setup,
   streamOf,
   teardown,
@@ -37,6 +40,16 @@ afterEach(async () => {
   uninstrumentBedrockAgents();
   vi.restoreAllMocks();
 });
+
+async function invokeAgent(events: unknown[], options?: BedrockInstrumentationOptions) {
+  const client = wrapBedrockAgents(new FakeClient([{ completion: streamOf(events) }]), options);
+
+  const response = (await client.send(
+    new InvokeAgentCommand({ agentId: "agent-1", agentAliasId: "a", sessionId: "s" }),
+  )) as { completion: AsyncIterable<unknown> };
+
+  return collect(response.completion);
+}
 
 test("InvokeAgent aggregates trace usage and return control", async () => {
   const spans = setup();
@@ -331,15 +344,9 @@ test.each([
       (event) => event.trace?.trace,
     );
 
-    const client = wrapBedrockAgents(new FakeClient([{ completion: streamOf(events) }]), {
-      captureAgentTrace: true,
-    });
-
-    const response = (await client.send(
-      new InvokeAgentCommand({ agentId: "agent-1", agentAliasId: "a", sessionId: "s" }),
-    )) as { completion: AsyncIterable<unknown> };
-
-    expect(await collect(response.completion)).toEqual(agentTraceEvents(prompt));
+    expect(await invokeAgent(events, { captureAgentTrace: true })).toEqual(
+      agentTraceEvents(prompt),
+    );
 
     const input = <T>(value: T, withheld?: unknown) => (keepsInput ? value : withheld);
     const output = <T>(value: T, withheld?: unknown) => (keepsOutput ? value : withheld);
@@ -485,26 +492,10 @@ test.each([
   async (_, options, reason) => {
     const spans = setup(options);
 
-    const client = wrapBedrockAgents(
-      new FakeClient([
-        {
-          completion: streamOf([
-            {
-              trace: {
-                trace: { failureTrace: { failureCode: 500, failureReason: "FAILURE_TEXT" } },
-              },
-            },
-          ]),
-        },
-      ]),
+    await invokeAgent(
+      [{ trace: { trace: { failureTrace: { failureCode: 500, failureReason: "FAILURE_TEXT" } } } }],
       { captureAgentTrace: false },
     );
-
-    const response = (await client.send(
-      new InvokeAgentCommand({ agentId: "agent-1", agentAliasId: "a", sessionId: "s" }),
-    )) as { completion: AsyncIterable<unknown> };
-
-    await collect(response.completion);
 
     const [span] = spans.getFinishedSpans();
     expect(span.attributes["td.metadata.agent_trace"]).toBeUndefined();
@@ -519,33 +510,11 @@ test.each([false, true])(
   async (masked) => {
     const seen: string[] = [];
 
-    const spans = setup(
-      masked
-        ? {
-            mask: (value) => {
-              seen.push(JSON.stringify(value));
+    const spans = setup(masked ? { mask: recordingMask(seen) } : {});
 
-              return value;
-            },
-          }
-        : {},
+    await invokeAgent(
+      Array.from({ length: 1_100 }, () => ({ chunk: { bytes: bytes("x".repeat(100)) } })),
     );
-
-    const client = wrapBedrockAgents(
-      new FakeClient([
-        {
-          completion: streamOf(
-            Array.from({ length: 1_100 }, () => ({ chunk: { bytes: bytes("x".repeat(100)) } })),
-          ),
-        },
-      ]),
-    );
-
-    const response = (await client.send(
-      new InvokeAgentCommand({ agentId: "agent-1", agentAliasId: "a", sessionId: "s" }),
-    )) as { completion: AsyncIterable<unknown> };
-
-    await collect(response.completion);
 
     const [span] = spans.getFinishedSpans();
     expect(span.attributes["telemetry.dev.capture.truncated"]).toBe(true);
@@ -569,28 +538,11 @@ test.each([
   async (_kind, metadataEvent) => {
     const seen: string[] = [];
 
-    const spans = setup({
-      mask: (value) => {
-        seen.push(JSON.stringify(value));
+    const spans = setup({ mask: recordingMask(seen) });
 
-        return value;
-      },
+    await invokeAgent([{ chunk: { bytes: bytes("Complete answer") } }, metadataEvent], {
+      captureAgentTrace: true,
     });
-
-    const client = wrapBedrockAgents(
-      new FakeClient([
-        {
-          completion: streamOf([{ chunk: { bytes: bytes("Complete answer") } }, metadataEvent]),
-        },
-      ]),
-      { captureAgentTrace: true },
-    );
-
-    const response = (await client.send(
-      new InvokeAgentCommand({ agentId: "agent-1", agentAliasId: "a", sessionId: "s" }),
-    )) as { completion: AsyncIterable<unknown> };
-
-    await collect(response.completion);
 
     const [span] = spans.getFinishedSpans();
     expect(span.attributes["telemetry.dev.capture.truncated"]).toBe(true);
@@ -627,28 +579,12 @@ test.each([
   const spans = setup({
     // Another stream holds 1 byte of the budget.
     batch: { maxStreamBytes: limit + 1 },
-    mask: (value) => {
-      seen.push(JSON.stringify(value));
-
-      return value;
-    },
+    mask: recordingMask(seen),
   });
 
   const answer = `Complete answer ${"a".repeat(10_000)}`;
 
-  const client = wrapBedrockAgents(
-    new FakeClient([
-      {
-        completion: streamOf([...traces, { chunk: { bytes: bytes(answer) } }]),
-      },
-    ]),
-  );
-
-  const response = (await client.send(
-    new InvokeAgentCommand({ agentId: "agent-1", agentAliasId: "a", sessionId: "s" }),
-  )) as { completion: AsyncIterable<unknown> };
-
-  await collect(response.completion);
+  await invokeAgent([...traces, { chunk: { bytes: bytes(answer) } }]);
 
   const [span] = spans.getFinishedSpans();
   // The traces that did not fit are dropped, and the capture says so.
@@ -663,10 +599,6 @@ test.each([
   expect(jsonAttr(span, "gen_ai.output.messages")[0].parts[0].content).toBe(JSON.stringify(answer));
   expect(seen.some((value) => value.includes("Complete answer"))).toBe(true);
 });
-
-function mapperBroke(): never {
-  throw Object.assign(new Error("mapper broke"), { name: "MapperError" });
-}
 
 const COMPLETE = { chunk: { bytes: new TextEncoder().encode("Complete answer") } };
 const AFTER = { chunk: { bytes: new TextEncoder().encode(" after") } };
@@ -826,22 +758,10 @@ test("masked InvokeAgent keeps complete return control after the text bound", as
   const returnControl = { invocationId: "inv-after-bound" };
   const spans = setup({ mask: (value) => value });
 
-  const client = wrapBedrockAgents(
-    new FakeClient([
-      {
-        completion: streamOf([
-          ...Array.from({ length: 1_100 }, () => ({ chunk: { bytes: bytes("x".repeat(100)) } })),
-          { returnControl },
-        ]),
-      },
-    ]),
-  );
-
-  const response = (await client.send(
-    new InvokeAgentCommand({ agentId: "agent-1", agentAliasId: "a", sessionId: "s" }),
-  )) as { completion: AsyncIterable<unknown> };
-
-  await collect(response.completion);
+  await invokeAgent([
+    ...Array.from({ length: 1_100 }, () => ({ chunk: { bytes: bytes("x".repeat(100)) } })),
+    { returnControl },
+  ]);
 
   const [span] = spans.getFinishedSpans();
   expect(span.attributes["telemetry.dev.capture.truncated"]).toBe(true);
@@ -861,30 +781,12 @@ const oversizedReturnControl = (() => {
 test("masked InvokeAgent drops return control beyond its own bytes bound", async () => {
   const seen: string[] = [];
 
-  const spans = setup({
-    mask: (value) => {
-      seen.push(JSON.stringify(value));
+  const spans = setup({ mask: recordingMask(seen) });
 
-      return value;
-    },
-  });
-
-  const client = wrapBedrockAgents(
-    new FakeClient([
-      {
-        completion: streamOf([
-          { chunk: { bytes: bytes("Short answer") } },
-          { returnControl: oversizedReturnControl },
-        ]),
-      },
-    ]),
-  );
-
-  const response = (await client.send(
-    new InvokeAgentCommand({ agentId: "agent-1", agentAliasId: "a", sessionId: "s" }),
-  )) as { completion: AsyncIterable<unknown> };
-
-  await collect(response.completion);
+  await invokeAgent([
+    { chunk: { bytes: bytes("Short answer") } },
+    { returnControl: oversizedReturnControl },
+  ]);
 
   const [span] = spans.getFinishedSpans();
   expect(span.attributes["telemetry.dev.capture.truncated"]).toBe(true);
@@ -903,19 +805,7 @@ test("masked InvokeAgent keeps return control of more than 1,000 items whole", a
 
   const spans = setup({ mask: (value) => value });
 
-  const client = wrapBedrockAgents(
-    new FakeClient([
-      {
-        completion: streamOf([{ chunk: { bytes: bytes("Short answer") } }, { returnControl }]),
-      },
-    ]),
-  );
-
-  const response = (await client.send(
-    new InvokeAgentCommand({ agentId: "agent-1", agentAliasId: "a", sessionId: "s" }),
-  )) as { completion: AsyncIterable<unknown> };
-
-  await collect(response.completion);
+  await invokeAgent([{ chunk: { bytes: bytes("Short answer") } }, { returnControl }]);
 
   const [span] = spans.getFinishedSpans();
   expect(span.attributes["telemetry.dev.capture.truncated"]).toBeUndefined();
@@ -1010,25 +900,25 @@ const largeResults = Array.from({ length: 17 }, (_, index) => ({
   document: { type: "TEXT", textDocument: { text: `result-${index}:${MEBIBYTE_TEXT}` } },
 }));
 
+const largeRerank = new RerankCommand({
+  queries: [{ type: "TEXT", textQuery: { text: "observability" } }],
+  sources: largeSources,
+  rerankingConfiguration: {
+    type: "BEDROCK_RERANKING_MODEL",
+    bedrockRerankingConfiguration: {
+      modelConfiguration: {
+        modelArn: "arn:aws:bedrock:us-west-2::foundation-model/cohere.rerank-v3-5:0",
+      },
+    },
+  },
+});
+
 test("Rerank bounds large source and result captures while preserving counts", async () => {
   const spans = setup();
 
   const client = wrapBedrockAgents(new FakeClient([{ results: largeResults }]));
 
-  await client.send(
-    new RerankCommand({
-      queries: [{ type: "TEXT", textQuery: { text: "observability" } }],
-      sources: largeSources,
-      rerankingConfiguration: {
-        type: "BEDROCK_RERANKING_MODEL",
-        bedrockRerankingConfiguration: {
-          modelConfiguration: {
-            modelArn: "arn:aws:bedrock:us-west-2::foundation-model/cohere.rerank-v3-5:0",
-          },
-        },
-      },
-    }),
-  );
+  await client.send(largeRerank);
 
   const [span] = spans.getFinishedSpans();
   const input = jsonAttr(span, "gen_ai.input.messages");
@@ -1068,20 +958,7 @@ test("Rerank withholds captures cut to the retention bound from a mask", async (
 
   const client = wrapBedrockAgents(new FakeClient([{ results: largeResults }]));
 
-  await client.send(
-    new RerankCommand({
-      queries: [{ type: "TEXT", textQuery: { text: "observability" } }],
-      sources: largeSources,
-      rerankingConfiguration: {
-        type: "BEDROCK_RERANKING_MODEL",
-        bedrockRerankingConfiguration: {
-          modelConfiguration: {
-            modelArn: "arn:aws:bedrock:us-west-2::foundation-model/cohere.rerank-v3-5:0",
-          },
-        },
-      },
-    }),
-  );
+  await client.send(largeRerank);
 
   const [span] = spans.getFinishedSpans();
 
@@ -1109,20 +986,7 @@ test("Rerank without a mask passes cut input to the sampler", async () => {
 
   const client = wrapBedrockAgents(new FakeClient([{ results: [] }]));
 
-  await client.send(
-    new RerankCommand({
-      queries: [{ type: "TEXT", textQuery: { text: "observability" } }],
-      sources: largeSources,
-      rerankingConfiguration: {
-        type: "BEDROCK_RERANKING_MODEL",
-        bedrockRerankingConfiguration: {
-          modelConfiguration: {
-            modelArn: "arn:aws:bedrock:us-west-2::foundation-model/cohere.rerank-v3-5:0",
-          },
-        },
-      },
-    }),
-  );
+  await client.send(largeRerank);
 
   expect(sampled).toHaveLength(1);
   expect(String(sampled[0]?.["gen_ai.input.messages"])).toContain("source-0");

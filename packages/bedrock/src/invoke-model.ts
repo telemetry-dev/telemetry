@@ -3,10 +3,8 @@ import type { SpanFields } from "@telemetry-dev/sdk";
 import {
   arrayValue,
   awsMetadataFields,
-  bytesToString,
   isRecord,
   mergeFields,
-  modeledStreamError,
   numberValue,
   omitUndefined,
   parseJson,
@@ -226,12 +224,17 @@ const CLAUDE_USAGE_KEYS = {
   cacheCreationInputTokens: "cache_creation_input_tokens",
 } as const;
 
-function claudeUsageFields(record: JsonRecord): SpanFields {
-  const usage: NonNullable<SpanFields["usage"]> = {};
+function claudeCounts(record: JsonRecord | undefined): NonNullable<SpanFields["usage"]> {
+  const counts: NonNullable<SpanFields["usage"]> = {};
   for (const [key, source] of Object.entries(CLAUDE_USAGE_KEYS)) {
-    const value = numberValue(record[source]);
-    if (value !== undefined) usage[key as keyof typeof CLAUDE_USAGE_KEYS] = value;
+    const value = numberValue(record?.[source]);
+    if (value !== undefined) counts[key as keyof typeof CLAUDE_USAGE_KEYS] = value;
   }
+  return counts;
+}
+
+function claudeUsageFields(record: JsonRecord): SpanFields {
+  const usage = claudeCounts(record);
   const iterations = record.iterations;
   if (!Array.isArray(iterations)) return { usage };
 
@@ -298,39 +301,26 @@ export class InvokeModelStreamState implements StreamState {
   private startUsage: NonNullable<SpanFields["usage"]> = {};
   private compaction: SpanFields = {};
   private finishReason: string | undefined;
-  private error: Error | undefined;
-  private errorFields: SpanFields | undefined;
   outputRecorded = false;
   reportError?: (cause: unknown) => void;
   feed<T>(event: T): boolean {
     if (!isRecord(event)) return false;
-    const streamError = modeledStreamError(event);
-
-    if (streamError) {
-      this.error = streamError.error;
-      this.errorFields = streamError.fields;
-
-      return false;
-    }
-
     const chunk = isRecord(event.chunk) ? event.chunk : undefined;
-    const text = bytesToString(chunk?.bytes, true);
-
-    if (text === undefined) return false;
     let parsed: JsonValue;
 
     try {
-      parsed = JSON.parse(text) as JsonValue;
+      parsed = parseJson(chunk?.bytes, true);
     } catch (cause) {
-      // A blank chunk carries no output.
-      if (!text.trim()) return false;
-      // The chunk's output is lost. Handled here, not thrown, so the chunk-timing fallback does
-      // not parse it again; the cut retention keeps no later chunk.
+      // The chunk's output is lost. Handled here, not thrown, so the chunk still counts as output
+      // in the chunk timing; the cut retention keeps no later chunk.
       this.retention.truncated = true;
       this.reportError?.(cause);
 
       return true;
     }
+
+    // A blank chunk carries no output.
+    if (parsed === undefined) return false;
 
     if (this.retention.accept(parsed)) {
       this.chunks.push(parsed);
@@ -346,22 +336,9 @@ export class InvokeModelStreamState implements StreamState {
       const messageUsage = isRecord(message?.usage) ? message?.usage : undefined;
       const usage = isRecord(parsed.usage) ? parsed.usage : undefined;
 
-      for (const [key, source] of Object.entries(CLAUDE_USAGE_KEYS)) {
-        const value = numberValue(usage?.[source]);
-        if (value !== undefined) this.finalUsage[key as keyof typeof CLAUDE_USAGE_KEYS] = value;
-      }
+      Object.assign(this.finalUsage, claudeCounts(usage));
       // message_start counts exclude compaction like message_delta counts; metrics may not.
-      this.startUsage = omitUndefined({
-        ...this.startUsage,
-        inputTokens: numberValue(messageUsage?.input_tokens) ?? this.startUsage.inputTokens,
-        outputTokens: numberValue(messageUsage?.output_tokens) ?? this.startUsage.outputTokens,
-        cacheReadInputTokens:
-          numberValue(messageUsage?.cache_read_input_tokens) ??
-          this.startUsage.cacheReadInputTokens,
-        cacheCreationInputTokens:
-          numberValue(messageUsage?.cache_creation_input_tokens) ??
-          this.startUsage.cacheCreationInputTokens,
-      });
+      Object.assign(this.startUsage, claudeCounts(messageUsage));
       // An interrupted stream keeps message_start's iterations until a cumulative delta replaces them.
       const iterations = Array.isArray(usage?.iterations)
         ? usage.iterations
@@ -390,21 +367,14 @@ export class InvokeModelStreamState implements StreamState {
         stringValue(parsed.completionReason) ??
         this.finishReason;
       this.usage = omitUndefined({
-        ...this.usage,
         inputTokens:
-          numberValue(usage?.input_tokens) ??
           numberValue(metrics?.inputTokenCount) ??
           numberValue(parsed.inputTextTokenCount) ??
           this.usage?.inputTokens,
         outputTokens:
-          numberValue(usage?.output_tokens) ??
           numberValue(metrics?.outputTokenCount) ??
           numberValue(parsed.totalOutputTextTokenCount) ??
           this.usage?.outputTokens,
-        cacheReadInputTokens:
-          numberValue(usage?.cache_read_input_tokens) ?? this.usage?.cacheReadInputTokens,
-        cacheCreationInputTokens:
-          numberValue(usage?.cache_creation_input_tokens) ?? this.usage?.cacheCreationInputTokens,
       });
     }
 
@@ -424,35 +394,31 @@ export class InvokeModelStreamState implements StreamState {
         usage[key] = (usage[key] ?? 0) + value;
       }
     }
-    return mergeFields(
-      omitUndefined({
-        output:
-          this.text || this.toolCalls.size > 0
-            ? [
-                {
-                  role: "assistant",
-                  parts: [
-                    ...(this.text ? [{ type: "text", content: this.text }] : []),
-                    ...[...this.toolCalls.values()].map((call) =>
-                      omitUndefined({
-                        type: "tool_call",
-                        id: call.id,
-                        name: call.name,
-                        arguments: call.input ? (parseJson(call.input) ?? call.input) : {},
-                      }),
-                    ),
-                  ],
-                  finish_reason: this.finishReason,
-                },
-              ]
-            : this.chunks,
-        finishReason: this.finishReason,
-        usage,
-        attributes: this.compaction.attributes,
-        error: this.error,
-      }),
-      this.errorFields,
-    );
+    return omitUndefined({
+      output:
+        this.text || this.toolCalls.size > 0
+          ? [
+              {
+                role: "assistant",
+                parts: [
+                  ...(this.text ? [{ type: "text", content: this.text }] : []),
+                  ...[...this.toolCalls.values()].map((call) =>
+                    omitUndefined({
+                      type: "tool_call",
+                      id: call.id,
+                      name: call.name,
+                      arguments: call.input ? (parseJson(call.input) ?? call.input) : {},
+                    }),
+                  ),
+                ],
+                finish_reason: this.finishReason,
+              },
+            ]
+          : this.chunks,
+      finishReason: this.finishReason,
+      usage,
+      attributes: this.compaction.attributes,
+    });
   }
 }
 
@@ -520,13 +486,7 @@ function feedToolCall<T>(calls: Map<number, StreamedToolCall>, value: T): void {
 function textFromProviderChunk<T>(value: T): string {
   if (!isRecord(value)) return "";
   const delta = isRecord(value.delta) ? value.delta : undefined;
-
-  const contentBlockDelta = isRecord(value.contentBlockDelta)
-    ? value.contentBlockDelta
-    : isRecord(value.content_block_delta)
-      ? value.content_block_delta
-      : undefined;
-
+  const contentBlockDelta = isRecord(value.contentBlockDelta) ? value.contentBlockDelta : undefined;
   const nestedDelta = isRecord(contentBlockDelta?.delta) ? contentBlockDelta?.delta : undefined;
 
   const generation =

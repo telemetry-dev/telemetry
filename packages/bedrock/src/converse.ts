@@ -5,7 +5,6 @@ import {
   awsMetadataFields,
   isRecord,
   mergeFields,
-  modeledStreamError,
   numberValue,
   omitUndefined,
   parseJson,
@@ -101,7 +100,6 @@ export function converseResponseFields<T>(output: T): SpanFields {
     responseModel: stringValue(promptRouter?.invokedModelId),
     metadata: omitUndefined({
       server_latency_ms: numberValue(metrics?.latencyMs),
-      guardrail_action: stringValue(result.guardrailAction) ?? stringValue(guardrail?.action),
       guardrail_action_reason: stringValue(guardrail?.actionReason),
     }),
   });
@@ -231,7 +229,7 @@ function normalizeContentBlock(block: JsonRecord): MessagePart[] {
     }
 
     const s3 = isRecord(source?.s3Location) ? source?.s3Location : undefined;
-    const uri = stringValue(source?.uri) ?? stringValue(s3?.uri) ?? s3Uri(s3);
+    const uri = stringValue(source?.uri) ?? stringValue(s3?.uri);
 
     if (uri) return [omitUndefined({ type: "uri", uri, modality, mime_type: format })];
   }
@@ -276,13 +274,6 @@ function simplifyToolResult<T>(content: T): JsonValue {
   return blocks.flatMap((block) => normalizeContentBlock(block)) as JsonValue[];
 }
 
-function s3Uri(value: JsonRecord | undefined): string | undefined {
-  const bucket = stringValue(value?.bucket);
-  const key = stringValue(value?.key);
-
-  return bucket && key ? `s3://${bucket}/${key}` : undefined;
-}
-
 interface StreamBlock {
   kind: "text" | "tool" | "reasoning" | "content";
   text?: string;
@@ -301,21 +292,10 @@ export class ConverseStreamState implements StreamState {
   private usage: SpanFields["usage"];
   private metadata: JsonRecord = {};
   private responseModel: string | undefined;
-  private error: Error | undefined;
-  private errorFields: SpanFields | undefined;
   outputRecorded = false;
 
   feed<T>(event: T): void {
     if (!isRecord(event)) return;
-    const streamError = modeledStreamError(event);
-
-    if (streamError) {
-      this.error = streamError.error;
-      this.errorFields = streamError.fields;
-
-      return;
-    }
-
     const messageStart = isRecord(event.messageStart) ? event.messageStart : undefined;
 
     if (messageStart) this.role = stringValue(messageStart.role) ?? this.role;
@@ -343,7 +323,6 @@ export class ConverseStreamState implements StreamState {
                 content: {
                   toolResult: omitUndefined({
                     toolUseId: stringValue(toolResult.toolUseId),
-                    status: stringValue(toolResult.status),
                     content: [],
                   }),
                 },
@@ -432,7 +411,6 @@ export class ConverseStreamState implements StreamState {
         ...this.metadata,
         ...omitUndefined({
           server_latency_ms: numberValue(metrics?.latencyMs),
-          guardrail_action: stringValue(guardrail?.action),
           guardrail_action_reason: stringValue(guardrail?.actionReason),
         }),
       };
@@ -444,26 +422,22 @@ export class ConverseStreamState implements StreamState {
       .sort(([left], [right]) => left - right)
       .map(([, block]) => blockToPart(block));
 
-    return mergeFields(
-      omitUndefined({
-        output:
-          parts.length > 0
-            ? [
-                omitUndefined({
-                  role: this.role,
-                  parts,
-                  finish_reason: partial ? undefined : this.stopReason,
-                }),
-              ]
-            : undefined,
-        finishReason: partial ? undefined : this.stopReason,
-        usage: this.usage,
-        responseModel: this.responseModel,
-        metadata: Object.keys(this.metadata).length > 0 ? this.metadata : undefined,
-        error: this.error,
-      }),
-      this.errorFields,
-    );
+    return omitUndefined({
+      output:
+        parts.length > 0
+          ? [
+              omitUndefined({
+                role: this.role,
+                parts,
+                finish_reason: partial ? undefined : this.stopReason,
+              }),
+            ]
+          : undefined,
+      finishReason: partial ? undefined : this.stopReason,
+      usage: this.usage,
+      responseModel: this.responseModel,
+      metadata: Object.keys(this.metadata).length > 0 ? this.metadata : undefined,
+    });
   }
 }
 

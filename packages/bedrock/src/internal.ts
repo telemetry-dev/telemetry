@@ -283,9 +283,7 @@ export function metadataOf<T>(value: T): JsonValue {
   return value.$metadata;
 }
 
-export function modeledStreamError(
-  event: JsonRecord,
-): { error: Error; fields: SpanFields } | undefined {
+function modeledStreamError(event: JsonRecord): SpanFields | undefined {
   const keys = {
     accessDeniedException: "AccessDeniedException",
     badGatewayException: "BadGatewayException",
@@ -313,20 +311,18 @@ export function modeledStreamError(
 
     error.name = stringValue(exception.name) ?? name;
 
-    return { error, fields: awsMetadataFields(exception.$metadata) };
+    return { ...awsMetadataFields(exception.$metadata), error };
   }
 
   return undefined;
 }
 
 export function awsMetadataFields<T>(metadata: T): SpanFields {
-  const raw: unknown = metadata;
-
-  if (!isRecord(raw)) return {};
-  const requestId = stringValue(raw.requestId);
-  const attempts = numberValue(raw.attempts);
-  const httpStatusCode = numberValue(raw.httpStatusCode);
-  const totalRetryDelay = numberValue(raw.totalRetryDelay);
+  if (!isRecord(metadata)) return {};
+  const requestId = stringValue(metadata.requestId);
+  const attempts = numberValue(metadata.attempts);
+  const httpStatusCode = numberValue(metadata.httpStatusCode);
+  const totalRetryDelay = numberValue(metadata.totalRetryDelay);
   const attributes: SpanFields["attributes"] = {};
 
   if (httpStatusCode !== undefined) attributes["aws.http.status_code"] = httpStatusCode;
@@ -382,18 +378,12 @@ export function arrayValue<T, TValue = unknown>(value: TValue): T[] | undefined 
 }
 
 /** Decodes UTF-8 bytes; with `fatal`, bytes that are not UTF-8 throw instead of decoding lossily. */
-export function bytesToString<T>(value: T, fatal = false): string | undefined {
+function bytesToString<T>(value: T, fatal = false): string | undefined {
   const raw: unknown = value;
 
   if (String(raw) === raw) return raw;
 
-  const decoder = new TextDecoder("utf-8", { fatal });
-
-  if (raw instanceof Uint8Array) return decoder.decode(raw);
-
-  if (ArrayBuffer.isView(raw)) {
-    return decoder.decode(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength));
-  }
+  if (ArrayBuffer.isView(raw)) return new TextDecoder("utf-8", { fatal }).decode(raw);
 }
 
 /**
@@ -503,12 +493,13 @@ function finishStream(
   state: StreamState,
   span: SpanHandle,
   partial: boolean,
+  streamError: SpanFields | undefined,
   reportError: (cause: unknown) => void,
 ): SpanFields {
   let fields: SpanFields;
 
   try {
-    fields = state.finish(partial);
+    fields = mergeFields(state.finish(partial), streamError);
   } catch (cause) {
     // The output that the stream kept is lost.
     reportError(cause);
@@ -537,7 +528,7 @@ export function wrapAsyncIterable<T>(
   t0: number,
   baseFields: SpanFields,
   reportError: (cause: unknown) => void,
-  trackOutputChunks = true,
+  trackOutputChunks: boolean,
 ): T {
   if (!iterable || !isAsyncIterable(iterable)) {
     endSpan(span, baseFields);
@@ -548,6 +539,7 @@ export function wrapAsyncIterable<T>(
   state.reportError = reportError;
   let ended = false;
   let first = false;
+  let streamError: SpanFields | undefined;
   const unregisterToken = {};
   const wrapperToken = {};
 
@@ -584,7 +576,10 @@ export function wrapAsyncIterable<T>(
         let stateHasOutput: boolean | void | undefined;
 
         try {
-          stateHasOutput = state.feed(event);
+          const modeled = isRecord(event) ? modeledStreamError(event) : undefined;
+
+          if (modeled) streamError = modeled;
+          else stateHasOutput = state.feed(event);
         } catch (cause) {
           reportError(cause);
 
@@ -599,7 +594,7 @@ export function wrapAsyncIterable<T>(
         // Chunk timing must not reach the caller. A failure loses only the timing; when feed()
         // already failed, the fallback can fail the same way and the reporter drops the repeat.
         try {
-          if (trackOutputChunks && (stateHasOutput ?? bedrockEventHasOutput(event))) {
+          if (trackOutputChunks && (stateHasOutput ?? converseEventHasOutput(event))) {
             span.recordOutputChunk?.(receivedAt);
           }
         } catch (cause) {
@@ -613,19 +608,14 @@ export function wrapAsyncIterable<T>(
     } catch (error) {
       endOnce(
         mergeFields(
-          finishStream(state, span, true, reportError),
+          finishStream(state, span, true, streamError, reportError),
           awsMetadataFields(metadataOf(error)),
           { error: asError(error) },
         ),
       );
       throw error;
     } finally {
-      try {
-        if (!ended) endOnce(finishStream(state, span, !completed, reportError));
-      } finally {
-        // Also when finishing the stream throws before the span could end.
-        state.retention.release();
-      }
+      if (!ended) endOnce(finishStream(state, span, !completed, streamError, reportError));
     }
   };
 
@@ -637,7 +627,8 @@ export function wrapAsyncIterable<T>(
     }
   }
 
-  const finishAbandoned = () => endOnce(safe(() => finishStream(state, span, true, reportError)));
+  const finishAbandoned = () =>
+    endOnce(safe(() => finishStream(state, span, true, streamError, reportError)));
   // A caller may keep only the iterator, so once one exists the wrapper is not watched.
   wrapped[Symbol.asyncIterator] = () => {
     const iterator = generator();
@@ -652,68 +643,19 @@ export function wrapAsyncIterable<T>(
   return wrapped as T;
 }
 
-function bedrockEventHasOutput(event: unknown): boolean {
-  const record = isRecord(event) ? event : undefined;
-
-  if (!record) return false;
-  const output = isRecord(record.output) ? record.output : undefined;
-
-  if (typeof output?.text === "string" && output.text.length > 0) return true;
-  const block = isRecord(record.contentBlockDelta) ? record.contentBlockDelta : undefined;
+/** Whether a ConverseStream event carries output. */
+function converseEventHasOutput(event: unknown): boolean {
+  if (!isRecord(event)) return false;
+  const block = isRecord(event.contentBlockDelta) ? event.contentBlockDelta : undefined;
   const delta = isRecord(block?.delta) ? block.delta : undefined;
   const reasoning = isRecord(delta?.reasoningContent) ? delta.reasoningContent : undefined;
   const toolUse = isRecord(delta?.toolUse) ? delta.toolUse : undefined;
 
-  if (
+  return (
     (typeof delta?.text === "string" && delta.text.length > 0) ||
     (typeof reasoning?.text === "string" && reasoning.text.length > 0) ||
     (typeof toolUse?.input === "string" && toolUse.input.length > 0)
-  )
-    return true;
-  const chunk = isRecord(record.chunk) ? record.chunk : undefined;
-  const raw = chunk?.bytes;
-
-  if (raw === undefined) return false;
-
-  const text =
-    typeof raw === "string"
-      ? raw
-      : raw instanceof Uint8Array
-        ? new TextDecoder().decode(raw)
-        : undefined;
-
-  if (!text) return false;
-  const parsed = parseJson(text);
-
-  if (parsed === undefined) return text.length > 0;
-
-  if (!isRecord(parsed)) return false;
-  const parsedDelta = isRecord(parsed.delta) ? parsed.delta : undefined;
-
-  const contentDelta = isRecord(parsed.contentBlockDelta ?? parsed.content_block_delta)
-    ? (parsed.contentBlockDelta ?? parsed.content_block_delta)
-    : undefined;
-
-  const nested =
-    isRecord(contentDelta) && isRecord(contentDelta.delta) ? contentDelta.delta : undefined;
-
-  const generations = Array.isArray(parsed.generations) ? parsed.generations : [];
-  const generation = isRecord(generations[0]) ? generations[0] : undefined;
-  const outputs = Array.isArray(parsed.outputs) ? parsed.outputs : [];
-  const firstOutput = isRecord(outputs[0]) ? outputs[0] : undefined;
-
-  return [
-    parsed.outputText,
-    parsed.generation,
-    parsed.completion,
-    parsed.text,
-    parsedDelta?.text,
-    parsedDelta?.thinking,
-    parsedDelta?.partial_json,
-    nested?.text,
-    firstOutput?.text,
-    generation?.text,
-  ].some((value) => typeof value === "string" && value.length > 0);
+  );
 }
 
 function isAsyncIterable<T>(value: T): value is T & AsyncIterable<unknown> {
