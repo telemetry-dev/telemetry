@@ -19,7 +19,6 @@ import {
 import * as telemetrySdk from "@telemetry-dev/sdk";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
-import { collectStream, exportedSpan, finishedSpans, jsonAttr } from "../../sdk/tests/helpers.ts";
 import { instrumentOpenRouter, uninstrumentOpenRouter, wrapOpenRouter } from "../src/index.ts";
 
 const SPAN_STATUS_UNSET = 0;
@@ -133,6 +132,38 @@ function clientWith(fetcher: Fetcher, wrapped = true): OpenRouter {
   });
 
   return wrapped ? wrapOpenRouter(client) : client;
+}
+
+async function finishedSpans(
+  exporter: InMemorySpanExporter,
+  expectedCount: number,
+): Promise<ReadableSpan[]> {
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    await flush();
+    const spans = exporter.getFinishedSpans();
+
+    if (spans.length === expectedCount) return spans;
+
+    if (spans.length > expectedCount) expect(spans).toHaveLength(expectedCount);
+    await Promise.resolve();
+  }
+
+  expect(exporter.getFinishedSpans()).toHaveLength(expectedCount);
+
+  return exporter.getFinishedSpans();
+}
+
+async function exportedSpan(exporter: InMemorySpanExporter): Promise<ReadableSpan> {
+  const spans = await finishedSpans(exporter, 1);
+
+  return spans[0]!;
+}
+
+function jsonAttr<T>(span: ReadableSpan, key: string): T {
+  const value = span.attributes[key];
+  expect(String(value)).toBe(value);
+
+  return JSON.parse(String(value)) as T;
 }
 
 function chatBody(
@@ -274,6 +305,14 @@ function embeddingsBody(id: string) {
       },
     },
   };
+}
+
+async function collectStream(stream: AsyncIterable<unknown>): Promise<unknown[]> {
+  const chunks: unknown[] = [];
+
+  for await (const chunk of stream) chunks.push(chunk);
+
+  return chunks;
 }
 
 function prototypeMethod<T extends object>(target: T, key: string) {
