@@ -75,8 +75,6 @@ interface StreamState {
   reservations: Map<number, number>;
   capture: StreamCapture;
   captureTruncated: boolean;
-  metadataTruncated: boolean;
-  expectMessageStop: boolean;
   messageStopped: boolean;
   unresolvedReplacements: Set<number>;
   unresolvedEncryptedContent: Set<number>;
@@ -213,22 +211,6 @@ function messagesUsage<T>(usage: T): SpanFields["usage"] {
   });
 }
 
-function mergeUsage(
-  current: SpanFields["usage"],
-  incoming: SpanFields["usage"],
-): SpanFields["usage"] {
-  if (!incoming) return current;
-
-  return compactUsage({
-    inputTokens: incoming.inputTokens ?? current?.inputTokens,
-    outputTokens: incoming.outputTokens ?? current?.outputTokens,
-    cacheReadInputTokens: incoming.cacheReadInputTokens ?? current?.cacheReadInputTokens,
-    cacheCreationInputTokens:
-      incoming.cacheCreationInputTokens ?? current?.cacheCreationInputTokens,
-    reasoningOutputTokens: incoming.reasoningOutputTokens ?? current?.reasoningOutputTokens,
-  });
-}
-
 // Anthropic's input_tokens leaves out cache reads and writes; span input tokens include them.
 function cacheInclusiveUsage(usage: SpanFields["usage"]): SpanFields["usage"] {
   if (usage?.inputTokens === undefined) return usage;
@@ -246,25 +228,31 @@ function addTokens(current: number | undefined, incoming: number | undefined): n
     : current + incoming;
 }
 
-function addUsage(
+// The counts of a stream are cumulative, so a later count replaces the one before it.
+function latestTokens(
+  current: number | undefined,
+  incoming: number | undefined,
+): number | undefined {
+  return incoming ?? current;
+}
+
+function combineUsage(
   current: SpanFields["usage"],
   incoming: SpanFields["usage"],
+  combine: typeof addTokens,
 ): SpanFields["usage"] {
   if (!incoming) return current;
 
-  return compactUsage({
-    inputTokens: addTokens(current?.inputTokens, incoming.inputTokens),
-    outputTokens: addTokens(current?.outputTokens, incoming.outputTokens),
-    cacheReadInputTokens: addTokens(current?.cacheReadInputTokens, incoming.cacheReadInputTokens),
-    cacheCreationInputTokens: addTokens(
+  return {
+    inputTokens: combine(current?.inputTokens, incoming.inputTokens),
+    outputTokens: combine(current?.outputTokens, incoming.outputTokens),
+    cacheReadInputTokens: combine(current?.cacheReadInputTokens, incoming.cacheReadInputTokens),
+    cacheCreationInputTokens: combine(
       current?.cacheCreationInputTokens,
       incoming.cacheCreationInputTokens,
     ),
-    reasoningOutputTokens: addTokens(
-      current?.reasoningOutputTokens,
-      incoming.reasoningOutputTokens,
-    ),
-  });
+    reasoningOutputTokens: combine(current?.reasoningOutputTokens, incoming.reasoningOutputTokens),
+  };
 }
 
 function oneHourCacheCreationTokens<T>(usage: T): number | undefined {
@@ -277,12 +265,13 @@ interface IterationsUsage {
   advisorModel?: string;
   compactionOneHourCacheCreationTokens?: number;
   executorOneHourCacheCreationTokens?: number;
+  servedModel?: string;
   truncated: boolean;
 }
 
 // The top-level usage fields sum the executor iterations (message and fallback_message) and leave
-// out compaction, so compaction is added from here. Like the fallback lookup, only the bounded
-// tail of usage.iterations is read.
+// out compaction, so compaction is added from here. Only the bounded tail of usage.iterations is
+// read.
 function iterationsUsage<T>(usage: T): IterationsUsage | undefined {
   const iterations = asRecord(usage)?.iterations;
 
@@ -303,14 +292,14 @@ function iterationsUsage<T>(usage: T): IterationsUsage | undefined {
     const entry = asRecord(iterations[index]);
 
     if (entry?.type === "compaction") {
-      result.compaction = addUsage(result.compaction, messagesUsage(entry));
+      result.compaction = combineUsage(result.compaction, messagesUsage(entry), addTokens);
 
       result.compactionOneHourCacheCreationTokens = addTokens(
         result.compactionOneHourCacheCreationTokens,
         oneHourCacheCreationTokens(entry),
       );
     } else if (entry?.type === "advisor_message") {
-      result.advisor = addUsage(result.advisor, messagesUsage(entry));
+      result.advisor = combineUsage(result.advisor, messagesUsage(entry), addTokens);
       const model = readString(entry.model);
       if (
         model === undefined ||
@@ -328,6 +317,10 @@ function iterationsUsage<T>(usage: T): IterationsUsage | undefined {
         result.executorOneHourCacheCreationTokens,
         oneHour,
       );
+
+      // A fallback block only marks where a fallback was attempted. The model that served the
+      // response is the one on the last fallback_message entry.
+      if (entry.type === "fallback_message") result.servedModel = readString(entry.model);
     }
   }
 
@@ -380,7 +373,9 @@ function messagesResponse<T>(response: T): SpanFields {
     responseId: readString(record.id),
     finishReason: readString(record.stop_reason),
     output: record.content !== undefined ? [{ role, content: record.content }] : undefined,
-    usage: cacheInclusiveUsage(addUsage(messagesUsage(record.usage), iterations?.compaction)),
+    usage: cacheInclusiveUsage(
+      combineUsage(messagesUsage(record.usage), iterations?.compaction, addTokens),
+    ),
   };
 
   const attributes = usageAttributes(
@@ -486,7 +481,6 @@ interface TracePromiseContext {
   span: SpanHandle;
   startedAt: number;
   streaming: boolean;
-  mapResponse: (response: Value) => SpanFields;
   /**
    * The client of the request, or undefined. `Stream.fromSSEResponse` reads only its logger, and
    * logs to the console without one.
@@ -517,21 +511,11 @@ function mapRawResponse(response: Response): SpanFields {
 }
 
 function finalizeParsedValue(value: Value, ctx: TracePromiseContext): Value {
-  if (ctx.streaming) {
-    try {
-      const wrapped = wrapStream(value, ctx.span, ctx.startedAt, ctx.end);
-
-      if (wrapped !== value) return wrapped;
-    } catch (cause) {
-      reportSpanError(ctx.span, cause);
-      ctx.end({ attributes: { "telemetry.dev.capture.truncated": true } });
-
-      return value;
-    }
-  }
-
   try {
-    ctx.end(ctx.mapResponse(value));
+    if (ctx.streaming && isStreamLike(value))
+      return createObservedMessagesStream(value, ctx.span, ctx.startedAt, ctx.end);
+
+    ctx.end(messagesResponse(value));
   } catch (cause) {
     reportSpanError(ctx.span, cause);
     ctx.end({ attributes: { "telemetry.dev.capture.truncated": true } });
@@ -666,8 +650,7 @@ function rejectMissing(method: string): Promise<never> {
   return Promise.reject(new TypeError(`wrapped result has no ${method}`));
 }
 
-function makeTracedPromise<T>(inner: InnerAPIPromise, ctx: TracePromiseContext): TracedResult<T> {
-  const source = inner;
+function makeTracedPromise<T>(source: InnerAPIPromise, ctx: TracePromiseContext): TracedResult<T> {
   const originalThen = source.then.bind(source);
   const originalAsResponse = source.asResponse?.bind(source);
   const originalThenUnwrap = source._thenUnwrap?.bind(source);
@@ -686,16 +669,13 @@ function makeTracedPromise<T>(inner: InnerAPIPromise, ctx: TracePromiseContext):
 
   if (constructorName(source) === "APIPromise") {
     traced = source as TracedResult<T>;
-  } else {
-    traced = new Promise<T>((resolve, reject) => parsed().then(resolve, reject)) as TracedResult<T>;
-  }
-
-  if (traced === source) {
     // oxlint-disable-next-line unicorn/no-thenable -- preserve Anthropic APIPromise subclass contract.
     traced.then = ((onfulfilled, onrejected) =>
       parsed().then(onfulfilled, onrejected)) as TracedResult<T>["then"];
     traced.catch = ((onrejected) => parsed().catch(onrejected)) as TracedResult<T>["catch"];
     traced.finally = ((onfinally) => parsed().finally(onfinally)) as TracedResult<T>["finally"];
+  } else {
+    traced = new Promise<T>((resolve, reject) => parsed().then(resolve, reject)) as TracedResult<T>;
   }
 
   traced.asResponse = () => {
@@ -756,21 +736,6 @@ function isToolBlockState(value: ValueRecord | ToolBlockState): value is ToolBlo
   return "data" in value && "inputJson" in value;
 }
 
-function setFirstStreamUpdate(
-  span: SpanHandle,
-  startedAt: number,
-  sawFirst: { value: boolean },
-  fields: SpanFields,
-): void {
-  if (sawFirst.value) return;
-  sawFirst.value = true;
-  span.update({
-    timeToFirstChunkMs: Date.now() - startedAt,
-    responseId: fields.responseId,
-    responseModel: fields.responseModel,
-  });
-}
-
 function parseToolInput(inputJson: string): JsonValue {
   if (inputJson.length === 0) return {};
 
@@ -821,15 +786,13 @@ function streamPartialFields(state: StreamState): SpanFields {
   const outputIncomplete =
     state.captureTruncated ||
     boundedOutput?.truncated === true ||
-    (state.expectMessageStop && !state.messageStopped) ||
+    !state.messageStopped ||
     state.unresolvedReplacements.size > 0 ||
     state.unresolvedEncryptedContent.size > 0;
 
-  const captureIncomplete = outputIncomplete || state.metadataTruncated;
-
   const fields: SpanFields = {
     output: state.maskOutputWhenIncomplete && outputIncomplete ? undefined : boundedOutput?.value,
-    usage: cacheInclusiveUsage(addUsage(state.usage, state.iterations?.compaction)),
+    usage: cacheInclusiveUsage(combineUsage(state.usage, state.iterations?.compaction, addTokens)),
     finishReason: state.finishReason,
   };
 
@@ -842,7 +805,7 @@ function streamPartialFields(state: StreamState): SpanFields {
       state.iterations?.executorOneHourCacheCreationTokens ?? state.oneHourCacheCreationTokens,
       state.iterations?.compactionOneHourCacheCreationTokens,
     ),
-    captureIncomplete || state.iterations?.truncated === true,
+    outputIncomplete || state.iterations?.truncated === true,
     state.iterations,
   );
 
@@ -930,14 +893,9 @@ function reserveReplacement(
   const bytes = capture.bytes + BLOCK_SEPARATOR_BYTES;
 
   if (capture.truncated || state.capture.bytes - held + bytes > state.capture.limit) {
-    if (recoverUnseen || state.blocks.has(index) || state.unresolvedReplacements.has(index)) {
-      if (
-        !state.unresolvedReplacements.has(index) &&
-        state.unresolvedReplacements.size >= MAX_UNRESOLVED_REPLACEMENTS
-      )
-        state.captureTruncated = true;
-      else state.unresolvedReplacements.add(index);
-    } else state.captureTruncated = true;
+    if (recoverUnseen || state.blocks.has(index) || state.unresolvedReplacements.has(index))
+      markUnresolved(state.unresolvedReplacements, index, state);
+    else state.captureTruncated = true;
 
     return false;
   }
@@ -947,6 +905,12 @@ function reserveReplacement(
   state.unresolvedReplacements.delete(index);
 
   return true;
+}
+
+function markUnresolved(unresolved: Set<number>, index: number, state: StreamState): void {
+  if (!unresolved.has(index) && unresolved.size >= MAX_UNRESOLVED_REPLACEMENTS)
+    state.captureTruncated = true;
+  else unresolved.add(index);
 }
 
 function stripStaleSignature(index: number, state: StreamState): void {
@@ -980,28 +944,16 @@ function dropBlock(index: number, state: StreamState): void {
 function recordContentBlockStart(event: ValueRecord, state: StreamState): void {
   if (!state.captureOutput || state.captureTruncated) return;
   const index = readNumber(event.index) ?? state.blocks.size;
-  const rawContentBlock = asRecord(event.content_block);
+  const started: ValueRecord | undefined = asRecord(event.content_block);
 
-  if (
-    rawContentBlock &&
-    !Array.isArray(rawContentBlock) &&
-    readString(rawContentBlock.type) === "compaction"
-  ) {
-    const contentBlock = rawContentBlock as ValueRecord;
+  if (started?.type === "compaction") {
+    if (reserveReplacement(index, started, state, true)) {
+      state.blocks.set(index, started);
 
-    if (reserveReplacement(index, contentBlock, state, true)) {
-      state.blocks.set(index, contentBlock);
-
-      if ("encrypted_content" in contentBlock) state.unresolvedEncryptedContent.delete(index);
+      if ("encrypted_content" in started) state.unresolvedEncryptedContent.delete(index);
     } else {
-      if ("encrypted_content" in contentBlock) {
-        if (
-          !state.unresolvedEncryptedContent.has(index) &&
-          state.unresolvedEncryptedContent.size >= MAX_UNRESOLVED_REPLACEMENTS
-        )
-          state.captureTruncated = true;
-        else state.unresolvedEncryptedContent.add(index);
-      }
+      if ("encrypted_content" in started)
+        markUnresolved(state.unresolvedEncryptedContent, index, state);
 
       dropBlock(index, state);
     }
@@ -1036,27 +988,8 @@ function recordContentBlockStart(event: ValueRecord, state: StreamState): void {
   state.blocks.set(index, { ...contentBlock });
 }
 
-function blockForDelta(
-  index: number,
-  deltaType: string | undefined,
-  state: StreamState,
-): ValueRecord | ToolBlockState {
-  const existing = state.blocks.get(index);
-
-  if (existing) return existing;
-
-  const block = defaultBlock(deltaType);
-  state.blocks.set(index, block);
-
-  return block;
-}
-
 function defaultBlock(deltaType: string | undefined): ValueRecord | ToolBlockState {
-  if (deltaType === "input_json_delta") {
-    const block = { data: { type: "tool_use" }, inputJson: "" };
-
-    return block;
-  }
+  if (deltaType === "input_json_delta") return { data: { type: "tool_use" }, inputJson: "" };
 
   if (deltaType === "thinking_delta") return { type: "thinking", thinking: "" };
 
@@ -1118,14 +1051,8 @@ function recordContentBlockDelta(event: ValueRecord, state: StreamState): void {
       if (deltaType === "compaction_delta" && "encrypted_content" in delta)
         state.unresolvedEncryptedContent.delete(index);
     } else if (deltaType === "compaction_delta") {
-      if ("encrypted_content" in data) {
-        if (
-          !state.unresolvedEncryptedContent.has(index) &&
-          state.unresolvedEncryptedContent.size >= MAX_UNRESOLVED_REPLACEMENTS
-        )
-          state.captureTruncated = true;
-        else state.unresolvedEncryptedContent.add(index);
-      }
+      if ("encrypted_content" in data)
+        markUnresolved(state.unresolvedEncryptedContent, index, state);
 
       dropBlock(index, state);
     } else stripStaleSignature(index, state);
@@ -1143,7 +1070,8 @@ function recordContentBlockDelta(event: ValueRecord, state: StreamState): void {
       : asRecord(reserveStreamValue(index, delta, state));
 
   if (!capturedDelta) return;
-  const block = blockForDelta(index, deltaType, state);
+  const block = state.blocks.get(index) ?? defaultBlock(deltaType);
+  state.blocks.set(index, block);
 
   if (deltaType === "input_json_delta") {
     if (isToolBlockState(block)) block.inputJson += readString(capturedDelta.partial_json) ?? "";
@@ -1161,25 +1089,6 @@ function recordContentBlockDelta(event: ValueRecord, state: StreamState): void {
     appendStringField(data, "thinking", readString(capturedDelta.thinking));
 }
 
-// A fallback block only marks where a fallback was attempted. The model that served the
-// response is the one on the fallback_message entry in the terminal usage.iterations.
-function fallbackServingModel<T>(usage: T, state: StreamState): string | undefined {
-  const iterations = asRecord(usage)?.iterations;
-
-  if (!Array.isArray(iterations)) return undefined;
-
-  if (iterations.length > STREAM_CAPTURE_MAX_ITEMS) state.metadataTruncated = true;
-  const firstIndex = Math.max(0, iterations.length - STREAM_CAPTURE_MAX_ITEMS);
-
-  for (let index = iterations.length - 1; index >= firstIndex; index -= 1) {
-    const entry = asRecord(iterations[index]);
-
-    if (entry?.type === "fallback_message") return readString(entry.model);
-  }
-
-  return undefined;
-}
-
 function recordStreamEvent<T>(event: T, state: StreamState): SpanFields {
   const record: ValueRecord = asRecord(event) ?? {};
   const type = readString(record.type);
@@ -1190,7 +1099,7 @@ function recordStreamEvent<T>(event: T, state: StreamState): SpanFields {
     fields.responseId = readString(message.id);
     fields.responseModel = readString(message.model);
     state.containerId = readString(asRecord(message.container)?.id);
-    state.usage = mergeUsage(state.usage, messagesUsage(message.usage));
+    state.usage = combineUsage(state.usage, messagesUsage(message.usage), latestTokens);
 
     state.oneHourCacheCreationTokens =
       oneHourCacheCreationTokens(message.usage) ?? state.oneHourCacheCreationTokens;
@@ -1206,27 +1115,19 @@ function recordStreamEvent<T>(event: T, state: StreamState): SpanFields {
     const delta = asRecord(record.delta) ?? {};
     state.finishReason = readString(delta.stop_reason) ?? state.finishReason;
     state.containerId = readString(asRecord(delta.container)?.id) ?? state.containerId;
-    state.usage = mergeUsage(state.usage, messagesUsage(record.usage));
+    state.usage = combineUsage(state.usage, messagesUsage(record.usage), latestTokens);
 
     state.oneHourCacheCreationTokens =
       oneHourCacheCreationTokens(record.usage) ?? state.oneHourCacheCreationTokens;
-    state.responseModel = fallbackServingModel(record.usage, state) ?? state.responseModel;
-    state.iterations = iterationsUsage(record.usage) ?? state.iterations;
+    const iterations = iterationsUsage(record.usage);
+    state.responseModel = iterations?.servedModel ?? state.responseModel;
+    state.iterations = iterations ?? state.iterations;
   }
 
   if (type === "message_stop") state.messageStopped = true;
 
   return fields;
 }
-
-// Older cores enforce captureOutput and masking when the span ends but expose no policy, so
-// withhold incomplete output from their mask. Retention uses the fixed stream bounds either way;
-// maxAttributeLength is only here to satisfy the policy type.
-const LEGACY_CAPTURE_POLICY: NonNullable<SpanHandle["capturePolicy"]> = {
-  output: true,
-  mask: true,
-  maxAttributeLength: 65_536,
-};
 
 function reportSpanError(span: SpanHandle, cause: unknown): void {
   try {
@@ -1271,7 +1172,6 @@ function createObservedMessagesStream(
   startedAt: number,
   endSpan: (fields?: SpanFields) => void,
 ): Stream<Value> {
-  const capturePolicy = span.capturePolicy ?? LEGACY_CAPTURE_POLICY;
   const reportError = createSpanErrorReporter(span);
 
   const end = (fields: () => SpanFields) => {
@@ -1284,23 +1184,20 @@ function createObservedMessagesStream(
 
   const state: StreamState = {
     blocks: new Map(),
-    captureOutput: capturePolicy.output,
-    maskOutputWhenIncomplete: capturePolicy.mask,
+    captureOutput: span.capturePolicy?.output ?? true,
+    // Older cores expose no policy but can mask when the span ends, so count them as masked.
+    maskOutputWhenIncomplete: span.capturePolicy?.mask ?? true,
     reservations: new Map(),
     capture: new StreamCapture(STREAM_OUTPUT_ENVELOPE.bytes),
     captureTruncated: false,
-    metadataTruncated: false,
-    expectMessageStop: true,
     messageStopped: false,
     unresolvedReplacements: new Set(),
     unresolvedEncryptedContent: new Set(),
   };
 
-  let consumed = false;
   const signal = source.controller.signal;
 
   const endAborted = () => {
-    if (consumed) return;
     end(() => ({
       ...streamPartialFields(state),
       error: signal.reason instanceof Error ? signal.reason : new Error("Request aborted"),
@@ -1311,11 +1208,10 @@ function createObservedMessagesStream(
   else signal.addEventListener("abort", endAborted, { once: true });
 
   async function* iterator() {
-    consumed = true;
     // From here the iterator ends the span. A caller that keeps the controller and drops the
     // stream must not keep this state, and its bytes in the stream bound, reachable.
     signal.removeEventListener("abort", endAborted);
-    const sawFirst = { value: false };
+    let sawFirst = false;
     let terminalError: Value;
 
     try {
@@ -1332,7 +1228,14 @@ function createObservedMessagesStream(
           reportError(cause);
         }
 
-        setFirstStreamUpdate(span, startedAt, sawFirst, fields);
+        if (!sawFirst) {
+          sawFirst = true;
+          span.update({
+            timeToFirstChunkMs: Date.now() - startedAt,
+            responseId: fields.responseId,
+            responseModel: fields.responseModel,
+          });
+        }
 
         if (hasOutput) span.recordOutputChunk?.(receivedAt);
         yield event;
@@ -1369,49 +1272,19 @@ function streamEventHasOutput(event: unknown): boolean {
   if (value?.type === "compaction" || value?.type === "compaction_delta")
     return typeof value.content === "string" && value.content.length > 0;
 
-  let inputHasValue = false;
-
-  if (Array.isArray(input)) inputHasValue = input.length > 0;
-  else if (input !== undefined) {
-    const objectInput = input as { [key: string]: JsonValue | undefined };
-
-    for (const key in objectInput) {
-      if (!Object.hasOwn(input, key)) continue;
-      inputHasValue = true;
-      break;
-    }
-  }
-
   return (
     [value?.text, value?.thinking, value?.partial_json].some(
       (part) => typeof part === "string" && part.length > 0,
-    ) || inputHasValue
+    ) ||
+    (input !== undefined && Object.keys(input).length > 0)
   );
 }
 
-function wrapStream<T>(
-  value: T,
-  span: SpanHandle,
-  startedAt: number,
-  end: (fields?: SpanFields) => void,
-): T | Stream<Value> {
-  if (!isStreamLike(value)) return value;
-
-  return createObservedMessagesStream(value, span, startedAt, end);
-}
-
-function wrapCreate<Fn extends AnyFunction>(
-  original: Fn,
-  mapRequest: (body: ValueRecord) => RequestMapping,
-  mapResponse: (response: Value) => SpanFields,
-  provider: ProviderResolver,
-): Fn {
-  if (isWrapped(original)) return original;
-
+function wrapCreate<Fn extends AnyFunction>(original: Fn, provider: ProviderResolver): Fn {
   const wrapped: WrappedFunction = function (this: Value, ...args: Value[]): OpaqueValue {
     const body: ValueRecord = asRecord(args[0]) ?? {};
     const streaming = body.stream === true;
-    const request = mapRequest(body);
+    const request = messagesRequest(body);
     const span = startSpan(request.name, { ...request.fields, provider: provider(this) });
     const end = endOnce(span);
     const startedAt = Date.now();
@@ -1424,7 +1297,6 @@ function wrapCreate<Fn extends AnyFunction>(
         span,
         startedAt,
         streaming,
-        mapResponse,
         client: asRecord(this)?._client,
       }) as OpaqueValue;
     } catch (error) {
@@ -1436,44 +1308,27 @@ function wrapCreate<Fn extends AnyFunction>(
   return markWrapped(wrapped, original) as AnyFunction & Fn;
 }
 
-function patchInstanceMethod<T extends ValueRecord>(
-  target: T,
-  key: keyof T,
-  request: (body: ValueRecord) => RequestMapping,
-  response: (value: Value) => SpanFields,
-  provider: string,
-): void {
-  const current = target[key];
+function patchInstanceMethod(target: CallableRecord, provider: string): void {
+  const current = target.create;
 
-  if (isWrapped(current) && Object.hasOwn(target, key)) return;
+  if (isWrapped(current) && Object.hasOwn(target, "create")) return;
   const original = isWrapped(current) ? current[WRAPPED_ORIGINAL] : current;
 
   if (!(original instanceof Function)) return;
-  const callable = original as AnyFunction;
-  target[key] = wrapCreate(
-    callable.bind(target),
-    request,
-    response,
-    () => provider,
-  ) as AnyFunction & T[keyof T];
+  target.create = wrapCreate(original.bind(target), () => provider);
 }
 
-function patchPrototype(
-  klass: { prototype: object },
-  key: string,
-  request: (body: ValueRecord) => RequestMapping,
-  response: (value: Value) => SpanFields,
-): () => void {
+function patchPrototype(klass: { prototype: object }): () => void {
   const prototype = klass.prototype as CallableRecord;
-  const original = prototype[key];
+  const original = prototype.create;
 
   if (!(original instanceof Function) || isWrapped(original)) return () => {};
 
-  const wrapped = wrapCreate(original, request, response, providerForResource);
-  prototype[key] = wrapped;
+  const wrapped = wrapCreate(original, providerForResource);
+  prototype.create = wrapped;
 
   return () => {
-    if (prototype[key] === wrapped) prototype[key] = original;
+    if (prototype.create === wrapped) prototype.create = original;
   };
 }
 
@@ -1489,8 +1344,7 @@ export function wrapAnthropic<T extends AnthropicClient>(client: T): T {
   for (const resource of [client.messages, client.beta?.messages]) {
     const messages = asRecord(resource);
 
-    if (messages)
-      patchInstanceMethod(messages, "create", messagesRequest, messagesResponse, provider);
+    if (messages) patchInstanceMethod(messages, provider);
   }
 
   wrappedClients.add(client);
@@ -1500,10 +1354,7 @@ export function wrapAnthropic<T extends AnthropicClient>(client: T): T {
 
 export function instrumentAnthropic(): void {
   if (installed) return;
-  restorePatches = [
-    patchPrototype(Messages, "create", messagesRequest, messagesResponse),
-    patchPrototype(BetaMessages, "create", messagesRequest, messagesResponse),
-  ];
+  restorePatches = [patchPrototype(Messages), patchPrototype(BetaMessages)];
   installed = true;
 }
 
