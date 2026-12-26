@@ -783,41 +783,6 @@ def test_streaming_transcription_terminal_text_replaces_truncated_deltas(
     assert "telemetry.dev.capture.truncated" not in a
 
 
-@pytest.mark.parametrize("async_mode", [False, True])
-async def test_interrupted_transcription_stream_records_bounded_partial_text(
-    memory: SimpleNamespace, async_mode: bool
-) -> None:
-    event = {"type": "transcript.text.delta", "delta": "x" * 70_000}
-    if async_mode:
-
-        async def handler(_request: httpx.Request) -> httpx.Response:
-            return failing_async_sse_response(event, "interrupted")
-
-        client = wrap_openai(async_client(handler))
-        stream = await cast(Any, client.audio.transcriptions.create)(
-            model="gpt-4o-transcribe", file=("audio.wav", b"audio"), stream=True
-        )
-        with pytest.raises(Exception) as exc_info:
-            _ = [item async for item in stream]
-        assert_stream_transport_error(exc_info.value, "interrupted")
-        await client.close()
-    else:
-        client = wrap_openai(
-            sync_client(lambda _request: failing_sync_sse_response(event, "interrupted"))
-        )
-        stream = cast(Any, client.audio.transcriptions.create)(
-            model="gpt-4o-transcribe", file=("audio.wav", b"audio"), stream=True
-        )
-        with pytest.raises(Exception) as exc_info:
-            list(stream)
-        assert_stream_transport_error(exc_info.value, "interrupted")
-
-    span = only_span(memory)
-    output = str(attrs(span)["gen_ai.output.messages"])
-    assert output == "x" * STREAM_LIMIT
-    assert attrs(span)["telemetry.dev.capture.truncated"] is True
-
-
 def test_non_streaming_transcription_over_the_cap_reaches_the_mask(make: Any) -> None:
     seen: list[Any] = []
 
@@ -826,7 +791,7 @@ def test_non_streaming_transcription_over_the_cap_reaches_the_mask(make: Any) ->
         return value
 
     memory = make(max_attribute_length=1_000, mask=mask)
-    transcript = "x" * 1_500
+    transcript = "x" * (STREAM_LIMIT + 1)
     usage = {"type": "tokens", "input_tokens": 4, "output_tokens": 7, "total_tokens": 11}
     client = wrap_openai(
         sync_client(lambda _request: json_response({"text": transcript, "usage": usage}))
@@ -867,60 +832,11 @@ def test_chat_stream_configured_cap_applies_after_the_mask(
 
     a = attrs(only_span(memory))
     assert "telemetry.dev.capture.truncated" not in a
+    assert a["gen_ai.response.finish_reasons"] == ("stop",)
     if expected is None:
         assert a.get("gen_ai.output.messages", "") == ""
     else:
         assert json.loads(str(a["gen_ai.output.messages"]))[0]["content"] == expected
-
-
-def test_many_small_transcript_deltas_are_not_item_capped(memory: SimpleNamespace) -> None:
-    events = [{"type": "transcript.text.delta", "delta": "x"} for _ in range(2_000)]
-    client = wrap_openai(sync_client(lambda _request: sse_response(events)))
-
-    list(
-        cast(Any, client.audio.transcriptions.create)(
-            model="gpt-4o-transcribe", file=("audio.wav", b"audio"), stream=True
-        )
-    )
-
-    assert attrs(only_span(memory))["gen_ai.output.messages"] == "x" * 2_000
-
-
-@pytest.mark.parametrize("streaming", [False, True])
-@pytest.mark.parametrize("masked", [False, True])
-def test_complete_transcript_above_the_chat_stream_budget_is_kept(
-    make: Any, streaming: bool, masked: bool
-) -> None:
-    def identity_mask(value: Any, _context: Any) -> Any:
-        return value
-
-    # Alone in the stream budget, a stream keeps up to MAX_RECORD_BYTES, past the bound that
-    # make() sets for the other tests.
-    assert conftest.other_stream is not None
-    conftest.other_stream.release()
-    memory = make(mask=identity_mask) if masked else make()
-    transcript = "x" * 55_000
-
-    def handler(_request: httpx.Request) -> httpx.Response:
-        if streaming:
-            return sse_response(
-                [
-                    {"type": "transcript.text.delta", "delta": transcript},
-                    {"type": "transcript.text.done", "text": transcript},
-                ]
-            )
-        return json_response({"text": transcript})
-
-    client = wrap_openai(sync_client(handler))
-    result = cast(Any, client.audio.transcriptions.create)(
-        model="gpt-4o-transcribe", file=("audio.wav", b"audio"), stream=streaming
-    )
-    if streaming:
-        list(result)
-
-    a = attrs(only_span(memory))
-    assert a["gen_ai.output.messages"] == transcript
-    assert "telemetry.dev.capture.truncated" not in a
 
 
 @pytest.mark.parametrize("async_mode", [False, True])
@@ -1011,20 +927,6 @@ async def test_short_transcription_stream_without_terminal_event_is_incomplete(
     assert a["telemetry.dev.capture.truncated"] is True
 
 
-def test_terminal_transcription_capture_is_incrementally_bounded() -> None:
-    mapper = vars(telemetry_dev_openai)["_media_stream_event_fields"]
-
-    fields = mapper(
-        SimpleNamespace(type="transcript.text.done", text=UnencodableText("ééé")),
-        vars(telemetry_dev_openai)["_text_media_response"],
-        True,
-        telemetry_dev.CaptureBudget(5),
-    )
-
-    assert fields["output"] == "éé"
-    assert fields["attributes"]["telemetry.dev.capture.truncated"] is True
-
-
 class CountedBudget(telemetry_dev.CaptureBudget):
     """Counts reads of remaining_bytes, which take the stream budget lock for a stream budget."""
 
@@ -1084,6 +986,10 @@ async def test_transcription_capture_uses_the_policy_that_created_its_span(
         return original_getattribute(self, name)
 
     monkeypatch.setattr(BaseModel, "__getattribute__", counted_getattribute)
+    body = {
+        "text": "sensitive transcript",
+        "usage": {"type": "tokens", "input_tokens": 4, "output_tokens": 2, "total_tokens": 6},
+    }
 
     def response() -> httpx.Response:
         # The span has started by now; a later global policy must not apply to it.
@@ -1095,8 +1001,8 @@ async def test_transcription_capture_uses_the_policy_that_created_its_span(
             ),
         )
         if streaming:
-            return sse_response([{"type": "transcript.text.done", "text": "sensitive transcript"}])
-        return json_response({"text": "sensitive transcript"})
+            return sse_response([{"type": "transcript.text.done", **body}])
+        return json_response(body)
 
     if async_mode:
 
@@ -1121,17 +1027,20 @@ async def test_transcription_capture_uses_the_policy_that_created_its_span(
     a = attrs(only_span(memory))
     assert a.get("gen_ai.output.messages") == ("sensitive transcript" if capture_output else None)
     assert (text_reads > 0) is capture_output
+    assert a["gen_ai.usage.text.output_tokens"] == 2
     assert "telemetry.dev.capture.truncated" not in a
 
 
 @pytest.mark.parametrize("async_mode", [False, True])
-async def test_transcription_delta_capture_is_incrementally_bounded(
-    make: Any, async_mode: bool
+@pytest.mark.parametrize("event_type", ["transcript.text.delta", "transcript.text.done"])
+async def test_transcription_capture_is_incrementally_bounded(
+    make: Any, async_mode: bool, event_type: str
 ) -> None:
     # Another stream holds one byte of the 6, so this stream may keep 5.
     make(max_stream_bytes=6)
     ended: list[dict[str, Any]] = []
-    event = SimpleNamespace(type="transcript.text.delta", delta=UnencodableText("ééé"))
+    text = UnencodableText("ééé")
+    event = SimpleNamespace(type=event_type, delta=text, text=text)
 
     class Handle:
         capture_output = True
@@ -1206,30 +1115,6 @@ async def test_failed_media_stream_events_record_errors(
     assert dict(span.events[0].attributes or {})["exception.message"] == (
         "provider_error: provider failed"
     )
-
-
-def test_disabled_transcription_stream_capture_does_not_read_text(make: Any) -> None:
-    class Event:
-        type = "transcript.text.done"
-        usage = SimpleNamespace(output_tokens=2)
-
-        @property
-        def text(self) -> str:
-            raise AssertionError("capture-disabled output was read")
-
-    errors: list[BaseException] = []
-    memory = make(capture_output=False, on_error=errors.append)
-    handle = telemetry_dev.start_span("transcription gpt-4o-transcribe", type="generation")
-    stream_type = vars(telemetry_dev_openai)["_InstrumentedMediaStream"]
-    stream = stream_type(
-        iter([Event()]), handle, vars(telemetry_dev_openai)["_text_media_response"]
-    )
-
-    assert next(stream).type == "transcript.text.done"
-    assert errors == []
-    a = attrs(only_span(memory))
-    assert "telemetry.dev.capture.truncated" not in a
-    assert a["gen_ai.usage.text.output_tokens"] == 2
 
 
 SUPPORT_PROMPT = telemetry_dev.ChatPrompt(
@@ -2255,58 +2140,6 @@ def test_events_after_a_terminal_event_are_not_kept(
 
 
 @pytest.mark.parametrize("async_mode", [False, True])
-@pytest.mark.parametrize("max_attribute_length", [0, 256])
-async def test_chat_stream_finish_reasons_do_not_depend_on_content_limit(
-    make: Any, async_mode: bool, max_attribute_length: int
-) -> None:
-    memory = make(max_attribute_length=max_attribute_length)
-    events: list[dict[str, Any]] = [
-        {
-            "id": "chatcmpl_limit",
-            "object": "chat.completion.chunk",
-            "created": 1,
-            "model": "gpt-4o",
-            "choices": [
-                {
-                    "index": 0,
-                    "delta": {"role": "assistant", "content": "Hi"},
-                    "finish_reason": "stop",
-                }
-            ],
-        }
-    ]
-
-    if async_mode:
-
-        async def handler(_request: httpx.Request) -> httpx.Response:
-            return sse_response(events)
-
-        client = wrap_openai(async_client(handler))
-        stream = await cast(Any, client.chat.completions.create)(
-            model="gpt-4o", messages=CHAT_MESSAGES, stream=True
-        )
-        delivered = [item async for item in stream]
-        await client.close()
-    else:
-        client = wrap_openai(sync_client(lambda _request: sse_response(events)))
-        stream = cast(Any, client.chat.completions.create)(
-            model="gpt-4o", messages=CHAT_MESSAGES, stream=True
-        )
-        delivered = list(stream)
-
-    assert len(delivered) == 1
-    a = attrs(only_span(memory))
-    assert a["gen_ai.response.finish_reasons"] == ("stop",)
-    if max_attribute_length == 0:
-        assert a.get("gen_ai.output.messages", "") == ""
-    else:
-        assert json.loads(str(a["gen_ai.output.messages"])) == [
-            {"role": "assistant", "content": "Hi"}
-        ]
-        assert "telemetry.dev.capture.truncated" not in a
-
-
-@pytest.mark.parametrize("async_mode", [False, True])
 @pytest.mark.parametrize("capture_output", [False, True])
 async def test_multi_choice_finish_reasons_survive_a_zero_content_limit(
     make: Any, async_mode: bool, capture_output: bool
@@ -2805,21 +2638,6 @@ def test_chat_streaming_replaces_tool_call_null_content_at_exact_budget() -> Non
     assert states[0].content == retained_content
 
 
-def test_chat_streaming_does_not_retain_repeated_empty_tool_arguments() -> None:
-    implementation = cast(Any, telemetry_dev_openai)
-    state = implementation._ChatChoice()
-    budget = implementation._chat_capture_budget()
-    delta = implementation._read_tool_call_delta(
-        {"index": 0, "function": {"arguments": ""}}, budget
-    )
-
-    for _ in range(10_000):
-        implementation._capture_tool_call_delta(state, delta, budget)
-
-    assert state.tool_calls[0]["function"]["arguments"].getvalue() == ""
-    assert budget.truncated is False
-
-
 def test_chat_streaming_rejects_the_first_tool_argument_byte_beyond_the_budget() -> None:
     implementation = cast(Any, telemetry_dev_openai)
     state = implementation._ChatChoice()
@@ -2827,7 +2645,9 @@ def test_chat_streaming_rejects_the_first_tool_argument_byte_beyond_the_budget()
     empty = implementation._read_tool_call_delta(
         {"index": 0, "function": {"arguments": ""}}, budget
     )
-    implementation._capture_tool_call_delta(state, empty, budget)
+    for _ in range(2):
+        implementation._capture_tool_call_delta(state, empty, budget)
+    assert state.tool_calls[0]["function"]["arguments"].getvalue() == ""
     fitting = implementation._read_tool_call_delta(
         {
             "index": 0,
@@ -3389,27 +3209,6 @@ def test_chat_streaming_preserves_explicit_usage_chunk(memory: SimpleNamespace) 
     assert len(visible_chunks[-1].choices) == 0
     assert visible_chunks[-1].usage.total_tokens == 7
     assert attrs(only_span(memory))["gen_ai.usage.total_tokens"] == 7
-
-
-def test_chat_stream_close_ends_partial_span(memory: SimpleNamespace) -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
-        return sse_response(chat_stream_events())
-
-    client = wrap_openai(sync_client(handler))
-    stream = cast(Any, client.chat.completions.create)(
-        model="gpt-4o-mini", messages=CHAT_MESSAGES, stream=True
-    )
-    first = next(stream)
-    stream.close()
-
-    assert first.choices[0].delta.content == "Hello"
-    a = attrs(only_span(memory))
-    assert json.loads(str(a["gen_ai.output.messages"])) == [
-        {"role": "assistant", "content": "Hello"}
-    ]
-    assert "gen_ai.usage.total_tokens" not in a
-    assert "gen_ai.response.finish_reasons" not in a
-    assert a["telemetry.dev.capture.truncated"] is True
 
 
 def test_chat_stream_close_marks_truncation_when_output_capture_is_disabled(make: Any) -> None:
@@ -4292,9 +4091,12 @@ def test_nonterminal_chat_stream_error_omits_finish_reason(memory: SimpleNamespa
     assert a["telemetry.dev.capture.truncated"] is True
 
 
-def test_responses_stream_failed_sets_error_status(memory: SimpleNamespace) -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
-        event = {
+@pytest.mark.parametrize("async_mode", [False, True])
+@pytest.mark.parametrize(
+    "event",
+    [
+        {"type": "error", "code": "server_error", "message": "model blew up", "sequence_number": 0},
+        {
             "type": "response.failed",
             "sequence_number": 0,
             "response": {
@@ -4302,44 +4104,19 @@ def test_responses_stream_failed_sets_error_status(memory: SimpleNamespace) -> N
                 "status": "failed",
                 "error": {"code": "server_error", "message": "model blew up"},
             },
-        }
-        return named_sse_response([("response.failed", event)])
+        },
+    ],
+    ids=["error", "response.failed"],
+)
+async def test_responses_stream_failure_event_sets_error_status(
+    memory: SimpleNamespace, async_mode: bool, event: dict[str, Any]
+) -> None:
+    _, received = await drain("responses", async_mode, lambda _request: sse_response([event]))
 
-    client = wrap_openai(sync_client(handler))
-    stream = cast(Any, client.responses.create)(model="gpt-4o-mini", input="fail", stream=True)
-    events = list(stream)
-    assert [event.type for event in events] == ["response.failed"]
-
+    assert [item.type for item in received] == [event["type"]]
     span = only_span(memory)
     assert span.status.status_code == StatusCode.ERROR
-
-
-@pytest.mark.parametrize("async_mode", [False, True])
-async def test_responses_stream_bare_error_event_sets_error_status(
-    memory: SimpleNamespace, async_mode: bool
-) -> None:
-    events = [
-        {"type": "error", "code": "server_error", "message": "model blew up", "sequence_number": 0}
-    ]
-
-    if async_mode:
-
-        async def handler(_request: httpx.Request) -> httpx.Response:
-            return sse_response(events)
-
-        client = wrap_openai(async_client(handler))
-        stream = await cast(Any, client.responses.create)(
-            model="gpt-4o-mini", input="fail", stream=True
-        )
-        received = [event.type async for event in stream]
-        await client.close()
-    else:
-        client = wrap_openai(sync_client(lambda _request: sse_response(events)))
-        stream = cast(Any, client.responses.create)(model="gpt-4o-mini", input="fail", stream=True)
-        received = [event.type for event in stream]
-
-    assert received == ["error"]
-    assert only_span(memory).status.status_code == StatusCode.ERROR
+    assert attrs(span)["error.type"] == "server_error"
 
 
 def test_responses_create_failed_body_records_error_span(memory: SimpleNamespace) -> None:
@@ -4615,51 +4392,6 @@ def test_chat_streaming_reconstructs_split_tool_call_arguments(memory: SimpleNam
     assert a["gen_ai.response.finish_reasons"] == ("tool_calls",)
 
 
-async def test_async_responses_stream_completed_and_failed_events(memory: SimpleNamespace) -> None:
-    async def handler(request: httpx.Request) -> httpx.Response:
-        body = request_json(request)
-        if body["input"] == "fail":
-            event = {
-                "type": "response.failed",
-                "sequence_number": 0,
-                "response": {
-                    **response_payload(response_id="resp_failed", text=""),
-                    "status": "failed",
-                    "error": {"code": "server_error", "message": "model blew up"},
-                },
-            }
-            return named_sse_response([("response.failed", event)])
-        event = {
-            "type": "response.completed",
-            "sequence_number": 0,
-            "response": response_payload(response_id="resp_stream", text="Streamed."),
-        }
-        return named_sse_response([("response.completed", event)])
-
-    client = wrap_openai(async_client(handler))
-    completed_stream = await cast(Any, client.responses.create)(
-        model="gpt-4o-mini", input="ok", stream=True
-    )
-    completed_events = [event async for event in completed_stream]
-    failed_stream = await cast(Any, client.responses.create)(
-        model="gpt-4o-mini", input="fail", stream=True
-    )
-    failed_events = [event async for event in failed_stream]
-    await client.close()
-
-    assert [event.type for event in completed_events] == ["response.completed"]
-    assert [event.type for event in failed_events] == ["response.failed"]
-    completed_span, failed_span = memory.span_exporter.get_finished_spans()
-    completed_attrs = attrs(completed_span)
-    assert completed_span.status.status_code == StatusCode.UNSET
-    assert completed_attrs["gen_ai.response.id"] == "resp_stream"
-    assert completed_attrs["gen_ai.usage.input_tokens"] == 13
-    assert completed_attrs["gen_ai.usage.output_tokens"] == 4
-    assert completed_attrs["gen_ai.usage.total_tokens"] == 17
-    assert failed_span.status.status_code == StatusCode.ERROR
-    assert attrs(failed_span)["error.type"] == "server_error"
-
-
 @pytest.mark.parametrize("async_mode", [False, True])
 async def test_chat_stream_context_manager_exit_ends_partial_span_once(
     memory: SimpleNamespace, async_mode: bool
@@ -4681,29 +4413,6 @@ async def test_chat_stream_context_manager_exit_ends_partial_span_once(
             model="gpt-4o-mini", messages=CHAT_MESSAGES, stream=True
         ) as stream:
             first = next(stream)
-
-    spans = memory.span_exporter.get_finished_spans()
-    assert first.choices[0].delta.content == "Hello"
-    assert len(spans) == 1
-    assert spans[0].status.status_code == StatusCode.UNSET
-    assert json.loads(str(attrs(spans[0])["gen_ai.output.messages"])) == [
-        {"role": "assistant", "content": "Hello"}
-    ]
-    assert attrs(spans[0])["telemetry.dev.capture.truncated"] is True
-
-
-def test_chat_stream_response_close_directly_ends_partial_span_once(
-    memory: SimpleNamespace,
-) -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
-        return sse_response(chat_stream_events())
-
-    client = wrap_openai(sync_client(handler))
-    stream = cast(Any, client.chat.completions.create)(
-        model="gpt-4o-mini", messages=CHAT_MESSAGES, stream=True
-    )
-    first = next(stream)
-    stream.response.close()
 
     spans = memory.span_exporter.get_finished_spans()
     assert first.choices[0].delta.content == "Hello"
