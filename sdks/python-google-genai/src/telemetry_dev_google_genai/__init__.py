@@ -29,7 +29,7 @@ from telemetry_dev._serialize import json_dumps
 __version__ = "0.2.8"
 
 ProviderResolver = Callable[[object | None], str]
-RequestMapper = Callable[[Any, Any, Any], tuple[str, dict[str, Any]]]
+_WrapperFactory = Callable[[Callable[..., Any], ProviderResolver], Callable[..., Any]]
 ResponseMapper = Callable[[Any], dict[str, Any]]
 
 _WRAPPED_ATTR = "_telemetry_dev_google_genai_wrapped"
@@ -222,9 +222,7 @@ def _record_afc_usage(response: Any) -> Any:
                 )
     except Exception as exc:
         # The turn's usage is lost, so the call's usage is undercounted; its output is not cut.
-        report_error = state.get("report_error")
-        if callable(report_error):
-            report_error(exc)
+        state["report_error"](exc)
     return response
 
 
@@ -332,12 +330,7 @@ def _tool_definitions(tools: Any) -> str | None:
             if tool_name:
                 definitions.append({"type": "function", "name": tool_name})
             continue
-        native = _native(tool)
-        tool_dict = native if isinstance(native, Mapping) else {}
-        decls = tool_dict.get("function_declarations") or tool_dict.get("functionDeclarations")
-        if decls is None:
-            decls = _field(tool, "function_declarations")
-        for decl in _sequence_items(decls):
+        for decl in _sequence_items(_field(tool, "function_declarations")):
             decl_native = _native(decl)
             if not isinstance(decl_native, Mapping):
                 continue
@@ -350,17 +343,13 @@ def _tool_definitions(tools: Any) -> str | None:
                 entry["description"] = decl_native.get("description")
             parameters = decl_native.get("parameters")
             if parameters is None:
-                parameters = decl_native.get("parameters_json_schema")
-            if parameters is None:
-                parameters = decl_native.get("parametersJsonSchema")
+                parameters = _field(decl_native, "parameters_json_schema")
             if parameters is not None:
                 entry["parameters"] = parameters
             if entry.get("name"):
                 definitions.append(entry)
         for field_name, type_name in _BUILTIN_TOOL_FIELDS:
-            if _field(tool, field_name) is not None or (
-                isinstance(tool_dict, Mapping) and tool_dict.get(field_name) is not None
-            ):
+            if _field(tool, field_name) is not None:
                 definitions.append({"type": type_name})
     if not definitions:
         return None
@@ -466,18 +455,17 @@ def _generate_usage(raw: Any, attrs: dict[str, Any]) -> dict[str, int | float] |
     return _usage(fields)
 
 
-def _media_request_fields(output_type: str | None) -> RequestMapper:
-    def mapper(model: Any, contents: Any, config: Any) -> tuple[str, dict[str, Any]]:
-        fields: dict[str, Any] = {
-            "type": "generation",
-            "model": _string(model),
-            "input": contents,
-            "output_type": output_type,
-            "attributes": {"gen_ai.operation.name": "generate_content"},
-        }
-        return f"generate_content {_string(model) or 'unknown'}", fields
-
-    return mapper
+def _media_request_fields(
+    model: Any, contents: Any, output_type: str
+) -> tuple[str, dict[str, Any]]:
+    fields: dict[str, Any] = {
+        "type": "generation",
+        "model": _string(model),
+        "input": contents,
+        "output_type": output_type,
+        "attributes": {"gen_ai.operation.name": "generate_content"},
+    }
+    return f"generate_content {_string(model) or 'unknown'}", fields
 
 
 # google.rpc.Code names by number. The error of a long-running operation is a google.rpc.Status,
@@ -517,7 +505,7 @@ def _operation_error(status: Any) -> Exception:
     return error
 
 
-def _media_response_fields(response: Any, output_type: str | None = None) -> dict[str, Any]:
+def _media_response_fields(response: Any, output_type: str) -> dict[str, Any]:
     operation_name = _string(_field(response, "name"))
     operation_error = _field(response, "error")
     fields: dict[str, Any] = {
@@ -530,20 +518,18 @@ def _media_response_fields(response: Any, output_type: str | None = None) -> dic
         attrs["google_genai.response.operation_name"] = operation_name
     if isinstance(done, bool):
         attrs["google_genai.response.operation_done"] = done
-    if output_type:
-        payload = _field(response, "response") or _field(response, "result") or response
-        items = _sequence_items(_field(payload, f"generated_{output_type}s"))
-        attrs[f"google_genai.response.{output_type}_count"] = len(items)
-        uris = [
-            uri
-            for item in items
-            if (uri := _string(_field(_field(item, output_type), "gcs_uri")))
-            or (uri := _string(_field(_field(item, output_type), "uri")))
-        ]
-        if uris:
-            fields["output"] = [{"type": output_type, "uri": uri} for uri in uris]
-    if attrs:
-        fields["attributes"] = attrs
+    payload = _field(response, "response") or _field(response, "result") or response
+    items = _sequence_items(_field(payload, f"generated_{output_type}s"))
+    attrs[f"google_genai.response.{output_type}_count"] = len(items)
+    uris = [
+        uri
+        for item in items
+        if (uri := _string(_field(_field(item, output_type), "gcs_uri")))
+        or (uri := _string(_field(_field(item, output_type), "uri")))
+    ]
+    if uris:
+        fields["output"] = [{"type": output_type, "uri": uri} for uri in uris]
+    fields["attributes"] = attrs
     return fields
 
 
@@ -741,23 +727,14 @@ def _record_candidate_metadata(
 ) -> None:
     ratings = _field(candidate, "safety_ratings")
     if ratings:
-        existing = attrs.get("google_genai.response.safety_ratings")
-        entries: list[Any]
-        if isinstance(existing, str):
-            try:
-                parsed = json.loads(existing)
-                entries = parsed if isinstance(parsed, list) else []
-            except json.JSONDecodeError:
-                entries = []
-        else:
-            entries = []
+        entries: list[Any] = json.loads(attrs.get("google_genai.response.safety_ratings", "[]"))
         entry = {
             "candidateIndex": index,
             "ratings": _metadata(ratings, _SAFETY_RATINGS_STRUCTURE, metadata_content),
         }
         # A stream repeats a candidate's ratings on later chunks; the latest replaces them.
         for at, existing_entry in enumerate(entries):
-            if isinstance(existing_entry, dict) and existing_entry.get("candidateIndex") == index:
+            if existing_entry["candidateIndex"] == index:
                 entries[at] = entry
                 break
         else:
@@ -782,6 +759,28 @@ def _record_candidate_metadata(
                 accept is None or accept("google_genai.response.url_context_metadata", encoded)
             ):
                 attrs["google_genai.response.url_context_metadata"] = encoded
+
+
+def _record_prompt_feedback(
+    response: Any,
+    attrs: dict[str, Any],
+    metadata_content: bool,
+    accept: Callable[[str, str], bool] | None = None,
+) -> None:
+    feedback = _field(response, "prompt_feedback")
+    block_reason = _enum_value(_field(feedback, "block_reason"))
+    if block_reason:
+        attrs["google_genai.response.block_reason"] = block_reason
+    block_message = _string(_field(feedback, "block_reason_message"))
+    if block_message and metadata_content:
+        attrs["google_genai.response.block_reason_message"] = block_message
+    prompt_ratings = _sequence_items(_field(feedback, "safety_ratings"))
+    if prompt_ratings:
+        encoded = _metadata_attr(prompt_ratings, _SAFETY_RATINGS_STRUCTURE, metadata_content)
+        if encoded is not None and (
+            accept is None or accept("google_genai.response.prompt_safety_ratings", encoded)
+        ):
+            attrs["google_genai.response.prompt_safety_ratings"] = encoded
 
 
 def _generate_response_fields(response: Any, metadata_content: bool = False) -> dict[str, Any]:
@@ -814,18 +813,7 @@ def _generate_response_fields(response: Any, metadata_content: bool = False) -> 
     usage = _generate_usage(_field(response, "usage_metadata"), attrs)
     if usage:
         fields["usage"] = usage
-    feedback = _field(response, "prompt_feedback")
-    block_reason = _enum_value(_field(feedback, "block_reason"))
-    if block_reason:
-        attrs["google_genai.response.block_reason"] = block_reason
-    block_message = _string(_field(feedback, "block_reason_message"))
-    if block_message and metadata_content:
-        attrs["google_genai.response.block_reason_message"] = block_message
-    prompt_ratings = _sequence_items(_field(feedback, "safety_ratings"))
-    if prompt_ratings:
-        encoded = _metadata_attr(prompt_ratings, _SAFETY_RATINGS_STRUCTURE, metadata_content)
-        if encoded is not None:
-            attrs["google_genai.response.prompt_safety_ratings"] = encoded
+    _record_prompt_feedback(response, attrs, metadata_content)
     history = _field(response, "automatic_function_calling_history")
     if history:
         native_history = _native(history)
@@ -1131,6 +1119,9 @@ def _record_chunk(chunk: Any, state: _StreamState) -> None:
 
 
 def _record_chunk_inner(chunk: Any, state: _StreamState) -> None:
+    def accept(key: str, value: str) -> bool:
+        return _accept_replacement(state, key, value)
+
     response_id = _string(_field(chunk, "response_id"))
     if response_id:
         if state.response_id and response_id != state.response_id:
@@ -1165,11 +1156,7 @@ def _record_chunk_inner(chunk: Any, state: _StreamState) -> None:
             state.finish_reasons[candidate_index] = finish[:_FINISH_REASON_MAX_LENGTH]
         try:
             _record_candidate_metadata(
-                candidate,
-                candidate_index,
-                state.attrs,
-                state.metadata_content,
-                lambda key, value: _accept_replacement(state, key, value),
+                candidate, candidate_index, state.attrs, state.metadata_content, accept
             )
         except Exception as exc:
             _lose_metadata(state, exc)
@@ -1178,7 +1165,7 @@ def _record_chunk_inner(chunk: Any, state: _StreamState) -> None:
     except Exception as exc:
         state.report_error(exc)
     try:
-        _record_prompt_feedback(chunk, state)
+        _record_prompt_feedback(chunk, state.attrs, state.metadata_content, accept)
     except Exception as exc:
         _lose_metadata(state, exc)
     try:
@@ -1206,22 +1193,6 @@ def _record_chunk_usage(chunk: Any, state: _StreamState) -> None:
     usage = _generate_usage(_field(chunk, "usage_metadata"), state.attrs)
     if usage:
         state.usage = usage
-
-
-def _record_prompt_feedback(chunk: Any, state: _StreamState) -> None:
-    feedback = _field(chunk, "prompt_feedback")
-    block_reason = _enum_value(_field(feedback, "block_reason"))
-    if block_reason:
-        state.attrs["google_genai.response.block_reason"] = block_reason
-    block_message = _string(_field(feedback, "block_reason_message"))
-    if block_message and state.metadata_content:
-        state.attrs["google_genai.response.block_reason_message"] = block_message
-    prompt_ratings = _sequence_items(_field(feedback, "safety_ratings"))
-    if prompt_ratings:
-        encoded = _metadata_attr(prompt_ratings, _SAFETY_RATINGS_STRUCTURE, state.metadata_content)
-        key = "google_genai.response.prompt_safety_ratings"
-        if encoded is not None and _accept_replacement(state, key, encoded):
-            state.attrs[key] = encoded
 
 
 def _record_afc_history(chunk: Any, state: _StreamState) -> None:
@@ -1294,10 +1265,12 @@ def _provider_for_resource(resource: object | None) -> str:
 
 
 def _start_generate_span(
-    model: Any, contents: Any, config: Any, provider: str
+    args: tuple[Any, ...], kwargs: dict[str, Any], provider_resolver: ProviderResolver
 ) -> tuple[telemetry_dev.SpanHandle, Callable[..., None], float]:
+    model = kwargs.get("model")
+    provider = provider_resolver(args[0] if args else None)
     try:
-        name, fields = _generate_request_fields(model, contents, config)
+        name, fields = _generate_request_fields(model, kwargs.get("contents"), kwargs.get("config"))
     except Exception:
         name, fields = f"chat {_string(model) or 'unknown'}", {"type": "generation"}
     handle = telemetry_dev.start_span(name, provider=provider, **_clean_fields(fields))
@@ -1305,10 +1278,12 @@ def _start_generate_span(
 
 
 def _start_embed_span(
-    model: Any, contents: Any, config: Any, provider: str
+    args: tuple[Any, ...], kwargs: dict[str, Any], provider_resolver: ProviderResolver
 ) -> tuple[telemetry_dev.SpanHandle, Callable[..., None], float]:
+    model = kwargs.get("model")
+    provider = provider_resolver(args[0] if args else None)
     try:
-        name, fields = _embed_request_fields(model, contents, config)
+        name, fields = _embed_request_fields(model, kwargs.get("contents"), kwargs.get("config"))
     except Exception:
         name, fields = f"embeddings {_string(model) or 'unknown'}", {"type": "embedding"}
     handle = telemetry_dev.start_span(name, provider=provider, **_clean_fields(fields))
@@ -1342,28 +1317,17 @@ def _chunk_has_output(chunk: Any) -> bool:
         content = _field(candidate, "content")
         for part in _sequence_items(_field(content, "parts")):
             text = _field(part, "text")
-            function_call = _field(part, "function_call") or _field(part, "functionCall")
+            function_call = _field(part, "function_call")
             args = _field(function_call, "args")
-            partial_args = _field(function_call, "partial_args") or _field(
-                function_call, "partialArgs"
-            )
-            inline_data = _field(part, "inline_data") or _field(part, "inlineData")
-            mime_type = _string(_field(inline_data, "mime_type")) or _string(
-                _field(inline_data, "mimeType")
-            )
+            inline_data = _field(part, "inline_data")
+            mime_type = _string(_field(inline_data, "mime_type"))
             data = _field(inline_data, "data")
             has_partial_arg_value = any(
                 isinstance(_field(partial_arg, "bool_value"), bool)
-                or isinstance(_field(partial_arg, "boolValue"), bool)
                 or isinstance(_field(partial_arg, "number_value"), int | float)
-                or isinstance(_field(partial_arg, "numberValue"), int | float)
-                or bool(
-                    _string(_field(partial_arg, "string_value"))
-                    or _string(_field(partial_arg, "stringValue"))
-                )
+                or bool(_string(_field(partial_arg, "string_value")))
                 or _field(partial_arg, "null_value") == "NULL_VALUE"
-                or _field(partial_arg, "nullValue") == "NULL_VALUE"
-                for partial_arg in _sequence_items(partial_args)
+                for partial_arg in _sequence_items(_field(function_call, "partial_args"))
             )
             if (
                 (isinstance(text, str) and bool(text))
@@ -1380,10 +1344,10 @@ def _chunk_has_output(chunk: Any) -> bool:
     return False
 
 
-class _ObservedStream:
+class _ObservedStreamBase:
     def __init__(
         self,
-        inner: Iterator[Any],
+        inner: Any,
         handle: telemetry_dev.SpanHandle,
         end: Callable[..., None],
         started_at: float,
@@ -1410,6 +1374,8 @@ class _ObservedStream:
             mask_output=self._mask_output_when_incomplete,
         )
 
+
+class _ObservedStream(_ObservedStreamBase):
     def __iter__(self) -> Iterator[Any]:
         try:
             while True:
@@ -1478,36 +1444,7 @@ class _ObservedStream:
             close()
 
 
-class _ObservedAsyncStream:
-    def __init__(
-        self,
-        inner: AsyncIterator[Any],
-        handle: telemetry_dev.SpanHandle,
-        end: Callable[..., None],
-        started_at: float,
-        afc_usage_state: dict[str, Any] | None = None,
-    ) -> None:
-        self._inner = inner
-        self._handle = handle
-        self._started_at = started_at
-        self._state = _StreamState(_capture_metadata_content(handle), _stream_span_reporter(handle))
-        self._end = _ending_stream(end, self._state)
-        self._saw_first = False
-        self._afc_usage_state = afc_usage_state
-        if afc_usage_state is not None:
-            # An AFC turn that fails to map reports through the stream, once per stream.
-            afc_usage_state["report_error"] = self._state.report_error
-        self._completed = False
-        self._mask_output_when_incomplete = handle.capture_masked
-
-    def _fields(self) -> dict[str, Any]:
-        return _mark_stream_capture(
-            _fields_with_afc_usage(_stream_fields(self._state), self._afc_usage_state),
-            self._state,
-            completed=self._completed,
-            mask_output=self._mask_output_when_incomplete,
-        )
-
+class _ObservedAsyncStream(_ObservedStreamBase):
     def __aiter__(self) -> AsyncIterator[Any]:
         return self._iterate()
 
@@ -1579,6 +1516,12 @@ class _ObservedAsyncStream:
             await close()
 
 
+def _mark_wrapper(wrapper: Callable[..., Any], original: Callable[..., Any]) -> Callable[..., Any]:
+    setattr(wrapper, _WRAPPED_ATTR, True)
+    setattr(wrapper, _ORIGINAL_ATTR, original)
+    return wrapper
+
+
 def _wrap_sync_collect_generate(
     original: Callable[..., Any], _provider_resolver: ProviderResolver
 ) -> Callable[..., Any]:
@@ -1586,9 +1529,7 @@ def _wrap_sync_collect_generate(
     def wrapper(*args: Any, **kwargs: Any) -> Any:
         return _record_afc_usage(original(*args, **kwargs))
 
-    setattr(wrapper, _WRAPPED_ATTR, True)
-    setattr(wrapper, _ORIGINAL_ATTR, original)
-    return wrapper
+    return _mark_wrapper(wrapper, original)
 
 
 def _wrap_sync_collect_stream(
@@ -1599,9 +1540,7 @@ def _wrap_sync_collect_stream(
         for chunk in original(*args, **kwargs):
             yield _record_afc_usage(chunk)
 
-    setattr(wrapper, _WRAPPED_ATTR, True)
-    setattr(wrapper, _ORIGINAL_ATTR, original)
-    return wrapper
+    return _mark_wrapper(wrapper, original)
 
 
 def _wrap_async_collect_generate(
@@ -1611,9 +1550,7 @@ def _wrap_async_collect_generate(
     async def wrapper(*args: Any, **kwargs: Any) -> Any:
         return _record_afc_usage(await original(*args, **kwargs))
 
-    setattr(wrapper, _WRAPPED_ATTR, True)
-    setattr(wrapper, _ORIGINAL_ATTR, original)
-    return wrapper
+    return _mark_wrapper(wrapper, original)
 
 
 def _wrap_async_collect_stream(
@@ -1629,9 +1566,7 @@ def _wrap_async_collect_stream(
 
         return observed()
 
-    setattr(wrapper, _WRAPPED_ATTR, True)
-    setattr(wrapper, _ORIGINAL_ATTR, original)
-    return wrapper
+    return _mark_wrapper(wrapper, original)
 
 
 def _wrap_sync_generate(
@@ -1639,13 +1574,7 @@ def _wrap_sync_generate(
 ) -> Callable[..., Any]:
     @wraps(original)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
-        resource = args[0] if args else None
-        handle, end, _started_at = _start_generate_span(
-            kwargs.get("model"),
-            kwargs.get("contents"),
-            kwargs.get("config"),
-            provider_resolver(resource),
-        )
+        handle, end, _started_at = _start_generate_span(args, kwargs, provider_resolver)
         afc_state = _afc_usage_state(kwargs.get("config"))
         # The call reports once, whether an AFC turn or the response fails to map.
         report_error = _stream_span_reporter(handle)
@@ -1670,9 +1599,7 @@ def _wrap_sync_generate(
         end(**_fields_with_afc_usage(fields, afc_state))
         return result
 
-    setattr(wrapper, _WRAPPED_ATTR, True)
-    setattr(wrapper, _ORIGINAL_ATTR, original)
-    return wrapper
+    return _mark_wrapper(wrapper, original)
 
 
 def _wrap_sync_stream(
@@ -1680,13 +1607,7 @@ def _wrap_sync_stream(
 ) -> Callable[..., Any]:
     @wraps(original)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
-        resource = args[0] if args else None
-        handle, end, started_at = _start_generate_span(
-            kwargs.get("model"),
-            kwargs.get("contents"),
-            kwargs.get("config"),
-            provider_resolver(resource),
-        )
+        handle, end, started_at = _start_generate_span(args, kwargs, provider_resolver)
         afc_state = _afc_usage_state(kwargs.get("config"))
         try:
             result = original(*args, **kwargs)
@@ -1695,9 +1616,7 @@ def _wrap_sync_stream(
             raise
         return _ObservedStream(result, handle, end, started_at, afc_state)
 
-    setattr(wrapper, _WRAPPED_ATTR, True)
-    setattr(wrapper, _ORIGINAL_ATTR, original)
-    return wrapper
+    return _mark_wrapper(wrapper, original)
 
 
 def _wrap_sync_embed(
@@ -1705,13 +1624,7 @@ def _wrap_sync_embed(
 ) -> Callable[..., Any]:
     @wraps(original)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
-        resource = args[0] if args else None
-        handle, end, _started_at = _start_embed_span(
-            kwargs.get("model"),
-            kwargs.get("contents"),
-            kwargs.get("config"),
-            provider_resolver(resource),
-        )
+        handle, end, _started_at = _start_embed_span(args, kwargs, provider_resolver)
         try:
             result = original(*args, **kwargs)
         except BaseException as exc:
@@ -1720,9 +1633,7 @@ def _wrap_sync_embed(
         end(**_safe_fields(_embed_response_fields, result, handle))
         return result
 
-    setattr(wrapper, _WRAPPED_ATTR, True)
-    setattr(wrapper, _ORIGINAL_ATTR, original)
-    return wrapper
+    return _mark_wrapper(wrapper, original)
 
 
 def _wrap_async_generate(
@@ -1730,13 +1641,7 @@ def _wrap_async_generate(
 ) -> Callable[..., Any]:
     @wraps(original)
     async def wrapper(*args: Any, **kwargs: Any) -> Any:
-        resource = args[0] if args else None
-        handle, end, _started_at = _start_generate_span(
-            kwargs.get("model"),
-            kwargs.get("contents"),
-            kwargs.get("config"),
-            provider_resolver(resource),
-        )
+        handle, end, _started_at = _start_generate_span(args, kwargs, provider_resolver)
         afc_state = _afc_usage_state(kwargs.get("config"))
         # The call reports once, whether an AFC turn or the response fails to map.
         report_error = _stream_span_reporter(handle)
@@ -1761,9 +1666,7 @@ def _wrap_async_generate(
         end(**_fields_with_afc_usage(fields, afc_state))
         return result
 
-    setattr(wrapper, _WRAPPED_ATTR, True)
-    setattr(wrapper, _ORIGINAL_ATTR, original)
-    return wrapper
+    return _mark_wrapper(wrapper, original)
 
 
 def _wrap_async_stream(
@@ -1771,13 +1674,7 @@ def _wrap_async_stream(
 ) -> Callable[..., Any]:
     @wraps(original)
     async def wrapper(*args: Any, **kwargs: Any) -> Any:
-        resource = args[0] if args else None
-        handle, end, started_at = _start_generate_span(
-            kwargs.get("model"),
-            kwargs.get("contents"),
-            kwargs.get("config"),
-            provider_resolver(resource),
-        )
+        handle, end, started_at = _start_generate_span(args, kwargs, provider_resolver)
         afc_state = _afc_usage_state(kwargs.get("config"))
         try:
             result = await original(*args, **kwargs)
@@ -1786,9 +1683,7 @@ def _wrap_async_stream(
             raise
         return _ObservedAsyncStream(result, handle, end, started_at, afc_state)
 
-    setattr(wrapper, _WRAPPED_ATTR, True)
-    setattr(wrapper, _ORIGINAL_ATTR, original)
-    return wrapper
+    return _mark_wrapper(wrapper, original)
 
 
 def _wrap_async_embed(
@@ -1796,13 +1691,7 @@ def _wrap_async_embed(
 ) -> Callable[..., Any]:
     @wraps(original)
     async def wrapper(*args: Any, **kwargs: Any) -> Any:
-        resource = args[0] if args else None
-        handle, end, _started_at = _start_embed_span(
-            kwargs.get("model"),
-            kwargs.get("contents"),
-            kwargs.get("config"),
-            provider_resolver(resource),
-        )
+        handle, end, _started_at = _start_embed_span(args, kwargs, provider_resolver)
         try:
             result = await original(*args, **kwargs)
         except BaseException as exc:
@@ -1811,9 +1700,7 @@ def _wrap_async_embed(
         end(**_safe_fields(_embed_response_fields, result, handle))
         return result
 
-    setattr(wrapper, _WRAPPED_ATTR, True)
-    setattr(wrapper, _ORIGINAL_ATTR, original)
-    return wrapper
+    return _mark_wrapper(wrapper, original)
 
 
 def _media_reference(value: Any) -> dict[str, str] | None:
@@ -1917,8 +1804,6 @@ def _media_contents(kwargs: Mapping[str, Any]) -> tuple[Any, bool]:
             reference_images, str | bytes | bytearray
         ):
             for item in cast(Sequence[Any], reference_images):
-                if budget.items_used >= budget.max_items:
-                    raise _CaptureLimit
                 value = _field(item, "reference_image") or _field(item, "image") or item
                 reference = _media_reference(value)
                 if reference is not None:
@@ -1949,11 +1834,9 @@ def _media_contents(kwargs: Mapping[str, Any]) -> tuple[Any, bool]:
 
 
 def _wrap_sync_media(
-    output_type: str | None,
+    output_type: str,
     tracker: _VideoOperationTracker | None = None,
-) -> Callable[[Callable[..., Any], ProviderResolver], Callable[..., Any]]:
-    mapper = _media_request_fields(output_type)
-
+) -> _WrapperFactory:
     def factory(
         original: Callable[..., Any], provider_resolver: ProviderResolver
     ) -> Callable[..., Any]:
@@ -1961,7 +1844,7 @@ def _wrap_sync_media(
         def wrapper(*args: Any, **kwargs: Any) -> Any:
             resource = args[0] if args else None
             contents, truncated = _media_contents(kwargs)
-            name, fields = mapper(kwargs.get("model"), contents, kwargs.get("config"))
+            name, fields = _media_request_fields(kwargs.get("model"), contents, output_type)
             if truncated:
                 fields["attributes"]["telemetry.dev.capture.truncated"] = True
             handle = telemetry_dev.start_span(
@@ -1984,19 +1867,15 @@ def _wrap_sync_media(
                 )
             return result
 
-        setattr(wrapper, _WRAPPED_ATTR, True)
-        setattr(wrapper, _ORIGINAL_ATTR, original)
-        return wrapper
+        return _mark_wrapper(wrapper, original)
 
     return factory
 
 
 def _wrap_async_media(
-    output_type: str | None,
+    output_type: str,
     tracker: _VideoOperationTracker | None = None,
-) -> Callable[[Callable[..., Any], ProviderResolver], Callable[..., Any]]:
-    mapper = _media_request_fields(output_type)
-
+) -> _WrapperFactory:
     def factory(
         original: Callable[..., Any], provider_resolver: ProviderResolver
     ) -> Callable[..., Any]:
@@ -2004,7 +1883,7 @@ def _wrap_async_media(
         async def wrapper(*args: Any, **kwargs: Any) -> Any:
             resource = args[0] if args else None
             contents, truncated = _media_contents(kwargs)
-            name, fields = mapper(kwargs.get("model"), contents, kwargs.get("config"))
+            name, fields = _media_request_fields(kwargs.get("model"), contents, output_type)
             if truncated:
                 fields["attributes"]["telemetry.dev.capture.truncated"] = True
             handle = telemetry_dev.start_span(
@@ -2027,9 +1906,7 @@ def _wrap_async_media(
                 )
             return result
 
-        setattr(wrapper, _WRAPPED_ATTR, True)
-        setattr(wrapper, _ORIGINAL_ATTR, original)
-        return wrapper
+        return _mark_wrapper(wrapper, original)
 
     return factory
 
@@ -2040,9 +1917,7 @@ def _operation_arg(args: tuple[Any, ...], kwargs: Mapping[str, Any]) -> Any:
     return args[-1] if args else None
 
 
-def _wrap_sync_operation_get(
-    tracker: _VideoOperationTracker,
-) -> Callable[[Callable[..., Any], ProviderResolver], Callable[..., Any]]:
+def _wrap_sync_operation_get(tracker: _VideoOperationTracker) -> _WrapperFactory:
     def factory(
         original: Callable[..., Any], _provider_resolver: ProviderResolver
     ) -> Callable[..., Any]:
@@ -2068,16 +1943,12 @@ def _wrap_sync_operation_get(
                     )
             return result
 
-        setattr(wrapper, _WRAPPED_ATTR, True)
-        setattr(wrapper, _ORIGINAL_ATTR, original)
-        return wrapper
+        return _mark_wrapper(wrapper, original)
 
     return factory
 
 
-def _wrap_async_operation_get(
-    tracker: _VideoOperationTracker,
-) -> Callable[[Callable[..., Any], ProviderResolver], Callable[..., Any]]:
+def _wrap_async_operation_get(tracker: _VideoOperationTracker) -> _WrapperFactory:
     def factory(
         original: Callable[..., Any], _provider_resolver: ProviderResolver
     ) -> Callable[..., Any]:
@@ -2103,51 +1974,41 @@ def _wrap_async_operation_get(
                     )
             return result
 
-        setattr(wrapper, _WRAPPED_ATTR, True)
-        setattr(wrapper, _ORIGINAL_ATTR, original)
-        return wrapper
+        return _mark_wrapper(wrapper, original)
 
     return factory
 
 
-def _wrap_sync_client_close(
-    tracker: _VideoOperationTracker, owner: object | None = None
-) -> Callable[[Callable[..., Any], ProviderResolver], Callable[..., Any]]:
+def _wrap_sync_client_close(tracker: _VideoOperationTracker) -> _WrapperFactory:
     def factory(
         original: Callable[..., Any], _provider_resolver: ProviderResolver
     ) -> Callable[..., Any]:
         @wraps(original)
         def wrapper(*args: Any, **kwargs: Any) -> Any:
-            resource = owner if owner is not None else (args[0] if args else None)
+            resource = args[0] if args else None
             try:
                 return original(*args, **kwargs)
             finally:
                 tracker.close_scope(resource, "sync")
 
-        setattr(wrapper, _WRAPPED_ATTR, True)
-        setattr(wrapper, _ORIGINAL_ATTR, original)
-        return wrapper
+        return _mark_wrapper(wrapper, original)
 
     return factory
 
 
-def _wrap_async_client_close(
-    tracker: _VideoOperationTracker, owner: object | None = None
-) -> Callable[[Callable[..., Any], ProviderResolver], Callable[..., Any]]:
+def _wrap_async_client_close(tracker: _VideoOperationTracker) -> _WrapperFactory:
     def factory(
         original: Callable[..., Any], _provider_resolver: ProviderResolver
     ) -> Callable[..., Any]:
         @wraps(original)
         async def wrapper(*args: Any, **kwargs: Any) -> Any:
-            resource = owner if owner is not None else (args[0] if args else None)
+            resource = args[0] if args else None
             try:
                 return await original(*args, **kwargs)
             finally:
                 tracker.close_scope(resource, "async")
 
-        setattr(wrapper, _WRAPPED_ATTR, True)
-        setattr(wrapper, _ORIGINAL_ATTR, original)
-        return wrapper
+        return _mark_wrapper(wrapper, original)
 
     return factory
 
@@ -2155,17 +2016,14 @@ def _wrap_async_client_close(
 def _patch_instance(
     resource: object,
     method: str,
-    wrapper_factory: Callable[[Callable[..., Any], ProviderResolver], Callable[..., Any]],
+    wrapper_factory: _WrapperFactory,
     provider_name: str,
 ) -> None:
     current = getattr(resource, method)
     if getattr(current, _WRAPPED_ATTR, False):
         if method in vars(resource):
             return
-        original = getattr(current, _ORIGINAL_ATTR, None)
-        if original is None:
-            return
-        current = original.__get__(resource, type(resource))
+        current = getattr(current, _ORIGINAL_ATTR).__get__(resource, type(resource))
     wrapped = wrapper_factory(current, lambda _: provider_name)
     setattr(resource, method, wrapped)
 
@@ -2173,7 +2031,7 @@ def _patch_instance(
 def _patch_class(
     cls: type[Any],
     method: str,
-    wrapper_factory: Callable[[Callable[..., Any], ProviderResolver], Callable[..., Any]],
+    wrapper_factory: _WrapperFactory,
 ) -> None:
     original = getattr(cls, method)
     if getattr(original, _WRAPPED_ATTR, False):
@@ -2182,46 +2040,34 @@ def _patch_class(
     setattr(cls, method, wrapper_factory(original, _provider_for_resource))
 
 
-def _patch_models(
-    resource: object, provider_name: str, video_tracker: _VideoOperationTracker
-) -> None:
-    _patch_instance(resource, "_generate_content", _wrap_sync_collect_generate, provider_name)
-    _patch_instance(resource, "_generate_content_stream", _wrap_sync_collect_stream, provider_name)
-    _patch_instance(resource, "generate_content", _wrap_sync_generate, provider_name)
-    _patch_instance(resource, "generate_content_stream", _wrap_sync_stream, provider_name)
-    _patch_instance(resource, "embed_content", _wrap_sync_embed, provider_name)
-    for method, output_type in (
-        ("generate_images", "image"),
-        ("edit_image", "image"),
-        ("upscale_image", "image"),
-    ):
-        if hasattr(resource, method):
-            _patch_instance(resource, method, _wrap_sync_media(output_type), provider_name)
-    if hasattr(resource, "generate_videos"):
-        _patch_instance(
-            resource, "generate_videos", _wrap_sync_media("video", video_tracker), provider_name
-        )
+def _model_wrappers(
+    target: object, video_tracker: _VideoOperationTracker
+) -> Iterator[tuple[str, _WrapperFactory]]:
+    yield "_generate_content", _wrap_sync_collect_generate
+    yield "_generate_content_stream", _wrap_sync_collect_stream
+    yield "generate_content", _wrap_sync_generate
+    yield "generate_content_stream", _wrap_sync_stream
+    yield "embed_content", _wrap_sync_embed
+    for method in ("generate_images", "edit_image", "upscale_image"):
+        if hasattr(target, method):
+            yield method, _wrap_sync_media("image")
+    if hasattr(target, "generate_videos"):
+        yield "generate_videos", _wrap_sync_media("video", video_tracker)
 
 
-def _patch_async_models(
-    resource: object, provider_name: str, video_tracker: _VideoOperationTracker
-) -> None:
-    _patch_instance(resource, "_generate_content", _wrap_async_collect_generate, provider_name)
-    _patch_instance(resource, "_generate_content_stream", _wrap_async_collect_stream, provider_name)
-    _patch_instance(resource, "generate_content", _wrap_async_generate, provider_name)
-    _patch_instance(resource, "generate_content_stream", _wrap_async_stream, provider_name)
-    _patch_instance(resource, "embed_content", _wrap_async_embed, provider_name)
-    for method, output_type in (
-        ("generate_images", "image"),
-        ("edit_image", "image"),
-        ("upscale_image", "image"),
-    ):
-        if hasattr(resource, method):
-            _patch_instance(resource, method, _wrap_async_media(output_type), provider_name)
-    if hasattr(resource, "generate_videos"):
-        _patch_instance(
-            resource, "generate_videos", _wrap_async_media("video", video_tracker), provider_name
-        )
+def _async_model_wrappers(
+    target: object, video_tracker: _VideoOperationTracker
+) -> Iterator[tuple[str, _WrapperFactory]]:
+    yield "_generate_content", _wrap_async_collect_generate
+    yield "_generate_content_stream", _wrap_async_collect_stream
+    yield "generate_content", _wrap_async_generate
+    yield "generate_content_stream", _wrap_async_stream
+    yield "embed_content", _wrap_async_embed
+    for method in ("generate_images", "edit_image", "upscale_image"):
+        if hasattr(target, method):
+            yield method, _wrap_async_media("image")
+    if hasattr(target, "generate_videos"):
+        yield "generate_videos", _wrap_async_media("video", video_tracker)
 
 
 def wrap_google_genai(client: _T) -> _T:
@@ -2231,11 +2077,13 @@ def wrap_google_genai(client: _T) -> _T:
     video_tracker = _VideoOperationTracker()
     models = getattr(client, "models", None)
     if models is not None:
-        _patch_models(models, provider_name, video_tracker)
+        for method, factory in _model_wrappers(models, video_tracker):
+            _patch_instance(models, method, factory, provider_name)
     aio = getattr(client, "aio", None)
     async_models = getattr(aio, "models", None) if aio is not None else None
     if async_models is not None:
-        _patch_async_models(async_models, provider_name, video_tracker)
+        for method, factory in _async_model_wrappers(async_models, video_tracker):
+            _patch_instance(async_models, method, factory, provider_name)
     operations = getattr(client, "operations", None)
     if operations is not None and hasattr(operations, "get"):
         _patch_instance(operations, "get", _wrap_sync_operation_get(video_tracker), provider_name)
@@ -2245,11 +2093,9 @@ def wrap_google_genai(client: _T) -> _T:
             async_operations, "get", _wrap_async_operation_get(video_tracker), provider_name
         )
     if hasattr(client, "close"):
-        _patch_instance(
-            client, "close", _wrap_sync_client_close(video_tracker, client), provider_name
-        )
+        _patch_instance(client, "close", _wrap_sync_client_close(video_tracker), provider_name)
     if aio is not None and hasattr(aio, "aclose"):
-        _patch_instance(aio, "aclose", _wrap_async_client_close(video_tracker, aio), provider_name)
+        _patch_instance(aio, "aclose", _wrap_async_client_close(video_tracker), provider_name)
     setattr(client, _WRAPPED_ATTR, True)
     return client
 
@@ -2260,40 +2106,10 @@ def instrument_google_genai() -> None:
         if _installed:
             return
         video_tracker = _VideoOperationTracker(scoped=True)
-        for method, factory in (
-            ("_generate_content", _wrap_sync_collect_generate),
-            ("_generate_content_stream", _wrap_sync_collect_stream),
-            ("generate_content", _wrap_sync_generate),
-            ("generate_content_stream", _wrap_sync_stream),
-            ("embed_content", _wrap_sync_embed),
-        ):
+        for method, factory in _model_wrappers(Models, video_tracker):
             _patch_class(Models, method, factory)
-        for method, output_type in (
-            ("generate_images", "image"),
-            ("edit_image", "image"),
-            ("upscale_image", "image"),
-        ):
-            if hasattr(Models, method):
-                _patch_class(Models, method, _wrap_sync_media(output_type))
-        if hasattr(Models, "generate_videos"):
-            _patch_class(Models, "generate_videos", _wrap_sync_media("video", video_tracker))
-        for method, factory in (
-            ("_generate_content", _wrap_async_collect_generate),
-            ("_generate_content_stream", _wrap_async_collect_stream),
-            ("generate_content", _wrap_async_generate),
-            ("generate_content_stream", _wrap_async_stream),
-            ("embed_content", _wrap_async_embed),
-        ):
+        for method, factory in _async_model_wrappers(AsyncModels, video_tracker):
             _patch_class(AsyncModels, method, factory)
-        for method, output_type in (
-            ("generate_images", "image"),
-            ("edit_image", "image"),
-            ("upscale_image", "image"),
-        ):
-            if hasattr(AsyncModels, method):
-                _patch_class(AsyncModels, method, _wrap_async_media(output_type))
-        if hasattr(AsyncModels, "generate_videos"):
-            _patch_class(AsyncModels, "generate_videos", _wrap_async_media("video", video_tracker))
         _patch_class(Operations, "get", _wrap_sync_operation_get(video_tracker))
         _patch_class(AsyncOperations, "get", _wrap_async_operation_get(video_tracker))
         _patch_class(Client, "close", _wrap_sync_client_close(video_tracker))
