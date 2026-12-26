@@ -1991,34 +1991,6 @@ def test_invoke_model_body_capture_ignores_a_small_configured_cap(
         assert exported.endswith("...[truncated]")
 
 
-@pytest.mark.parametrize(
-    ("model_id", "key"),
-    [
-        ("amazon.titan-text-express-v1", "results"),
-        ("mistral.mistral-7b-instruct-v0:2", "outputs"),
-        ("cohere.command-text-v14", "generations"),
-    ],
-)
-def test_invoke_model_body_with_an_empty_result_list_keeps_its_output(
-    memory: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, model_id: str, key: str
-) -> None:
-    client = _client("bedrock-runtime")
-    raw = _body({key: []})
-    _stub_api_call(
-        client,
-        [{"body": StreamingBody(io.BytesIO(raw), len(raw)), "contentType": "application/json"}],
-        monkeypatch,
-    )
-    wrap_bedrock(client)
-
-    response = client.invoke_model(modelId=model_id, body=_body({}))  # type: ignore[attr-defined]
-    response["body"].read()
-
-    span = memory.span_exporter.get_finished_spans()[0]
-    assert _json_attr(span, "gen_ai.output.messages") == {key: []}
-    assert "telemetry.dev.capture.truncated" not in span.attributes
-
-
 def test_invoke_model_nova_sampling_fields(
     memory: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2055,6 +2027,34 @@ def test_invoke_model_nova_sampling_fields(
     assert span.attributes["gen_ai.request.top_k"] == 20
     assert span.attributes["gen_ai.request.max_tokens"] == 500
     assert span.attributes["gen_ai.request.stop_sequences"] == ("stop",)
+
+
+@pytest.mark.parametrize(
+    ("model_id", "key"),
+    [
+        ("amazon.titan-text-express-v1", "results"),
+        ("mistral.mistral-7b-instruct-v0:2", "outputs"),
+        ("cohere.command-text-v14", "generations"),
+    ],
+)
+def test_invoke_model_body_with_an_empty_result_list_keeps_its_output(
+    memory: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, model_id: str, key: str
+) -> None:
+    client = _client("bedrock-runtime")
+    raw = _body({key: []})
+    _stub_api_call(
+        client,
+        [{"body": StreamingBody(io.BytesIO(raw), len(raw)), "contentType": "application/json"}],
+        monkeypatch,
+    )
+    wrap_bedrock(client)
+
+    response = client.invoke_model(modelId=model_id, body=_body({}))  # type: ignore[attr-defined]
+    response["body"].read()
+
+    span = memory.span_exporter.get_finished_spans()[0]
+    assert _json_attr(span, "gen_ai.output.messages") == {key: []}
+    assert "telemetry.dev.capture.truncated" not in span.attributes
 
 
 def test_invoke_model_stream_titan_counts_finish_and_unrewindable_body(
