@@ -134,6 +134,30 @@ function clientWith(fetcher: Fetcher, wrapped = true): OpenRouter {
   return wrapped ? wrapOpenRouter(client) : client;
 }
 
+async function streamChat(response: Response) {
+  const stream = await clientWith(createFakeFetcher(response).fetcher).chat.send({
+    chatRequest: {
+      model: "openai/gpt-4o",
+      messages: [{ role: "user", content: "Answer" }],
+      stream: true,
+    },
+  });
+
+  if (!(stream instanceof ReadableStream)) throw new Error("expected a readable stream");
+
+  return stream;
+}
+
+async function streamResponses(response: Response) {
+  const stream = await clientWith(createFakeFetcher(response).fetcher).responses.send({
+    responsesRequest: { model: "openai/gpt-4o", input: "Answer", stream: true },
+  });
+
+  if (!(stream instanceof ReadableStream)) throw new Error("expected a readable stream");
+
+  return stream;
+}
+
 async function finishedSpans(
   exporter: InMemorySpanExporter,
   expectedCount: number,
@@ -313,6 +337,39 @@ async function collectStream(stream: AsyncIterable<unknown>): Promise<unknown[]>
   for await (const chunk of stream) chunks.push(chunk);
 
   return chunks;
+}
+
+async function streamedChatSpan(
+  spans: InMemorySpanExporter,
+  events: unknown[],
+): Promise<ReadableSpan> {
+  const stream = await streamChat(sseResponse(events));
+  expect(await collectStream(stream)).toHaveLength(events.length);
+
+  return exportedSpan(spans);
+}
+
+async function streamedResponsesSpan(
+  spans: InMemorySpanExporter,
+  events: unknown[],
+): Promise<ReadableSpan> {
+  const stream = await streamResponses(sseResponse(events));
+  expect(await collectStream(stream)).toHaveLength(events.length);
+
+  return exportedSpan(spans);
+}
+
+/** The span of a Responses stream that the caller cancels after it reads every event. */
+async function cancelledResponsesSpan(
+  spans: InMemorySpanExporter,
+  events: unknown[],
+): Promise<ReadableSpan> {
+  const reader = (await streamResponses(sseResponse(events))).getReader();
+
+  for (const _event of events) expect((await reader.read()).done).toBe(false);
+  await reader.cancel("caller stopped");
+
+  return exportedSpan(spans);
 }
 
 function prototypeMethod<T extends object>(target: T, key: string) {
@@ -531,55 +588,42 @@ test.each([
 test("chat output chunks recognize decoded reasoning text but not opaque metadata", async () => {
   const spans = setupSpans();
 
-  const fake = createFakeFetcher(
-    sseResponse([
-      chatChunk("tool_timing", { role: "assistant", content: "" }),
-      chatChunk("tool_timing", {
-        reasoning_details: [{ type: "reasoning.text", text: "Inspect" }],
-      }),
-      chatChunk("tool_timing", {
-        content: "once",
-        reasoning_details: [{ type: "reasoning.summary", summary: "Summary" }],
-      }),
-      chatChunk("tool_timing", {
-        reasoning_details: [{ type: "reasoning.summary", summary: "Summary only" }],
-      }),
-      chatChunk("tool_timing", {
-        reasoning_details: [{ type: "reasoning.summary", summary: "" }],
-      }),
-      chatChunk("tool_timing", {
-        reasoning_details: [
-          { type: "reasoning.encrypted", data: "opaque" },
-          { type: "reasoning.text", signature: "signed", text: "" },
-        ],
-      }),
-      chatChunk("tool_timing", {
-        tool_calls: [
-          {
-            index: 0,
-            id: "call_1",
-            type: "function",
-            function: { name: "weather", arguments: '{"city":' },
-          },
-        ],
-      }),
-      chatChunk("tool_timing", { tool_calls: [{ index: 0, function: { arguments: "" } }] }),
-      chatChunk("tool_timing", { content: null }),
-      chatChunk("tool_timing", { tool_calls: [{ index: 0, function: { arguments: '"Paris"}' } }] }),
-    ]),
-  );
+  const span = await streamedChatSpan(spans, [
+    chatChunk("tool_timing", { role: "assistant", content: "" }),
+    chatChunk("tool_timing", {
+      reasoning_details: [{ type: "reasoning.text", text: "Inspect" }],
+    }),
+    chatChunk("tool_timing", {
+      content: "once",
+      reasoning_details: [{ type: "reasoning.summary", summary: "Summary" }],
+    }),
+    chatChunk("tool_timing", {
+      reasoning_details: [{ type: "reasoning.summary", summary: "Summary only" }],
+    }),
+    chatChunk("tool_timing", {
+      reasoning_details: [{ type: "reasoning.summary", summary: "" }],
+    }),
+    chatChunk("tool_timing", {
+      reasoning_details: [
+        { type: "reasoning.encrypted", data: "opaque" },
+        { type: "reasoning.text", signature: "signed", text: "" },
+      ],
+    }),
+    chatChunk("tool_timing", {
+      tool_calls: [
+        {
+          index: 0,
+          id: "call_1",
+          type: "function",
+          function: { name: "weather", arguments: '{"city":' },
+        },
+      ],
+    }),
+    chatChunk("tool_timing", { tool_calls: [{ index: 0, function: { arguments: "" } }] }),
+    chatChunk("tool_timing", { content: null }),
+    chatChunk("tool_timing", { tool_calls: [{ index: 0, function: { arguments: '"Paris"}' } }] }),
+  ]);
 
-  const stream = await clientWith(fake.fetcher).chat.send({
-    chatRequest: {
-      model: "openai/gpt-4o",
-      messages: [{ role: "user", content: "Weather" }],
-      stream: true,
-    },
-  });
-
-  if (!(stream instanceof ReadableStream)) throw new Error("expected a readable stream");
-  expect(await collectStream(stream)).toHaveLength(10);
-  const span = await exportedSpan(spans);
   expect(span).toMatchObject({
     [Symbol.for("telemetry.dev.outputChunkHistogram")]: { count: 4 },
   });
@@ -600,35 +644,22 @@ test("Responses output timing accepts code, MCP, and audio transcript deltas but
     { type: "response.audio.transcript.done", transcript: "Hello world" },
   ];
 
-  const fake = createFakeFetcher(
+  const completed = await streamResponses(
     sseResponse([
       ...outputEvents,
       { type: "response.completed", response: responsesBody("resp_metric") },
     ]),
-    openSseResponse(outputEvents),
   );
 
-  const client = clientWith(fake.fetcher);
-
-  const completed = await client.responses.send({
-    responsesRequest: { model: "openai/gpt-4o", input: "Run", stream: true },
-  });
-
-  if (!(completed instanceof ReadableStream)) throw new Error("expected a readable stream");
   await collectStream(completed);
 
-  const interrupted = await client.responses.send({
-    responsesRequest: { model: "openai/gpt-4o", input: "Run", stream: true },
-  });
-
-  if (!(interrupted instanceof ReadableStream)) throw new Error("expected a readable stream");
+  const interrupted = await streamResponses(openSseResponse(outputEvents));
   const reader = interrupted.getReader();
 
   for (const _event of outputEvents) expect((await reader.read()).done).toBe(false);
   await reader.cancel("caller stopped");
 
   const finished = await finishedSpans(spans, 2);
-  expect(finished).toHaveLength(2);
 
   for (const span of finished) {
     expect(span).toMatchObject({
@@ -899,21 +930,7 @@ test("chat stream capture is bounded without dropping chunks or terminal metadat
 
   const usage = { prompt_tokens: 3, completion_tokens: 70, total_tokens: 73, cost: 0.04 };
   const events = [...deltas, chatChunk("stream_bounded", {}, { finishReason: "stop", usage })];
-  const fake = createFakeFetcher(sseResponse(events));
-
-  const stream = await clientWith(fake.fetcher).chat.send({
-    chatRequest: {
-      model: "openai/gpt-4o",
-      messages: [{ role: "user", content: "Long answer" }],
-      stream: true,
-    },
-  });
-
-  if (!(stream instanceof ReadableStream)) throw new Error("expected a readable stream");
-  const chunks = await collectStream(stream);
-
-  expect(chunks).toHaveLength(events.length);
-  const span = await exportedSpan(spans);
+  const span = await streamedChatSpan(spans, events);
   const output = jsonAttr<Array<{ content?: string }>>(span, "gen_ai.output.messages");
   expect(output[0]?.content?.length).toBeGreaterThan(0);
   expect(output[0]?.content?.length).toBeLessThan(content.length * deltas.length);
@@ -922,26 +939,6 @@ test("chat stream capture is bounded without dropping chunks or terminal metadat
   expect(span.attributes["gen_ai.usage.total_tokens"]).toBe(73);
   expect(span.attributes["gen_ai.usage.cost"]).toBe(0.04);
 });
-
-async function streamedChatSpan(
-  spans: InMemorySpanExporter,
-  events: unknown[],
-): Promise<ReadableSpan> {
-  const fake = createFakeFetcher(sseResponse(events));
-
-  const stream = await clientWith(fake.fetcher).chat.send({
-    chatRequest: {
-      model: "openai/gpt-4o",
-      messages: [{ role: "user", content: "Answer" }],
-      stream: true,
-    },
-  });
-
-  if (!(stream instanceof ReadableStream)) throw new Error("expected a readable stream");
-  expect(await collectStream(stream)).toHaveLength(events.length);
-
-  return exportedSpan(spans);
-}
 
 // Each 1 MiB content delta costs 16 bytes more than its text, and the role 25 bytes. Fifteen
 // deltas fit in MAX_RECORD_BYTES, the sixteenth does not, so the cut stream keeps 15 MiB.
@@ -1048,22 +1045,13 @@ test("chat stream chunk errors end one error span with partial output", async ()
     error: { code: 502, message: "upstream disconnected" },
   };
 
-  const fake = createFakeFetcher(
+  const stream = await streamChat(
     openSseResponse([
       chatChunk("stream_error", { role: "assistant", content: "Partial" }),
       errorChunk,
     ]),
   );
 
-  const stream = await clientWith(fake.fetcher).chat.send({
-    chatRequest: {
-      model: "openai/gpt-4o",
-      messages: [{ role: "user", content: "Stream" }],
-      stream: true,
-    },
-  });
-
-  if (!(stream instanceof ReadableStream)) throw new Error("expected a readable stream");
   const reader = stream.getReader();
   expect((await reader.read()).done).toBe(false);
   expect((await reader.read()).done).toBe(false);
@@ -1084,29 +1072,19 @@ test("chat stream chunk errors end one error span with partial output", async ()
 test("early chat stream cancellation captures partial output and ends once", async () => {
   const spans = setupSpans();
 
-  const fake = createFakeFetcher(
+  const stream = await streamChat(
     sseResponse([
       chatChunk("stream_cancel", { role: "assistant", content: "First" }),
       chatChunk("stream_cancel", { content: " ignored" }, { finishReason: "stop" }),
     ]),
   );
 
-  const stream = await clientWith(fake.fetcher).chat.send({
-    chatRequest: {
-      model: "openai/gpt-4o",
-      messages: [{ role: "user", content: "Cancel" }],
-      stream: true,
-    },
-  });
-
-  if (!(stream instanceof ReadableStream)) throw new Error("expected a readable stream");
   const reader = stream.getReader();
   const first = await reader.read();
   expect(first.done).toBe(false);
   await reader.cancel("caller stopped");
 
   const span = await exportedSpan(spans);
-  expect(spans.getFinishedSpans()).toHaveLength(1);
   expect(span.status.code).toBe(SPAN_STATUS_UNSET);
   expect(jsonAttr(span, "gen_ai.output.messages")).toEqual([
     { role: "assistant", content: "First" },
@@ -1123,22 +1101,13 @@ test("masked chat stream cancellation withholds partial output", async () => {
     return value;
   });
 
-  const fake = createFakeFetcher(
+  const stream = await streamChat(
     sseResponse([
       chatChunk("stream_cancel", { role: "assistant", content: "First" }),
       chatChunk("stream_cancel", { content: " ignored" }, { finishReason: "stop" }),
     ]),
   );
 
-  const stream = await clientWith(fake.fetcher).chat.send({
-    chatRequest: {
-      model: "openai/gpt-4o",
-      messages: [{ role: "user", content: "Cancel" }],
-      stream: true,
-    },
-  });
-
-  if (!(stream instanceof ReadableStream)) throw new Error("expected a readable stream");
   const reader = stream.getReader();
   expect((await reader.read()).done).toBe(false);
   await reader.cancel("caller stopped");
@@ -1149,185 +1118,121 @@ test("masked chat stream cancellation withholds partial output", async () => {
   expect(seen.some((value) => value.includes("First"))).toBe(false);
 });
 
-test("early Responses stream cancellation captures final text, reasoning, summary, and refusal", async () => {
-  const spans = setupSpans();
+test.each([
+  {
+    state: "partial",
+    doneEvents: [],
+    text: "Partial",
+    refusal: "No",
+    reasoning: "Thinking",
+    summary: "Summary",
+  },
+  {
+    state: "final",
+    doneEvents: [
+      {
+        type: "response.output_text.done",
+        sequence_number: 5,
+        item_id: "msg_partial",
+        output_index: 0,
+        content_index: 0,
+        text: "Final answer",
+        logprobs: [],
+      },
+      {
+        type: "response.refusal.done",
+        sequence_number: 6,
+        item_id: "msg_partial",
+        output_index: 0,
+        content_index: 1,
+        refusal: "Final refusal",
+      },
+      {
+        type: "response.reasoning_text.done",
+        sequence_number: 7,
+        item_id: "reason_partial",
+        output_index: 1,
+        content_index: 0,
+        text: "Final reasoning",
+      },
+      {
+        type: "response.reasoning_summary_text.done",
+        sequence_number: 8,
+        item_id: "reason_partial",
+        output_index: 1,
+        summary_index: 0,
+        text: "Final summary",
+      },
+    ],
+    text: "Final answer",
+    refusal: "Final refusal",
+    reasoning: "Final reasoning",
+    summary: "Final summary",
+  },
+])(
+  "early Responses stream cancellation captures $state text, reasoning, summary, and refusal",
+  async ({ doneEvents, text, refusal, reasoning, summary }) => {
+    const spans = setupSpans();
 
-  const events = [
-    {
-      type: "response.output_text.delta",
-      sequence_number: 1,
-      item_id: "msg_partial",
-      output_index: 0,
-      content_index: 0,
-      delta: "Partial",
-      logprobs: [],
-    },
-    {
-      type: "response.refusal.delta",
-      sequence_number: 2,
-      item_id: "msg_partial",
-      output_index: 0,
-      content_index: 1,
-      delta: "No",
-    },
-    {
-      type: "response.reasoning_text.delta",
-      sequence_number: 3,
-      item_id: "reason_partial",
-      output_index: 1,
-      content_index: 0,
-      delta: "Thinking",
-    },
-    {
-      type: "response.reasoning_summary_text.delta",
-      sequence_number: 4,
-      item_id: "reason_partial",
-      output_index: 1,
-      summary_index: 0,
-      delta: "Summary",
-    },
-    {
-      type: "response.output_text.done",
-      sequence_number: 5,
-      item_id: "msg_partial",
-      output_index: 0,
-      content_index: 0,
-      text: "Final answer",
-      logprobs: [],
-    },
-    {
-      type: "response.refusal.done",
-      sequence_number: 6,
-      item_id: "msg_partial",
-      output_index: 0,
-      content_index: 1,
-      refusal: "Final refusal",
-    },
-    {
-      type: "response.reasoning_text.done",
-      sequence_number: 7,
-      item_id: "reason_partial",
-      output_index: 1,
-      content_index: 0,
-      text: "Final reasoning",
-    },
-    {
-      type: "response.reasoning_summary_text.done",
-      sequence_number: 8,
-      item_id: "reason_partial",
-      output_index: 1,
-      summary_index: 0,
-      text: "Final summary",
-    },
-  ];
+    const span = await cancelledResponsesSpan(spans, [
+      {
+        type: "response.output_text.delta",
+        sequence_number: 1,
+        item_id: "msg_partial",
+        output_index: 0,
+        content_index: 0,
+        delta: "Partial",
+        logprobs: [],
+      },
+      {
+        type: "response.refusal.delta",
+        sequence_number: 2,
+        item_id: "msg_partial",
+        output_index: 0,
+        content_index: 1,
+        delta: "No",
+      },
+      {
+        type: "response.reasoning_text.delta",
+        sequence_number: 3,
+        item_id: "reason_partial",
+        output_index: 1,
+        content_index: 0,
+        delta: "Thinking",
+      },
+      {
+        type: "response.reasoning_summary_text.delta",
+        sequence_number: 4,
+        item_id: "reason_partial",
+        output_index: 1,
+        summary_index: 0,
+        delta: "Summary",
+      },
+      ...doneEvents,
+    ]);
 
-  const fake = createFakeFetcher(sseResponse(events));
-
-  const stream = await clientWith(fake.fetcher).responses.send({
-    responsesRequest: { model: "openai/gpt-4o", input: "Cancel", stream: true },
-  });
-
-  if (!(stream instanceof ReadableStream)) throw new Error("expected a readable stream");
-  const reader = stream.getReader();
-
-  for (const _event of events) expect((await reader.read()).done).toBe(false);
-  await reader.cancel("caller stopped");
-
-  const span = await exportedSpan(spans);
-  expect(spans.getFinishedSpans()).toHaveLength(1);
-  expect(span.status.code).toBe(SPAN_STATUS_UNSET);
-  expect(jsonAttr(span, "gen_ai.output.messages")).toEqual([
-    {
-      id: "msg_partial",
-      type: "message",
-      status: "in_progress",
-      role: "assistant",
-      content: [
-        { type: "output_text", text: "Final answer", annotations: [] },
-        { type: "refusal", refusal: "Final refusal" },
-      ],
-    },
-    {
-      id: "reason_partial",
-      type: "reasoning",
-      status: "in_progress",
-      summary: [{ type: "summary_text", text: "Final summary" }],
-      content: [{ type: "reasoning_text", text: "Final reasoning" }],
-    },
-  ]);
-});
-
-test("early Responses stream cancellation retains partial text, reasoning, summary, and refusal", async () => {
-  const spans = setupSpans();
-
-  const events = [
-    {
-      type: "response.output_text.delta",
-      sequence_number: 1,
-      item_id: "msg_partial_only",
-      output_index: 0,
-      content_index: 0,
-      delta: "Partial",
-      logprobs: [],
-    },
-    {
-      type: "response.refusal.delta",
-      sequence_number: 2,
-      item_id: "msg_partial_only",
-      output_index: 0,
-      content_index: 1,
-      delta: "No",
-    },
-    {
-      type: "response.reasoning_text.delta",
-      sequence_number: 3,
-      item_id: "reason_partial_only",
-      output_index: 1,
-      content_index: 0,
-      delta: "Thinking",
-    },
-    {
-      type: "response.reasoning_summary_text.delta",
-      sequence_number: 4,
-      item_id: "reason_partial_only",
-      output_index: 1,
-      summary_index: 0,
-      delta: "Summary",
-    },
-  ];
-
-  const fake = createFakeFetcher(sseResponse(events));
-
-  const stream = await clientWith(fake.fetcher).responses.send({
-    responsesRequest: { model: "openai/gpt-4o", input: "Cancel", stream: true },
-  });
-
-  if (!(stream instanceof ReadableStream)) throw new Error("expected a readable stream");
-  const reader = stream.getReader();
-
-  for (const _event of events) expect((await reader.read()).done).toBe(false);
-  await reader.cancel("caller stopped");
-
-  expect(jsonAttr(await exportedSpan(spans), "gen_ai.output.messages")).toEqual([
-    {
-      id: "msg_partial_only",
-      type: "message",
-      status: "in_progress",
-      role: "assistant",
-      content: [
-        { type: "output_text", text: "Partial", annotations: [] },
-        { type: "refusal", refusal: "No" },
-      ],
-    },
-    {
-      id: "reason_partial_only",
-      type: "reasoning",
-      status: "in_progress",
-      summary: [{ type: "summary_text", text: "Summary" }],
-      content: [{ type: "reasoning_text", text: "Thinking" }],
-    },
-  ]);
-});
+    expect(span.status.code).toBe(SPAN_STATUS_UNSET);
+    expect(jsonAttr(span, "gen_ai.output.messages")).toEqual([
+      {
+        id: "msg_partial",
+        type: "message",
+        status: "in_progress",
+        role: "assistant",
+        content: [
+          { type: "output_text", text, annotations: [] },
+          { type: "refusal", refusal },
+        ],
+      },
+      {
+        id: "reason_partial",
+        type: "reasoning",
+        status: "in_progress",
+        summary: [{ type: "summary_text", text: summary }],
+        content: [{ type: "reasoning_text", text: reasoning }],
+      },
+    ]);
+  },
+);
 
 test.each(["response.created", "response.in_progress"])(
   "%s output survives Responses stream cancellation",
@@ -1356,19 +1261,7 @@ test.each(["response.created", "response.in_progress"])(
       },
     ];
 
-    const fake = createFakeFetcher(sseResponse(events));
-
-    const stream = await clientWith(fake.fetcher).responses.send({
-      responsesRequest: { model: "openai/gpt-4o", input: "Cancel", stream: true },
-    });
-
-    if (!(stream instanceof ReadableStream)) throw new Error("expected a readable stream");
-    const reader = stream.getReader();
-
-    for (const _event of events) expect((await reader.read()).done).toBe(false);
-    await reader.cancel("caller stopped");
-
-    const span = await exportedSpan(spans);
+    const span = await cancelledResponsesSpan(spans, events);
     expect(jsonAttr(span, "gen_ai.output.messages")).toEqual([
       ...(response.output as unknown[]),
       {
@@ -1405,13 +1298,10 @@ test("masked Responses stream cancellation withholds partial output", async () =
     logprobs: [],
   });
 
-  const cancelled = await clientWith(
-    createFakeFetcher(sseResponse([delta("partial secret", 1), delta(" more", 2)])).fetcher,
-  ).responses.send({
-    responsesRequest: { model: "openai/gpt-4o", input: "Cancel", stream: true },
-  });
+  const cancelled = await streamResponses(
+    sseResponse([delta("partial secret", 1), delta(" more", 2)]),
+  );
 
-  if (!(cancelled instanceof ReadableStream)) throw new Error("expected a readable stream");
   const reader = cancelled.getReader();
   expect((await reader.read()).done).toBe(false);
   await reader.cancel("caller stopped");
@@ -1447,16 +1337,7 @@ test("terminal Responses output retains previously consumed provider events", as
     { type: "response.completed", sequence_number: 2, response: terminal },
   ];
 
-  const fake = createFakeFetcher(sseResponse(events));
-
-  const stream = await clientWith(fake.fetcher).responses.send({
-    responsesRequest: { model: "openai/gpt-4o", input: "Complete", stream: true },
-  });
-
-  if (!(stream instanceof ReadableStream)) throw new Error("expected a readable stream");
-  await collectStream(stream);
-
-  const span = await exportedSpan(spans);
+  const span = await streamedResponsesSpan(spans, events);
   expect(jsonAttr(span, "gen_ai.output.messages")).toEqual([
     ...(terminal.output as unknown[]),
     {
@@ -1493,16 +1374,7 @@ test("terminal Responses output preserves provider event truncation", async () =
     { type: "response.completed", sequence_number: 2, response: terminal },
   ];
 
-  const fake = createFakeFetcher(sseResponse(events));
-
-  const stream = await clientWith(fake.fetcher).responses.send({
-    responsesRequest: { model: "openai/gpt-4o", input: "Complete", stream: true },
-  });
-
-  if (!(stream instanceof ReadableStream)) throw new Error("expected a readable stream");
-  await collectStream(stream);
-
-  const span = await exportedSpan(spans);
+  const span = await streamedResponsesSpan(spans, events);
   expect(jsonAttr(span, "gen_ai.output.messages")).toEqual(terminal.output);
   expect(span.attributes["telemetry.dev.capture.truncated"]).toBe(true);
 });
@@ -1596,19 +1468,8 @@ test("early Responses stream cancellation retains hydrated items, content, annot
     },
   ];
 
-  const fake = createFakeFetcher(sseResponse(events));
-
-  const stream = await clientWith(fake.fetcher).responses.send({
-    responsesRequest: { model: "openai/gpt-4o", input: "Weather", stream: true },
-  });
-
-  if (!(stream instanceof ReadableStream)) throw new Error("expected a readable stream");
-  const reader = stream.getReader();
-
-  for (const _event of events) expect((await reader.read()).done).toBe(false);
-  await reader.cancel("caller stopped");
-
-  const output = jsonAttr<JsonRecord[]>(await exportedSpan(spans), "gen_ai.output.messages");
+  const span = await cancelledResponsesSpan(spans, events);
+  const output = jsonAttr<JsonRecord[]>(span, "gen_ai.output.messages");
   expect(output).toEqual([
     {
       id: "function_1",
@@ -1671,19 +1532,7 @@ test("Responses stream capture rejects sparse annotation indexes", async () => {
     },
   ];
 
-  const fake = createFakeFetcher(sseResponse(events));
-
-  const stream = await clientWith(fake.fetcher).responses.send({
-    responsesRequest: { model: "openai/gpt-4o", input: "Annotate", stream: true },
-  });
-
-  if (!(stream instanceof ReadableStream)) throw new Error("expected a readable stream");
-  const reader = stream.getReader();
-
-  for (const _event of events) expect((await reader.read()).done).toBe(false);
-  await reader.cancel("caller stopped");
-
-  const span = await exportedSpan(spans);
+  const span = await cancelledResponsesSpan(spans, events);
   expect(jsonAttr(span, "gen_ai.output.messages")).toEqual([
     {
       id: "message_sparse_annotation",
@@ -1882,19 +1731,8 @@ test("Responses stream cancellation retains custom tools and bounded provider ev
     },
   ];
 
-  const fake = createFakeFetcher(sseResponse(events));
-
-  const stream = await clientWith(fake.fetcher).responses.send({
-    responsesRequest: { model: "openai/gpt-4o", input: "Tools", stream: true },
-  });
-
-  if (!(stream instanceof ReadableStream)) throw new Error("expected a readable stream");
-  const reader = stream.getReader();
-
-  for (const _event of events) expect((await reader.read()).done).toBe(false);
-  await reader.cancel("caller stopped");
-
-  const output = jsonAttr<JsonRecord[]>(await exportedSpan(spans), "gen_ai.output.messages");
+  const span = await cancelledResponsesSpan(spans, events);
+  const output = jsonAttr<JsonRecord[]>(span, "gen_ai.output.messages");
   expect(output[0]).toMatchObject({
     id: "custom_1",
     type: "custom_tool_call",
@@ -2015,7 +1853,7 @@ test("Responses streams capture SDK unknown-event wrappers", async () => {
     cost_details: { upstream_inference_cost: 0.004 },
   };
 
-  const fake = createFakeFetcher(
+  const completedStream = await streamResponses(
     sseResponse([
       {
         type: "response.output_text.delta",
@@ -2036,6 +1874,11 @@ test("Responses streams capture SDK unknown-event wrappers", async () => {
         },
       },
     ]),
+  );
+
+  const completedEvents = await collectStream(completedStream);
+
+  const failedStream = await streamResponses(
     sseResponse([
       {
         type: "response.failed",
@@ -2050,20 +1893,6 @@ test("Responses streams capture SDK unknown-event wrappers", async () => {
     ]),
   );
 
-  const client = clientWith(fake.fetcher);
-
-  const completedStream = await client.responses.send({
-    responsesRequest: { model: "openai/gpt-4o", input: "Complete", stream: true },
-  });
-
-  if (!(completedStream instanceof ReadableStream)) throw new Error("expected a readable stream");
-  const completedEvents = await collectStream(completedStream);
-
-  const failedStream = await client.responses.send({
-    responsesRequest: { model: "openai/gpt-4o", input: "Fail", stream: true },
-  });
-
-  if (!(failedStream instanceof ReadableStream)) throw new Error("expected a readable stream");
   await collectStream(failedStream);
 
   expect(completedEvents).toEqual([
@@ -2136,19 +1965,10 @@ test("unconsumed streams export no span until the caller cancels", async () => {
     return value;
   });
 
-  const fake = createFakeFetcher(
+  const stream = await streamChat(
     sseResponse([chatChunk("stream_unconsumed", { content: "Not consumed" })]),
   );
 
-  const stream = await clientWith(fake.fetcher).chat.send({
-    chatRequest: {
-      model: "openai/gpt-4o",
-      messages: [{ role: "user", content: "Wait" }],
-      stream: true,
-    },
-  });
-
-  if (!(stream instanceof ReadableStream)) throw new Error("expected a readable stream");
   await flush();
   expect(spans.getFinishedSpans()).toHaveLength(0);
   expect(captureCount).toBe(0);
@@ -2174,20 +1994,7 @@ test.each([
     ),
   );
 
-  const fake = createFakeFetcher(sseResponse(events));
-
-  const stream = await clientWith(fake.fetcher).chat.send({
-    chatRequest: {
-      model: "openai/gpt-4o",
-      messages: [{ role: "user", content: "Escapes" }],
-      stream: true,
-    },
-  });
-
-  if (!(stream instanceof ReadableStream)) throw new Error("expected a readable stream");
-  expect(await collectStream(stream)).toHaveLength(events.length);
-
-  const span = await exportedSpan(spans);
+  const span = await streamedChatSpan(spans, events);
   const serialized = String(span.attributes["gen_ai.output.messages"]);
   expect(serialized).not.toContain("...[truncated]");
   expect(serialized.length).toBeLessThanOrEqual(65536);
@@ -2206,30 +2013,15 @@ test("chat streams bound choice-state creation without dropping chunks", async (
     finish_reason: null,
   }));
 
-  const fake = createFakeFetcher(
-    sseResponse([
-      {
-        id: "stream_choices",
-        object: "chat.completion.chunk",
-        created: 1,
-        model: "openai/gpt-4o-2024-11-20",
-        choices,
-      },
-    ]),
-  );
-
-  const stream = await clientWith(fake.fetcher).chat.send({
-    chatRequest: {
-      model: "openai/gpt-4o",
-      messages: [{ role: "user", content: "Many choices" }],
-      stream: true,
+  const span = await streamedChatSpan(spans, [
+    {
+      id: "stream_choices",
+      object: "chat.completion.chunk",
+      created: 1,
+      model: "openai/gpt-4o-2024-11-20",
+      choices,
     },
-  });
-
-  if (!(stream instanceof ReadableStream)) throw new Error("expected a readable stream");
-  expect(await collectStream(stream)).toHaveLength(1);
-
-  const span = await exportedSpan(spans);
+  ]);
 
   const output = jsonAttr<Array<{ role: string; content?: string }>>(
     span,
@@ -2281,31 +2073,17 @@ test("multi-choice chat streams reconstruct every choice", async () => {
     })),
   });
 
-  const fake = createFakeFetcher(
-    sseResponse([
-      chunk([
-        { index: 0, delta: { role: "assistant", content: "First" } },
-        { index: 1, delta: { role: "assistant", content: "Second" } },
-      ]),
-      chunk([
-        { index: 0, delta: { content: " one" }, finish: "stop" },
-        { index: 1, delta: { content: " two" }, finish: "length" },
-      ]),
+  const span = await streamedChatSpan(spans, [
+    chunk([
+      { index: 0, delta: { role: "assistant", content: "First" } },
+      { index: 1, delta: { role: "assistant", content: "Second" } },
     ]),
-  );
+    chunk([
+      { index: 0, delta: { content: " one" }, finish: "stop" },
+      { index: 1, delta: { content: " two" }, finish: "length" },
+    ]),
+  ]);
 
-  const stream = await clientWith(fake.fetcher).chat.send({
-    chatRequest: {
-      model: "openai/gpt-4o",
-      messages: [{ role: "user", content: "Two choices" }],
-      stream: true,
-    },
-  });
-
-  if (!(stream instanceof ReadableStream)) throw new Error("expected a readable stream");
-  await collectStream(stream);
-
-  const span = await exportedSpan(spans);
   expect(jsonAttr(span, "gen_ai.output.messages")).toEqual([
     { role: "assistant", content: "First one" },
     { role: "assistant", content: "Second two" },
@@ -2364,19 +2142,10 @@ test("mid-stream body failures end one error span with partial output", async ()
     },
   });
 
-  const fake = createFakeFetcher(
+  const stream = await streamChat(
     new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } }),
   );
 
-  const stream = await clientWith(fake.fetcher).chat.send({
-    chatRequest: {
-      model: "openai/gpt-4o",
-      messages: [{ role: "user", content: "Break" }],
-      stream: true,
-    },
-  });
-
-  if (!(stream instanceof ReadableStream)) throw new Error("expected a readable stream");
   await expect(collectStream(stream)).rejects.toThrow("connection reset");
 
   const span = await exportedSpan(spans);
@@ -2390,7 +2159,7 @@ test("mid-stream body failures end one error span with partial output", async ()
 test("Responses stream error events record numeric codes and end once", async () => {
   const spans = setupSpans();
 
-  const fake = createFakeFetcher(
+  const stream = await streamResponses(
     openSseResponse([
       {
         type: "response.output_text.delta",
@@ -2404,11 +2173,6 @@ test("Responses stream error events record numeric codes and end once", async ()
     ]),
   );
 
-  const stream = await clientWith(fake.fetcher).responses.send({
-    responsesRequest: { model: "openai/gpt-4o", input: "Fail mid-stream", stream: true },
-  });
-
-  if (!(stream instanceof ReadableStream)) throw new Error("expected a readable stream");
   const reader = stream.getReader();
   expect((await reader.read()).done).toBe(false);
   expect((await reader.read()).done).toBe(false);
@@ -2449,16 +2213,7 @@ test("final Responses text replaces delta-truncated output using a fresh budget"
     },
   ];
 
-  const fake = createFakeFetcher(sseResponse(events));
-
-  const stream = await clientWith(fake.fetcher).responses.send({
-    responsesRequest: { model: "openai/gpt-4o", input: "Long answer", stream: true },
-  });
-
-  if (!(stream instanceof ReadableStream)) throw new Error("expected a readable stream");
-  await collectStream(stream);
-
-  const span = await exportedSpan(spans);
+  const span = await streamedResponsesSpan(spans, events);
   expect(jsonAttr(span, "gen_ai.output.messages")).toEqual([
     {
       id: "msg_done",
@@ -2495,16 +2250,7 @@ test("final Responses text preserves provider event truncation", async () => {
     },
   ];
 
-  const fake = createFakeFetcher(sseResponse(events));
-
-  const stream = await clientWith(fake.fetcher).responses.send({
-    responsesRequest: { model: "openai/gpt-4o", input: "Long answer", stream: true },
-  });
-
-  if (!(stream instanceof ReadableStream)) throw new Error("expected a readable stream");
-  await collectStream(stream);
-
-  const span = await exportedSpan(spans);
+  const span = await streamedResponsesSpan(spans, events);
   expect(jsonAttr(span, "gen_ai.output.messages")).toEqual([
     {
       id: "msg_done_after_provider_truncation",
@@ -2544,16 +2290,7 @@ test("oversized final Responses text preserves bounded partial output", async ()
     },
   ];
 
-  const fake = createFakeFetcher(sseResponse(events));
-
-  const stream = await clientWith(fake.fetcher).responses.send({
-    responsesRequest: { model: "openai/gpt-4o", input: "Long answer", stream: true },
-  });
-
-  if (!(stream instanceof ReadableStream)) throw new Error("expected a readable stream");
-  await collectStream(stream);
-
-  const span = await exportedSpan(spans);
+  const span = await streamedResponsesSpan(spans, events);
 
   const output = jsonAttr<Array<{ content: Array<{ text: string }> }>>(
     span,
@@ -2588,17 +2325,7 @@ test("small terminal Responses output replaces delta-truncated output", async ()
     },
   ];
 
-  const fake = createFakeFetcher(sseResponse(events));
-
-  const stream = await clientWith(fake.fetcher).responses.send({
-    responsesRequest: { model: "openai/gpt-4o", input: "Long answer", stream: true },
-  });
-
-  if (!(stream instanceof ReadableStream)) throw new Error("expected a readable stream");
-  const received = await collectStream(stream);
-
-  expect(received).toHaveLength(events.length);
-  const span = await exportedSpan(spans);
+  const span = await streamedResponsesSpan(spans, events);
   expect(jsonAttr(span, "gen_ai.output.messages")).toEqual([]);
   expect(span.attributes["telemetry.dev.capture.truncated"]).toBeUndefined();
   expect(span.attributes["gen_ai.response.id"]).toBe("resp_bounded");
@@ -2641,16 +2368,7 @@ test("oversized terminal Responses output preserves bounded partial output", asy
     },
   ];
 
-  const fake = createFakeFetcher(sseResponse(events));
-
-  const stream = await clientWith(fake.fetcher).responses.send({
-    responsesRequest: { model: "openai/gpt-4o", input: "Long answer", stream: true },
-  });
-
-  if (!(stream instanceof ReadableStream)) throw new Error("expected a readable stream");
-  await collectStream(stream);
-
-  const span = await exportedSpan(spans);
+  const span = await streamedResponsesSpan(spans, events);
 
   const output = jsonAttr<Array<{ content: Array<{ text: string }> }>>(
     span,
@@ -2682,29 +2400,19 @@ test("non-streaming failed Responses record a useful error", async () => {
 test("failed Responses stream events keep numeric provider error codes", async () => {
   const spans = setupSpans();
 
-  const fake = createFakeFetcher(
-    sseResponse([
-      {
-        type: "response.failed",
-        sequence_number: 1,
-        response: {
-          id: "resp_failed_numeric",
-          model: "openai/gpt-4o-2024-11-20",
-          status: "failed",
-          error: { code: 502, message: "provider failed" },
-        },
+  const span = await streamedResponsesSpan(spans, [
+    {
+      type: "response.failed",
+      sequence_number: 1,
+      response: {
+        id: "resp_failed_numeric",
+        model: "openai/gpt-4o-2024-11-20",
+        status: "failed",
+        error: { code: 502, message: "provider failed" },
       },
-    ]),
-  );
+    },
+  ]);
 
-  const stream = await clientWith(fake.fetcher).responses.send({
-    responsesRequest: { model: "openai/gpt-4o", input: "Fail", stream: true },
-  });
-
-  if (!(stream instanceof ReadableStream)) throw new Error("expected a readable stream");
-  await collectStream(stream);
-
-  const span = await exportedSpan(spans);
   expect(span.status.code).toBe(SPAN_STATUS_ERROR);
   expect(span.attributes["error.type"]).toBe("502");
   expect(span.events[0]?.attributes?.["exception.message"]).toBe(
