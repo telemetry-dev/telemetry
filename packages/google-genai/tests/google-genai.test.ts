@@ -579,6 +579,7 @@ test("generateContent automatic function calls sum usage from internal generateC
       promptTokenCount: 10,
       candidatesTokenCount: 2,
       totalTokenCount: 12,
+      cachedContentTokenCount: 6,
       toolUsePromptTokenCount: 2,
     },
   };
@@ -595,6 +596,8 @@ test("generateContent automatic function calls sum usage from internal generateC
       promptTokenCount: 4,
       candidatesTokenCount: 3,
       totalTokenCount: 7,
+      cachedContentTokenCount: 1,
+      promptTokensDetails: [{ modality: "TEXT", tokenCount: 4 }],
       toolUsePromptTokenCount: 3,
     },
   };
@@ -633,6 +636,8 @@ test("generateContent automatic function calls sum usage from internal generateC
   expect(span.attributes["gen_ai.usage.input_tokens"]).toBe(14);
   expect(span.attributes["gen_ai.usage.output_tokens"]).toBe(5);
   expect(span.attributes["gen_ai.usage.total_tokens"]).toBe(19);
+  expect(span.attributes["gen_ai.usage.cache_read.input_tokens"]).toBe(7);
+  expect(span.attributes["gen_ai.usage.text.input_tokens"]).toBe(4);
   expect(span.attributes["google_genai.usage.tool_use_prompt_tokens"]).toBe(5);
 });
 
