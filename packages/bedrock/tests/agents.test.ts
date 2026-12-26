@@ -1129,6 +1129,16 @@ test("Rerank without a mask passes cut input to the sampler", async () => {
   expect(sampled[0]?.["telemetry.dev.capture.truncated"]).toBe(true);
 });
 
+test("an agent command whose class has another name is traced", async () => {
+  const spans = setup();
+  class Renamed extends RetrieveCommand {}
+  const client = wrapBedrockAgents(new FakeClient([{}]));
+
+  await client.send(new Renamed({ knowledgeBaseId: "kb-1", retrievalQuery: { text: "q" } }));
+
+  expect(spans.getFinishedSpans().map((span) => span.name)).toEqual(["retrieve kb-1"]);
+});
+
 test("Retrieve and RetrieveAndGenerate capture outputs and citations", async () => {
   const spans = setup();
 
@@ -1156,7 +1166,7 @@ test("Retrieve and RetrieveAndGenerate capture outputs and citations", async () 
         type: "KNOWLEDGE_BASE",
         knowledgeBaseConfiguration: {
           knowledgeBaseId: "kb-1",
-          modelArn: "arn:aws:bedrock:us::model/foo",
+          modelArn: "arn:aws:bedrock:us-east-1::foundation-model/amazon.nova-lite-v1:0",
         },
       },
     }),
@@ -1166,7 +1176,7 @@ test("Retrieve and RetrieveAndGenerate capture outputs and citations", async () 
   expect(retrieve.name).toBe("retrieve kb-1");
   expect(retrieve.attributes["gen_ai.provider.name"]).toBe("amazon-bedrock");
   expect(retrieve.attributes["td.metadata.citation_count"]).toBe("1");
-  expect(rag.name).toBe("retrieve_and_generate foo");
+  expect(rag.name).toBe("retrieve_and_generate amazon.nova-lite-v1:0");
   expect(rag.attributes["td.metadata.citation_count"]).toBe("1");
   expect(jsonAttr(rag, "gen_ai.output.messages")[0].parts[0].content).toBe("answer");
 });

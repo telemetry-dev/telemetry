@@ -147,7 +147,7 @@ Converse messages follow the OpenTelemetry GenAI non-normative LLM-call examples
 - `toolUse` becomes `{ type: "tool_call", id, name, arguments }`
 - `toolResult` becomes `{ type: "tool_call_response", id, response }`
 - reasoning text becomes `{ type: "reasoning", content }`
-- image/document/video/audio bytes become blob parts without byte content
+- image/document/video/audio bytes become blob parts without byte content, also in `guardContent` blocks and in `ApplyGuardrail` content
 - S3/URI sources become `{ type: "uri", uri, modality }`
 
 InvokeModel captures provider-native JSON bodies verbatim. A body whose content type is not JSON is not captured, and that is not a failure. A JSON-typed or untyped response body that is not UTF-8 or not valid JSON records no output, sets `telemetry.dev.capture.truncated`, and is reported to `onError` (see below); a blank body records no output and is not a failure.
@@ -156,7 +156,7 @@ InvokeModel captures provider-native JSON bodies verbatim. A body whose content 
 
 - Provider is emitted as `amazon-bedrock`. This intentionally differs from the OpenTelemetry registry value `aws.bedrock` so telemetry.dev pricing keys match Bedrock model IDs exactly. The raw caller `modelId`, `modelArn`, or `foundationModel` is emitted as the model.
 - Instrumentation is fail-open. Normalization, span updates, and span endings are guarded so telemetry failures do not break caller code. When the response of a successful non-streamed call (such as `Converse`, `InvokeModel`, `ApplyGuardrail`, `Rerank`, `Retrieve`, or `RetrieveAndGenerate`) fails to map, the failure is reported to `onError` and the span ends with the AWS response metadata, without output, and with `telemetry.dev.capture.truncated`; it is not marked failed. When a stream response's own fields fail to map, the failure is reported and the stream still records its output from its events.
-- Requests are never modified. This is especially important for AWS SigV4 signing and for application-level request object reuse.
+- Requests are never modified. To read the response headers, the integration adds a middleware to each `InvokeModelCommand` object, but the input and the request that goes to AWS stay the same. This is especially important for AWS SigV4 signing and for application-level request object reuse.
 - Streams are pull-through. The wrapper does not pre-buffer chunks and therefore preserves backpressure.
 - Streams end spans exactly once. Exhaustion records full output and finish reason; early `break`, `return()`, `close()`, abort, or stream errors record partial output and set `telemetry.dev.capture.truncated`.
 - Stream reconstruction (output, Agent trace events, and Agent output-file metadata) is kept up to 16 MiB, and all streams in flight share the `batch.maxStreamBytes` bound of the core (64 MiB by default); events past the bound still pass through to the caller. The configured `maxAttributeLength` does not shrink this bound; the core applies it to the exported attribute after the mask runs.
@@ -178,7 +178,9 @@ The following calls pass through unless a supported operation above is used:
 - `OptimizePrompt`
 - `AgenticRetrieveStream`
 
-Provider-native `InvokeModel` usage is best-effort. Anthropic Claude, Amazon Titan/Nova, Meta Llama, and Titan embeddings expose known token fields. Cohere and Mistral text models do not consistently include usage in the JSON body; spans still capture request/response bodies and finish reasons where present.
+The integration finds a command by its class, so it also traces bundled or minified apps and subclasses of a command. If the app loads a different copy of the AWS SDK than this package, the integration finds a command only by its class name. Keep the class names when you bundle such an app (for example, with `keepNames` in esbuild), because a bundler can rename a class also without minification.
+
+Provider-native `InvokeModel` usage is best-effort. Anthropic Claude, Amazon Titan/Nova, Meta Llama, and Titan embeddings expose known token fields. Cohere and Mistral text models do not consistently include usage in the JSON body; for a non-streamed call, the counts then come from the Bedrock response headers. Spans still capture request/response bodies and finish reasons where present.
 
 ## License
 

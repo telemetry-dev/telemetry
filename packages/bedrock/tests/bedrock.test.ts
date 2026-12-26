@@ -185,6 +185,36 @@ test("Converse normalizes tool calls, tool results, and reasoning", async () => 
   ]);
 });
 
+test("Converse keeps empty text and guarded images without their bytes", async () => {
+  const spans = setup();
+  const client = wrapBedrock(new FakeClient([{}]));
+
+  await client.send(
+    new ConverseCommand({
+      modelId: "anthropic.claude",
+      messages: [
+        {
+          role: "user",
+          content: [
+            { text: "" },
+            { toolResult: { toolUseId: "tool-1", content: [{ text: "" }] } },
+            { guardContent: { text: { text: "" } } },
+            { guardContent: { image: { format: "png", source: { bytes: new Uint8Array([1]) } } } },
+          ],
+        },
+      ],
+    }),
+  );
+
+  const [span] = spans.getFinishedSpans();
+  expect(jsonAttr(span, "gen_ai.input.messages")[0].parts).toEqual([
+    { type: "text", content: "" },
+    { type: "tool_call_response", id: "tool-1", response: "" },
+    { type: "text", content: "" },
+    { type: "blob", modality: "image", mime_type: "image/png" },
+  ]);
+});
+
 test("Converse normalizes citationsContent as cited text", async () => {
   const spans = setup();
 
@@ -480,6 +510,37 @@ test("ConverseStream records modeled errors and non-text blocks", async () => {
     modality: "image",
     mime_type: "image/png",
   });
+});
+
+test("ConverseStream records a tool call without arguments as an empty object", async () => {
+  const spans = setup();
+
+  const client = wrapBedrock(
+    new FakeClient([
+      {
+        stream: streamOf([
+          {
+            contentBlockStart: {
+              contentBlockIndex: 0,
+              start: { toolUse: { toolUseId: "tool-1", name: "ping" } },
+            },
+          },
+          { contentBlockDelta: { contentBlockIndex: 0, delta: { toolUse: { input: "" } } } },
+        ]),
+      },
+    ]),
+  );
+
+  const response = (await client.send(
+    new ConverseStreamCommand({ modelId: "anthropic.claude", messages: [] }),
+  )) as { stream: AsyncIterable<unknown> };
+
+  await collect(response.stream);
+
+  const [span] = spans.getFinishedSpans();
+  expect(jsonAttr(span, "gen_ai.output.messages")[0].parts).toEqual([
+    { type: "tool_call", id: "tool-1", name: "ping", arguments: {} },
+  ]);
 });
 
 test("ConverseStream records stream errors with partial output", async () => {
@@ -932,7 +993,49 @@ test.each([0, undefined])("Claude final usage takes precedence over metrics: %s"
   expect(span.attributes["gen_ai.usage.output_tokens"]).toBe(count === 0 ? 7 : 16);
 });
 
-test("InvokeModel captures Nova native sampling fields", async () => {
+test("InvokeModel takes the token counts that a body lacks from the response headers", async () => {
+  const spans = setup();
+
+  const client = wrapBedrock(
+    new BedrockRuntimeClient({
+      region: "us-east-1",
+      credentials: { accessKeyId: "test", secretAccessKey: "test" },
+      cacheMiddleware: true,
+      requestHandler: jsonRequestHandler(
+        "invoke-1",
+        { text: "hi", finish_reason: "COMPLETE" },
+        { "x-amzn-bedrock-input-token-count": "9", "x-amzn-bedrock-output-token-count": "4" },
+      ),
+    }),
+  );
+
+  const command = () =>
+    new InvokeModelCommand({
+      modelId: "cohere.command-r-v1:0",
+      contentType: "application/json",
+      body: bytes({ message: "hello" }),
+    });
+
+  await client.send(command());
+  await client.send(command());
+
+  expect(
+    spans
+      .getFinishedSpans()
+      .map((span) => [
+        span.attributes["gen_ai.usage.input_tokens"],
+        span.attributes["gen_ai.usage.output_tokens"],
+      ]),
+  ).toEqual([
+    [9, 4],
+    [9, 4],
+  ]);
+});
+
+test.each([
+  { topP: 0.9, topK: 20, maxTokens: 500 },
+  { top_p: 0.9, top_k: 20, max_new_tokens: 500 },
+])("InvokeModel captures Nova native sampling fields: %o", async (sampling) => {
   const spans = setup();
   const client = wrapBedrock(new FakeClient([{ body: bytes({ output: { message: {} } }) }]));
 
@@ -944,10 +1047,8 @@ test("InvokeModel captures Nova native sampling fields", async () => {
         messages: [],
         inferenceConfig: {
           temperature: 0.4,
-          topP: 0.9,
-          topK: 20,
-          maxTokens: 500,
           stopSequences: ["stop"],
+          ...sampling,
         },
       }),
     }),
@@ -1394,6 +1495,56 @@ test("InvokeModelWithResponseStream captures Titan token counts and Cohere gener
   expect(cohereSpan.attributes["gen_ai.response.finish_reasons"]).toEqual(["COMPLETE"]);
 });
 
+test.each([
+  {
+    name: "Cohere Command R",
+    modelId: "cohere.command-r-v1:0",
+    chunks: [
+      { text: "hi" },
+      {
+        finish_reason: "MAX_TOKENS",
+        meta: { billed_units: { input_tokens: 12, output_tokens: 2 } },
+      },
+    ],
+    finishReasons: ["MAX_TOKENS"],
+  },
+  {
+    name: "Llama without the final metrics",
+    modelId: "meta.llama3-8b-instruct-v1:0",
+    chunks: [
+      { generation: "h", prompt_token_count: 12, generation_token_count: 1 },
+      { generation: "i", prompt_token_count: null, generation_token_count: 2 },
+    ],
+    finishReasons: undefined,
+  },
+])(
+  "InvokeModelWithResponseStream reads the native finish reason and token counts: $name",
+  async ({ modelId, chunks, finishReasons }) => {
+    const spans = setup();
+
+    const client = wrapBedrock(
+      new FakeClient([
+        { body: streamOf(chunks.map((value) => ({ chunk: { bytes: bytes(value) } }))) },
+      ]),
+    );
+
+    const response = (await client.send(
+      new InvokeModelWithResponseStreamCommand({
+        modelId,
+        contentType: "application/json",
+        body: bytes({}),
+      }),
+    )) as { body: AsyncIterable<unknown> };
+
+    await collect(response.body);
+
+    const [span] = spans.getFinishedSpans();
+    expect(span.attributes["gen_ai.usage.input_tokens"]).toBe(12);
+    expect(span.attributes["gen_ai.usage.output_tokens"]).toBe(2);
+    expect(span.attributes["gen_ai.response.finish_reasons"]).toEqual(finishReasons);
+  },
+);
+
 test("InvokeModelWithResponseStream normalizes Nova contentBlockDelta chunks", async () => {
   const spans = setup();
 
@@ -1472,6 +1623,7 @@ test("InvokeModelWithResponseStream keeps streamed tool calls next to the text",
           chunk({
             contentBlockDelta: { contentBlockIndex: 1, delta: { toolUse: { input: '"4C"}' } } },
           }),
+          chunk({ messageStop: { stopReason: "tool_use" } }),
         ]),
       },
     ]),
@@ -1499,6 +1651,11 @@ test("InvokeModelWithResponseStream keeps streamed tool calls next to the text",
     { type: "text", content: "Booking" },
     { type: "tool_call", id: "t1", name: "book", arguments: { seat: "4C" } },
   ]);
+  expect(jsonAttr(nova, "gen_ai.output.messages")[0].finish_reason).toBe("tool_use");
+  expect(nova.attributes["gen_ai.response.finish_reasons"]).toEqual(["tool_use"]);
+  expect(Reflect.get(nova, Symbol.for("telemetry.dev.outputChunkHistogram"))).toMatchObject({
+    count: 2,
+  });
 });
 
 test("InvokeModelWithResponseStream records modeled stream errors with partial output", async () => {
@@ -1557,11 +1714,18 @@ test("ApplyGuardrail captures action metadata", async () => {
       guardrailIdentifier: "gr-1",
       guardrailVersion: "1",
       source: "INPUT",
-      content: [{ text: { text: "bad" } }],
+      content: [
+        { text: { text: "bad" } },
+        { image: { format: "png", source: { bytes: new Uint8Array([1, 2, 3]) } } },
+      ],
     }),
   );
 
   const [span] = spans.getFinishedSpans();
+  expect(jsonAttr(span, "gen_ai.input.messages").content).toEqual([
+    { text: { text: "bad" } },
+    { type: "blob", modality: "image", mime_type: "image/png" },
+  ]);
   expect(span.name).toBe("apply_guardrail gr-1");
   expect(span.attributes["gen_ai.operation.name"]).toBe("function");
   expect(span.attributes["td.metadata.guardrail_action"]).toBe("GUARDRAIL_INTERVENED");
@@ -1593,6 +1757,16 @@ test("send errors end one error span, double wrapping traces once, and shutdown 
     { output: { message: { content: [] } } },
   );
   expect(disabled.calls).toHaveLength(1);
+});
+
+test("a command whose class has another name is traced", async () => {
+  const spans = setup();
+  class Renamed extends ConverseCommand {}
+  const client = wrapBedrock(new FakeClient([{}]));
+
+  await client.send(new Renamed({ modelId: "m", messages: [] }));
+
+  expect(spans.getFinishedSpans().map((span) => span.name)).toEqual(["chat m"]);
 });
 
 test("callback-style send creates a span while returning undefined", () => {

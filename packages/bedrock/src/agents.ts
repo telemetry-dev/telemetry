@@ -1,4 +1,4 @@
-import { BedrockAgentRuntimeClient } from "@aws-sdk/client-bedrock-agent-runtime";
+import * as awsModule from "@aws-sdk/client-bedrock-agent-runtime";
 
 import { AGENT_HANDLERS } from "./internal-handlers.ts";
 import {
@@ -23,7 +23,7 @@ export function wrapBedrockAgents<T extends WrappableBedrockAgentClient>(
   if (WRAPPED.has(client as object)) return client;
   const original = client.send as SendFn;
   Object.defineProperty(client, "send", {
-    value: createInstrumentedSend(original, options, AGENT_HANDLERS),
+    value: createInstrumentedSend(original, options, AGENT_HANDLERS, awsModule),
     configurable: true,
     writable: true,
   });
@@ -34,10 +34,10 @@ export function wrapBedrockAgents<T extends WrappableBedrockAgentClient>(
 
 export function instrumentBedrockAgents(options: BedrockInstrumentationOptions = {}): void {
   if (ORIGINAL) return;
-  const proto = BedrockAgentRuntimeClient.prototype as { send: SendFn };
+  const proto = awsModule.BedrockAgentRuntimeClient.prototype as { send: SendFn };
   const hadOwn = Object.prototype.hasOwnProperty.call(proto, "send");
   const original = proto.send;
-  const instrumentedSend = createInstrumentedSend(original, options, AGENT_HANDLERS);
+  const instrumentedSend = createInstrumentedSend(original, options, AGENT_HANDLERS, awsModule);
 
   const wrapper = function telemetryDevBedrockAgentSend(
     this: WrappableBedrockAgentClient,

@@ -18,7 +18,12 @@ from ._fields import (
 from ._invoke_model import is_embedding_model
 from ._invoke_model import request_fields as invoke_request_fields
 from ._invoke_model import response_fields as invoke_response_fields
-from ._messages import normalize_content_list, normalize_messages, normalize_output_message
+from ._messages import (
+    normalize_content_block,
+    normalize_content_list,
+    normalize_messages,
+    normalize_output_message,
+)
 from ._streams import (
     AgentStreamState,
     ConverseStreamState,
@@ -157,6 +162,19 @@ def _invoke_response(params: dict[str, Any], response: dict[str, Any]) -> dict[s
     )
 
 
+def _guardrail_content(content: Any) -> list[Any] | None:
+    """``ApplyGuardrail`` content as sent, but with each image as a part without its bytes."""
+    if not isinstance(content, list | tuple):
+        return None
+    parts: list[Any] = []
+    for block in content:
+        if isinstance(block, dict) and isinstance(block.get("image"), dict):
+            parts.extend(normalize_content_block(block))
+        else:
+            parts.append(block)
+    return parts
+
+
 def _apply_request(params: dict[str, Any]) -> dict[str, Any]:
     return clean(
         {
@@ -166,7 +184,7 @@ def _apply_request(params: dict[str, Any]) -> dict[str, Any]:
                     "guardrailIdentifier": params.get("guardrailIdentifier"),
                     "guardrailVersion": params.get("guardrailVersion"),
                     "source": params.get("source"),
-                    "content": params.get("content"),
+                    "content": _guardrail_content(params.get("content")),
                 }
             ),
         }

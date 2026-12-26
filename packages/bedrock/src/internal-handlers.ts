@@ -16,13 +16,19 @@ import {
   retrieveRequestFields,
   retrieveResponseFields,
 } from "./agent-handlers.ts";
-import { ConverseStreamState, converseRequestFields, converseResponseFields } from "./converse.ts";
+import {
+  ConverseStreamState,
+  converseRequestFields,
+  converseResponseFields,
+  guardrailContent,
+} from "./converse.ts";
 import {
   invokeModelRequestFields,
   invokeModelResponseFields,
   invokeModelSpanName,
   InvokeModelStreamState,
   isEmbeddingModel,
+  keepResponseHeaders,
 } from "./invoke-model.ts";
 import {
   awsMetadataFields,
@@ -78,6 +84,7 @@ export const RUNTIME_HANDLERS = {
     spanName: invokeModelSpanName,
     spanType: (input) => (isEmbeddingModel(input.modelId) ? "embedding" : "generation"),
     requestFields: invokeModelRequestFields,
+    beforeSend: keepResponseHeaders,
     onResult(result, span, _t0, input) {
       endSpan(span, invokeModelResponseFields(input, result));
 
@@ -117,7 +124,7 @@ export const RUNTIME_HANDLERS = {
       provider: PROVIDER,
       input: omitUndefined({
         source: input.source,
-        content: input.content,
+        content: guardrailContent(input.content),
         guardrailIdentifier: input.guardrailIdentifier,
         guardrailVersion: input.guardrailVersion,
       }),

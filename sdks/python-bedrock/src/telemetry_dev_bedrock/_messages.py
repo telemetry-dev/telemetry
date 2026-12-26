@@ -134,6 +134,8 @@ def normalize_content_block(block: dict[str, Any]) -> list[dict[str, Any]]:
             return [{"type": "text", "content": guard_text["text"]}]
         if isinstance(guard_text, str):
             return [{"type": "text", "content": guard_text}]
+        if isinstance(guard.get("image"), dict):
+            return normalize_content_block({"image": guard["image"]})
 
     try:
         return [{"type": "text", "content": json_dumps(block, default=str)}]

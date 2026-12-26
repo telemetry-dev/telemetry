@@ -221,6 +221,7 @@ def test_converse_happy_path(memory: SimpleNamespace, monkeypatch: pytest.Monkey
                             "source": {"s3Location": {"uri": "s3://bucket/key"}},
                         }
                     },
+                    {"guardContent": {"image": {"format": "png", "source": {"bytes": b"123"}}}},
                 ],
             }
         ],
@@ -303,6 +304,7 @@ def test_converse_happy_path(memory: SimpleNamespace, monkeypatch: pytest.Monkey
                     "modality": "document",
                     "mime_type": "txt",
                 },
+                {"type": "blob", "modality": "image", "mime_type": "image/png"},
             ],
         }
     ]
@@ -915,6 +917,8 @@ def test_chunk_timing_includes_reasoning_and_tool_arguments_not_usage(
             {"delta": {"signature": "signature"}},
             {"delta": {"partial_json": '{"city":'}},
             {"delta": {"partial_json": ""}},
+            {"contentBlockDelta": {"delta": {"toolUse": {"input": '{"city":'}}}},
+            {"contentBlockDelta": {"delta": {"toolUse": {"input": ""}}}},
         ]
     ]
     client = _client("bedrock-runtime")
@@ -926,7 +930,7 @@ def test_chunk_timing_includes_reasoning_and_tool_arguments_not_usage(
         body=_body({"messages": [], "max_tokens": 10}),
     )
     assert list(response["body"]) == events
-    assert len(calls) == 2
+    assert len(calls) == 3
 
 
 def test_invoke_model_stream_bounds_content_but_keeps_terminal_metadata(
@@ -1806,8 +1810,19 @@ def test_invoke_model_body_capture_ignores_a_small_configured_cap(
         assert exported.endswith("...[truncated]")
 
 
+@pytest.mark.parametrize(
+    ("sampling", "top_k"),
+    [
+        ({"topP": 0.9, "topK": 20, "maxTokens": 500}, 20),
+        ({"topP": 0.9, "topK": 0, "maxTokens": 500}, 0),
+        ({"top_p": 0.9, "top_k": 20, "max_new_tokens": 500}, 20),
+    ],
+)
 def test_invoke_model_nova_sampling_fields(
-    memory: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+    memory: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    sampling: dict[str, Any],
+    top_k: int,
 ) -> None:
     client = _client("bedrock-runtime")
     raw = _body({"output": {"message": {}}})
@@ -1826,10 +1841,8 @@ def test_invoke_model_nova_sampling_fields(
                 "messages": [],
                 "inferenceConfig": {
                     "temperature": 0.4,
-                    "topP": 0.9,
-                    "topK": 20,
-                    "maxTokens": 500,
                     "stopSequences": ["stop"],
+                    **sampling,
                 },
             }
         ),
@@ -1839,7 +1852,7 @@ def test_invoke_model_nova_sampling_fields(
     span = memory.span_exporter.get_finished_spans()[0]
     assert span.attributes["gen_ai.request.temperature"] == 0.4
     assert span.attributes["gen_ai.request.top_p"] == 0.9
-    assert span.attributes["gen_ai.request.top_k"] == 20
+    assert span.attributes["gen_ai.request.top_k"] == top_k
     assert span.attributes["gen_ai.request.max_tokens"] == 500
     assert span.attributes["gen_ai.request.stop_sequences"] == ("stop",)
 
@@ -2007,7 +2020,13 @@ def test_embeddings_apply_guardrail_and_error(
     )
     embedding_response["body"].read()
     client.apply_guardrail(  # type: ignore[attr-defined]
-        guardrailIdentifier="gr-1", guardrailVersion="1", source="INPUT", content=[]
+        guardrailIdentifier="gr-1",
+        guardrailVersion="1",
+        source="INPUT",
+        content=[
+            {"text": {"text": "bad"}},
+            {"image": {"format": "png", "source": {"bytes": b"123"}}},
+        ],
     )
     with pytest.raises(ClientError):
         client.converse(modelId="m", messages=[])  # type: ignore[attr-defined]
@@ -2017,6 +2036,10 @@ def test_embeddings_apply_guardrail_and_error(
     assert embedding.attributes["gen_ai.output.type"] == "embedding"
     assert embedding.attributes["gen_ai.usage.input_tokens"] == 6
     assert guardrail.name == "apply_guardrail gr-1"
+    assert _json_attr(guardrail, "gen_ai.input.messages")["content"] == [
+        {"text": {"text": "bad"}},
+        {"type": "blob", "modality": "image", "mime_type": "image/png"},
+    ]
     assert guardrail.attributes["td.metadata.guardrail_action"] == "GUARDRAIL_INTERVENED"
     assert guardrail.attributes["gen_ai.response.id"] == "guardrail-1"
     assert guardrail.attributes["aws.http.status_code"] == 200
@@ -2026,6 +2049,24 @@ def test_embeddings_apply_guardrail_and_error(
     assert failed.attributes["gen_ai.response.id"] == "err-1"
     assert failed.attributes["aws.http.status_code"] == 429
     assert failed.attributes["aws.request.total_retry_delay_ms"] == 25
+
+
+def test_apply_guardrail_records_content_sent_as_a_tuple(
+    memory: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = _client("bedrock-runtime")
+    _stub_api_call(client, [{"action": "NONE"}], monkeypatch)
+    wrap_bedrock(client)
+
+    client.apply_guardrail(  # type: ignore[attr-defined]
+        guardrailIdentifier="gr-1",
+        guardrailVersion="1",
+        source="INPUT",
+        content=({"text": {"text": "ok"}},),
+    )
+
+    [span] = memory.span_exporter.get_finished_spans()
+    assert _json_attr(span, "gen_ai.input.messages")["content"] == [{"text": {"text": "ok"}}]
 
 
 def test_agent_stream_keeps_return_control_after_budget_exhaustion(
