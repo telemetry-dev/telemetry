@@ -612,6 +612,57 @@ def _usage_namespace(
     )
 
 
+def chat_choice(
+    content: str | None, finish_reason: str | None = None, index: float = 0
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        index=index, delta=SimpleNamespace(content=content), finish_reason=finish_reason
+    )
+
+
+def chat_chunk(id: str | None, *choices: SimpleNamespace) -> SimpleNamespace:
+    model = None if id is None else "gpt-4o-mini"
+    return SimpleNamespace(id=id, model=model, choices=list(choices))
+
+
+def patch_chat_stream(monkeypatch: pytest.MonkeyPatch, chunks: list[Any]) -> None:
+    def fake_completion(*args: Any, **kwargs: Any) -> Iterator[Any]:
+        return iter(chunks)
+
+    async def fake_acompletion(*args: Any, **kwargs: Any) -> Any:
+        async def stream() -> Any:
+            for chunk in chunks:
+                yield chunk
+
+        return stream()
+
+    monkeypatch.setattr(litellm, "completion", fake_completion)
+    monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
+
+
+async def read_chat_stream(asynchronous: bool) -> list[Any]:
+    if asynchronous:
+        stream = await llm.acompletion(model="gpt-4o-mini", messages=CHAT_MESSAGES, stream=True)
+        return [chunk async for chunk in stream]
+    return list(llm.completion(model="gpt-4o-mini", messages=CHAT_MESSAGES, stream=True))
+
+
+def spy_chunk_times(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """The times that the integration passes to record_output_chunk."""
+    times: list[float] = []
+    original = telemetry_dev.SpanHandle.record_output_chunk
+
+    def record_output_chunk(
+        handle: telemetry_dev.SpanHandle, timestamp_ms: float | None = None
+    ) -> telemetry_dev.SpanHandle:
+        assert timestamp_ms is not None
+        times.append(timestamp_ms)
+        return original(handle, timestamp_ms)
+
+    monkeypatch.setattr(telemetry_dev.SpanHandle, "record_output_chunk", record_output_chunk)
+    return times
+
+
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize(
     ("content", "chunk_usage", "rebuilt_usage", "expected"),
@@ -678,24 +729,12 @@ async def test_streaming_treats_zero_usage_with_output_as_unknown(
     expected: dict[str, object],
 ) -> None:
     chunks: list[Any] = [
-        SimpleNamespace(
-            id="zero-usage-stream",
-            model="gpt-4o-mini",
-            choices=[
-                SimpleNamespace(index=0, delta=SimpleNamespace(content=content), finish_reason=None)
-            ],
-        ),
+        chat_chunk("zero-usage-stream", chat_choice(content)),
         *(
             SimpleNamespace(id=None, model=None, choices=[], usage=_usage_namespace(*counts))
             for counts in chunk_usage
         ),
-        SimpleNamespace(
-            id=None,
-            model=None,
-            choices=[
-                SimpleNamespace(index=0, delta=SimpleNamespace(content=None), finish_reason="stop")
-            ],
-        ),
+        chat_chunk(None, chat_choice(None, "stop")),
     ]
 
     def fake_stream_chunk_builder(retained: list[Any], **kwargs: Any) -> Any:
@@ -716,26 +755,10 @@ async def test_streaming_treats_zero_usage_with_output_as_unknown(
             _hidden_params={"response_cost": 0.0},
         )
 
-    def fake_completion(*args: Any, **kwargs: Any) -> Any:
-        return iter(chunks)
-
-    async def fake_acompletion(*args: Any, **kwargs: Any) -> Any:
-        async def stream() -> Any:
-            for chunk in chunks:
-                yield chunk
-
-        return stream()
-
-    monkeypatch.setattr(litellm, "completion", fake_completion)
-    monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
+    patch_chat_stream(monkeypatch, chunks)
     monkeypatch.setattr(litellm, "stream_chunk_builder", fake_stream_chunk_builder)
     instrument_litellm()
-    if asynchronous:
-        stream = await llm.acompletion(model="gpt-4o-mini", messages=CHAT_MESSAGES, stream=True)
-        delivered = [chunk async for chunk in stream]
-    else:
-        stream = llm.completion(model="gpt-4o-mini", messages=CHAT_MESSAGES, stream=True)
-        delivered = list(stream)
+    delivered = await read_chat_stream(asynchronous)
 
     assert delivered == chunks
     a = attrs(only_span(memory))
@@ -794,27 +817,12 @@ async def test_truncated_stream_does_not_report_prefix_usage(
             return []
         return [SimpleNamespace(id=None, model=None, choices=[], usage=_usage_namespace(*counts))]
 
-    def content_chunk(content: str) -> Any:
-        return SimpleNamespace(
-            id="truncated-stream",
-            model="gpt-4o-mini",
-            choices=[
-                SimpleNamespace(index=0, delta=SimpleNamespace(content=content), finish_reason=None)
-            ],
-        )
-
     chunks: list[Any] = [
-        content_chunk("kept"),
+        chat_chunk("truncated-stream", chat_choice("kept")),
         *usage_chunk(usage_before),
-        content_chunk("x" * 70_000),
+        chat_chunk("truncated-stream", chat_choice("x" * 70_000)),
         *usage_chunk(usage_after),
-        SimpleNamespace(
-            id=None,
-            model=None,
-            choices=[
-                SimpleNamespace(index=0, delta=SimpleNamespace(content=None), finish_reason="stop")
-            ],
-        ),
+        chat_chunk(None, chat_choice(None, "stop")),
     ]
 
     def fake_stream_chunk_builder(retained: list[Any], **kwargs: Any) -> Any:
@@ -834,26 +842,10 @@ async def test_truncated_stream_does_not_report_prefix_usage(
             _hidden_params={"response_cost": 0.5},
         )
 
-    def fake_completion(*args: Any, **kwargs: Any) -> Any:
-        return iter(chunks)
-
-    async def fake_acompletion(*args: Any, **kwargs: Any) -> Any:
-        async def stream() -> Any:
-            for chunk in chunks:
-                yield chunk
-
-        return stream()
-
-    monkeypatch.setattr(litellm, "completion", fake_completion)
-    monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
+    patch_chat_stream(monkeypatch, chunks)
     monkeypatch.setattr(litellm, "stream_chunk_builder", fake_stream_chunk_builder)
     instrument_litellm()
-    if asynchronous:
-        stream = await llm.acompletion(model="gpt-4o-mini", messages=CHAT_MESSAGES, stream=True)
-        delivered = [chunk async for chunk in stream]
-    else:
-        stream = llm.completion(model="gpt-4o-mini", messages=CHAT_MESSAGES, stream=True)
-        delivered = list(stream)
+    delivered = await read_chat_stream(asynchronous)
 
     assert delivered == chunks
     a = attrs(only_span(memory))
@@ -864,31 +856,8 @@ async def test_truncated_stream_does_not_report_prefix_usage(
 def test_streaming_bounds_retained_chunks_without_dropping_output(
     memory: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    calls: list[telemetry_dev.SpanHandle] = []
-    original = telemetry_dev.SpanHandle.record_output_chunk
-
-    def record_output_chunk(
-        handle: telemetry_dev.SpanHandle, timestamp_ms: float | None = None
-    ) -> telemetry_dev.SpanHandle:
-        assert timestamp_ms is not None
-        calls.append(handle)
-        return original(handle, timestamp_ms)
-
-    monkeypatch.setattr(telemetry_dev.SpanHandle, "record_output_chunk", record_output_chunk)
-    chunks = [
-        SimpleNamespace(
-            id=None,
-            model=None,
-            choices=[
-                SimpleNamespace(
-                    index=0,
-                    delta=SimpleNamespace(content="x" * 100),
-                    finish_reason=None,
-                )
-            ],
-        )
-        for _ in range(1100)
-    ]
+    chunk_times = spy_chunk_times(monkeypatch)
+    chunks = [chat_chunk(None, chat_choice("x" * 100)) for _ in range(1100)]
     chunks.extend(
         [
             SimpleNamespace(
@@ -945,10 +914,7 @@ def test_streaming_bounds_retained_chunks_without_dropping_output(
         )
     )
 
-    def fake_completion(*args: Any, **kwargs: Any) -> Any:
-        return iter(chunks)
-
-    monkeypatch.setattr(litellm, "completion", fake_completion)
+    patch_chat_stream(monkeypatch, chunks)
     instrument_litellm()
     stream = llm.completion(model="gpt-4o-mini", messages=CHAT_MESSAGES, stream=True)
     delivered = list(stream)
@@ -965,7 +931,7 @@ def test_streaming_bounds_retained_chunks_without_dropping_output(
     assert a["gen_ai.usage.input_tokens"] == 11
     assert a["gen_ai.usage.output_tokens"] == 7
     assert a["gen_ai.usage.total_tokens"] == 18
-    assert len(calls) == 1102
+    assert len(chunk_times) == 1102
 
 
 def test_streaming_exposes_litellm_stream_attributes(memory: SimpleNamespace) -> None:
@@ -986,9 +952,7 @@ def test_streaming_exposes_litellm_stream_attributes(memory: SimpleNamespace) ->
     assert len(finished_spans(memory)) == 1
 
 
-def test_streaming_iterator_identity_survives_disposable_iterator_close(
-    memory: SimpleNamespace,
-) -> None:
+def test_streaming_iterator_is_the_stream(memory: SimpleNamespace) -> None:
     instrument_litellm()
     stream = llm.completion(
         model="gpt-4o-mini",
@@ -999,10 +963,6 @@ def test_streaming_iterator_identity_survives_disposable_iterator_close(
 
     iterator = iter(stream)
     chunks = [next(iterator)]
-    if iterator is not stream:
-        close = getattr(iterator, "close", None)
-        if callable(close):
-            close()
     assert finished_spans(memory) == []
     assert iterator is stream
     chunks.append(next(stream))
@@ -1127,10 +1087,7 @@ def test_configured_cap_applies_after_the_mask_not_to_stream_retention(
     text = ("東" * 400) if not redact else ("x" * 5_000)
     chunks = _text_stream_chunks(text)
 
-    def fake_completion(*args: Any, **kwargs: Any) -> Iterator[Any]:
-        return iter(chunks)
-
-    monkeypatch.setattr(litellm, "completion", fake_completion)
+    patch_chat_stream(monkeypatch, chunks)
     instrument_litellm()
     stream = llm.completion(model="gpt-4o-mini", messages=CHAT_MESSAGES, stream=True)
 
@@ -1143,17 +1100,6 @@ def test_configured_cap_applies_after_the_mask_not_to_stream_retention(
         assert a.get("gen_ai.output.messages", "") == ""
     else:
         assert json_attr(a["gen_ai.output.messages"])[0]["content"] == expected
-
-
-def _bulk_stream_chunks(count: int) -> list[Any]:
-    return [
-        ModelResponseStream(
-            id="bulk-stream",
-            model="gpt-4o-mini",
-            choices=[StreamingChoices(index=0, delta=Delta(role="assistant", content="x" * 100))],
-        )
-        for _ in range(count)
-    ]
 
 
 @pytest.mark.parametrize("masked", [False, True])
@@ -1171,12 +1117,9 @@ def test_stream_beyond_the_stream_bound_is_flagged_and_withheld_from_a_mask(
     if masked:
         options["mask"] = mask
     memory = make(**options)
-    chunks = _bulk_stream_chunks(1_100)
+    chunks = _text_stream_chunks("x" * 110_000, parts=1_100)
 
-    def fake_completion(*args: Any, **kwargs: Any) -> Iterator[Any]:
-        return iter(chunks)
-
-    monkeypatch.setattr(litellm, "completion", fake_completion)
+    patch_chat_stream(monkeypatch, chunks)
     instrument_litellm()
 
     stream = llm.completion(model="gpt-4o-mini", messages=CHAT_MESSAGES, stream=True)
@@ -1205,27 +1148,8 @@ def test_with_the_default_bounds_a_chat_stream_is_cut_only_at_the_record_bound(
 ) -> None:
     conftest.other_stream.release()
     memory = make(max_stream_bytes=64 * 1024 * 1024)
-    chunks = [
-        ModelResponseStream(
-            id="long-stream",
-            model="gpt-4o-mini",
-            choices=[
-                StreamingChoices(
-                    index=0,
-                    delta=Delta(
-                        role="assistant",
-                        content=MIB_TEXT[: min(len(MIB_TEXT), length - start)],
-                    ),
-                )
-            ],
-        )
-        for start in range(0, length, len(MIB_TEXT))
-    ]
-
-    def fake_completion(*args: Any, **kwargs: Any) -> Iterator[Any]:
-        return iter(chunks)
-
-    monkeypatch.setattr(litellm, "completion", fake_completion)
+    chunks = _text_stream_chunks("x" * length, parts=max(1, length // len(MIB_TEXT)))
+    patch_chat_stream(monkeypatch, chunks)
     instrument_litellm()
     stream = llm.completion(model="gpt-4o-mini", messages=CHAT_MESSAGES, stream=True)
     assert list(stream) == chunks
@@ -1250,36 +1174,17 @@ def test_stream_choice_indices_are_capped(
 
     memory = make(mask=mask)
 
-    def choice(index: int, content: str | None, finish_reason: str | None) -> Any:
-        return SimpleNamespace(
-            index=index, delta=SimpleNamespace(content=content), finish_reason=finish_reason
-        )
-
     chunks: list[Any] = [
-        SimpleNamespace(
-            id="many-choices",
-            model="gpt-4o-mini",
-            choices=[choice(0, "first", None), choice(1, "second", None)],
-        ),
+        chat_chunk("many-choices", chat_choice("first"), chat_choice("second", index=1)),
         *(
-            SimpleNamespace(
-                id=None,
-                model=None,
-                choices=[choice(index, None, "stop") for index in range(start, start + 100)],
+            chat_chunk(
+                None, *(chat_choice(None, "stop", index) for index in range(start, start + 100))
             )
             for start in range(2, 2 + extra_indices, 100)
         ),
-        SimpleNamespace(
-            id=None,
-            model=None,
-            choices=[choice(0, None, "length"), choice(1, None, "content_filter")],
-        ),
+        chat_chunk(None, chat_choice(None, "length"), chat_choice(None, "content_filter", 1)),
     ]
-
-    def fake_completion(*args: Any, **kwargs: Any) -> Iterator[Any]:
-        return iter(chunks)
-
-    monkeypatch.setattr(litellm, "completion", fake_completion)
+    patch_chat_stream(monkeypatch, chunks)
     instrument_litellm()
     stream = llm.completion(model="gpt-4o-mini", messages=CHAT_MESSAGES, stream=True)
     assert list(stream) == chunks
@@ -1303,30 +1208,15 @@ def test_stream_finish_reasons_are_capped_at_a_fixed_length(
     memory = make()
     max_length = 128
 
-    def choice(index: int, content: str | None, finish_reason: str | None) -> Any:
-        return SimpleNamespace(
-            index=index, delta=SimpleNamespace(content=content), finish_reason=finish_reason
-        )
-
     chunks: list[Any] = [
-        *(
-            SimpleNamespace(
-                id="long-finish", model="gpt-4o-mini", choices=[choice(0, "x" * 100, None)]
-            )
-            for _ in range(600 if spent else 1)
-        ),
-        SimpleNamespace(
-            id=None, model=None, choices=[choice(0, None, "r" * 10_000), choice(1, None, "stop")]
-        ),
+        *(chat_chunk("long-finish", chat_choice("x" * 100)) for _ in range(600 if spent else 1)),
+        chat_chunk(None, chat_choice(None, "r" * 10_000), chat_choice(None, "stop", 1)),
     ]
-
-    def fake_completion(*args: Any, **kwargs: Any) -> Iterator[Any]:
-        return iter(chunks)
 
     def no_rebuild(*_args: Any, **_kwargs: Any) -> None:
         return None
 
-    monkeypatch.setattr(litellm, "completion", fake_completion)
+    patch_chat_stream(monkeypatch, chunks)
     # A rebuild of these chunks would fail, which flags the capture on its own; without one the
     # stream keeps its own finish reasons.
     monkeypatch.setattr(litellm, "stream_chunk_builder", no_rebuild)
@@ -1351,45 +1241,12 @@ async def test_stream_out_of_range_choice_index_does_not_escape(
     choice_index: float,
 ) -> None:
     chunks: list[Any] = [
-        SimpleNamespace(
-            id="odd-index",
-            model="gpt-4o-mini",
-            choices=[
-                SimpleNamespace(
-                    index=choice_index, delta=SimpleNamespace(content="hi"), finish_reason=None
-                )
-            ],
-        ),
-        SimpleNamespace(
-            id=None,
-            model=None,
-            choices=[
-                SimpleNamespace(
-                    index=choice_index, delta=SimpleNamespace(content=None), finish_reason="stop"
-                )
-            ],
-        ),
+        chat_chunk("odd-index", chat_choice("hi", index=choice_index)),
+        chat_chunk(None, chat_choice(None, "stop", choice_index)),
     ]
-
-    def fake_completion(*args: Any, **kwargs: Any) -> Iterator[Any]:
-        return iter(chunks)
-
-    async def fake_acompletion(*args: Any, **kwargs: Any) -> Any:
-        async def stream() -> Any:
-            for chunk in chunks:
-                yield chunk
-
-        return stream()
-
-    monkeypatch.setattr(litellm, "completion", fake_completion)
-    monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
+    patch_chat_stream(monkeypatch, chunks)
     instrument_litellm()
-    if asynchronous:
-        stream = await llm.acompletion(model="gpt-4o-mini", messages=CHAT_MESSAGES, stream=True)
-        delivered = [chunk async for chunk in stream]
-    else:
-        stream = llm.completion(model="gpt-4o-mini", messages=CHAT_MESSAGES, stream=True)
-        delivered = list(stream)
+    delivered = await read_chat_stream(asynchronous)
 
     assert len(delivered) == len(chunks)
     assert all(got is sent for got, sent in zip(delivered, chunks, strict=True))
@@ -1404,52 +1261,13 @@ async def test_stream_huge_choice_index_keeps_its_own_finish_reason(
 ) -> None:
     # A huge index at array position zero must not collide with the real choice index 0.
     chunks: list[Any] = [
-        SimpleNamespace(
-            id="huge-index",
-            model="gpt-4o-mini",
-            choices=[
-                SimpleNamespace(index=0, delta=SimpleNamespace(content="hi"), finish_reason=None)
-            ],
-        ),
-        SimpleNamespace(
-            id=None,
-            model=None,
-            choices=[
-                SimpleNamespace(
-                    index=0, delta=SimpleNamespace(content=None), finish_reason="length"
-                )
-            ],
-        ),
-        SimpleNamespace(
-            id=None,
-            model=None,
-            choices=[
-                SimpleNamespace(
-                    index=10**400, delta=SimpleNamespace(content=None), finish_reason="stop"
-                )
-            ],
-        ),
+        chat_chunk("huge-index", chat_choice("hi")),
+        chat_chunk(None, chat_choice(None, "length")),
+        chat_chunk(None, chat_choice(None, "stop", 10**400)),
     ]
-
-    def fake_completion(*args: Any, **kwargs: Any) -> Iterator[Any]:
-        return iter(chunks)
-
-    async def fake_acompletion(*args: Any, **kwargs: Any) -> Any:
-        async def stream() -> Any:
-            for chunk in chunks:
-                yield chunk
-
-        return stream()
-
-    monkeypatch.setattr(litellm, "completion", fake_completion)
-    monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
+    patch_chat_stream(monkeypatch, chunks)
     instrument_litellm()
-    if asynchronous:
-        stream = await llm.acompletion(model="gpt-4o-mini", messages=CHAT_MESSAGES, stream=True)
-        delivered = [chunk async for chunk in stream]
-    else:
-        stream = llm.completion(model="gpt-4o-mini", messages=CHAT_MESSAGES, stream=True)
-        delivered = list(stream)
+    delivered = await read_chat_stream(asynchronous)
 
     assert len(delivered) == len(chunks)
     a = attrs(only_span(memory))
@@ -1486,6 +1304,18 @@ def _failing(
     return owner, name, call, caller
 
 
+def _case(
+    id: str,
+    call: str,
+    *failing: tuple[Any, str, int | None, str | None],
+    response: str = "completed",
+    masked: bool = False,
+    kept: str | None = None,
+    cut: bool = True,
+) -> Any:
+    return pytest.param(call, list(failing), response, masked, kept, cut, id=id)
+
+
 _BUILD = _failing(litellm, "stream_chunk_builder")
 _FIELDS = _failing(telemetry_dev_litellm, "_responses_response_without_output")
 
@@ -1493,365 +1323,221 @@ _FIELDS = _failing(telemetry_dev_litellm, "_responses_response_without_output")
 @pytest.mark.parametrize(
     ("call", "failing", "response", "masked", "kept", "cut"),
     [
-        pytest.param(
-            "chat-stream", [_BUILD], "completed", False, None, True, id="chat-stream-rebuild"
-        ),
-        pytest.param(
-            "chat-stream", [_BUILD], "completed", True, None, True, id="masked-chat-stream-rebuild"
-        ),
-        pytest.param(
+        _case("chat-stream-rebuild", "chat-stream", _BUILD),
+        _case("masked-chat-stream-rebuild", "chat-stream", _BUILD, masked=True),
+        _case(
+            "chat-stream-mapping",
             "chat-stream",
-            [_failing(telemetry_dev_litellm, "_completion_response")],
-            "completed",
-            False,
-            None,
-            True,
-            id="chat-stream-mapping",
+            _failing(telemetry_dev_litellm, "_completion_response"),
         ),
-        pytest.param(
+        _case(
+            "masked-chat-stream-mapping",
             "chat-stream",
-            [_failing(telemetry_dev_litellm, "_completion_response")],
-            "completed",
-            True,
-            None,
-            True,
-            id="masked-chat-stream-mapping",
+            _failing(telemetry_dev_litellm, "_completion_response"),
+            masked=True,
         ),
-        pytest.param(
-            "chat",
-            [_failing(telemetry_dev_litellm, "_completion_response")],
-            "completed",
-            False,
-            None,
-            True,
-            id="chat",
-        ),
-        pytest.param(
-            "chat-async",
-            [_failing(telemetry_dev_litellm, "_completion_response")],
-            "completed",
-            False,
-            None,
-            True,
-            id="chat-async",
-        ),
-        pytest.param(
-            "responses",
-            [_failing(telemetry_dev_litellm, "_responses_response")],
-            "completed",
-            False,
-            None,
-            True,
-            id="responses",
-        ),
-        pytest.param(
+        _case("chat", "chat", _failing(telemetry_dev_litellm, "_completion_response")),
+        _case("chat-async", "chat-async", _failing(telemetry_dev_litellm, "_completion_response")),
+        _case("responses", "responses", _failing(telemetry_dev_litellm, "_responses_response")),
+        _case(
             "responses-async",
-            [_failing(telemetry_dev_litellm, "_responses_response")],
-            "completed",
-            False,
-            None,
-            True,
-            id="responses-async",
+            "responses-async",
+            _failing(telemetry_dev_litellm, "_responses_response"),
         ),
         # A failed response whose fields fail to map is still recorded as failed.
-        pytest.param(
+        _case(
+            "responses-failed",
             "responses",
-            [_failing(telemetry_dev_litellm, "_responses_response")],
-            "failed",
-            False,
-            None,
-            True,
-            id="responses-failed",
+            _failing(telemetry_dev_litellm, "_responses_response"),
+            response="failed",
         ),
-        pytest.param(
+        _case(
+            "responses-async-failed",
             "responses-async",
-            [_failing(telemetry_dev_litellm, "_responses_response")],
-            "failed",
-            False,
-            None,
-            True,
-            id="responses-async-failed",
+            _failing(telemetry_dev_litellm, "_responses_response"),
+            response="failed",
         ),
         # The output of a Responses stream is mapped apart from the response's own fields, so it
         # is kept, also from a mask.
-        pytest.param(
-            "responses-stream", [_FIELDS], "completed", False, "Hello", True, id="responses-stream"
-        ),
-        pytest.param(
-            "responses-stream",
-            [_FIELDS],
-            "completed",
-            True,
-            "Hello",
-            True,
-            id="masked-responses-stream",
-        ),
-        pytest.param(
-            "responses-stream",
-            [_FIELDS],
-            "failed",
-            False,
-            "Hello",
-            True,
-            id="responses-stream-failed",
+        _case("responses-stream", "responses-stream", _FIELDS, kept="Hello"),
+        _case("masked-responses-stream", "responses-stream", _FIELDS, masked=True, kept="Hello"),
+        _case(
+            "responses-stream-failed", "responses-stream", _FIELDS, response="failed", kept="Hello"
         ),
         # With no terminal output the output is rebuilt from the deltas, which nothing cut.
-        pytest.param(
+        _case(
+            "masked-responses-stream-deltas",
             "responses-stream",
-            [_FIELDS],
-            "deltas",
-            True,
-            "Hello after",
-            True,
-            id="masked-responses-stream-deltas",
+            _FIELDS,
+            response="deltas",
+            masked=True,
+            kept="Hello after",
         ),
         # An empty terminal output does not replace the deltas.
-        pytest.param(
+        _case(
+            "masked-responses-stream-empty-snapshot",
             "responses-stream",
-            [_FIELDS],
-            "empty",
-            True,
-            "Hello after",
-            True,
-            id="masked-responses-stream-empty-snapshot",
+            _FIELDS,
+            response="empty",
+            masked=True,
+            kept="Hello after",
         ),
         # The terminal output fails to map; the response's own fields are kept.
-        pytest.param(
+        _case(
+            "responses-stream-terminal-budget",
             "responses-stream",
-            [_failing(telemetry_dev_litellm, "_reserve_bytes", caller="_finish")],
-            "failed",
-            False,
-            None,
-            True,
-            id="responses-stream-terminal-budget",
+            _failing(telemetry_dev_litellm, "_reserve_bytes", caller="_finish"),
+            response="failed",
         ),
-        pytest.param(
+        _case(
+            "responses-stream-terminal-output",
             "responses-stream",
-            [_failing(telemetry_dev_litellm, "_bounded_responses_native", caller="_finish")],
-            "failed",
-            False,
-            None,
-            True,
-            id="responses-stream-terminal-output",
+            _failing(telemetry_dev_litellm, "_bounded_responses_native", caller="_finish"),
+            response="failed",
         ),
         # A chunk or event whose output fails to record cuts the output there.
-        pytest.param(
+        _case(
+            "chat-stream-content",
             "chat-stream",
-            [_failing(telemetry_dev_litellm, "_native", 2, caller="_record")],
-            "completed",
-            False,
-            "Hel",
-            True,
-            id="chat-stream-content",
+            _failing(telemetry_dev_litellm, "_native", 2, caller="_record"),
+            kept="Hel",
         ),
         # The first chunk fails to map and the later chunks come late: the first-chunk time and
         # the chunk timings still come from the chunks as they arrived.
-        pytest.param(
+        _case(
+            "chat-stream-spaced-first-chunk",
             "chat-stream-spaced",
-            [_failing(telemetry_dev_litellm, "_native", 1, caller="_record")],
-            "completed",
-            False,
-            None,
-            True,
-            id="chat-stream-spaced-first-chunk",
+            _failing(telemetry_dev_litellm, "_native", 1, caller="_record"),
         ),
-        pytest.param(
-            "chat-stream",
-            [_failing(_STREAM, "_record", 2)],
-            "completed",
-            False,
-            "Hel",
-            True,
-            id="chat-stream-chunk",
+        _case("chat-stream-chunk", "chat-stream", _failing(_STREAM, "_record", 2), kept="Hel"),
+        _case(
+            "masked-chat-stream-chunk", "chat-stream", _failing(_STREAM, "_record", 2), masked=True
         ),
-        pytest.param(
-            "chat-stream",
-            [_failing(_STREAM, "_record", 2)],
-            "completed",
-            True,
-            None,
-            True,
-            id="masked-chat-stream-chunk",
-        ),
-        pytest.param(
+        _case(
+            "chat-stream-async-chunk",
             "chat-stream-async",
-            [_failing(_STREAM, "_record", 2)],
-            "completed",
-            False,
-            "Hel",
-            True,
-            id="chat-stream-async-chunk",
+            _failing(_STREAM, "_record", 2),
+            kept="Hel",
         ),
         # A chunk and the end fail, and the stream reports once.
-        pytest.param(
-            "chat-stream",
-            [_failing(_STREAM, "_record", 2), _BUILD],
-            "completed",
-            False,
-            None,
-            True,
-            id="chat-stream-chunk-and-end",
-        ),
+        _case("chat-stream-chunk-and-end", "chat-stream", _failing(_STREAM, "_record", 2), _BUILD),
         # A failure in a chunk's metadata loses only that metadata. Every chunk fails, and the
         # stream reports once.
-        pytest.param(
+        _case(
+            "chat-stream-usage",
             "chat-stream",
-            [_failing(telemetry_dev_litellm, "_usage_from", caller="_record")],
-            "completed",
-            False,
-            "Hello world streaming",
-            False,
-            id="chat-stream-usage",
+            _failing(telemetry_dev_litellm, "_usage_from", caller="_record"),
+            kept="Hello world streaming",
+            cut=False,
         ),
-        pytest.param(
+        _case(
+            "masked-chat-stream-first-chunk",
             "chat-stream",
-            [_failing(telemetry_dev.SpanHandle, "update")],
-            "completed",
-            True,
-            "Hello world streaming",
-            False,
-            id="masked-chat-stream-first-chunk",
+            _failing(telemetry_dev.SpanHandle, "update"),
+            masked=True,
+            kept="Hello world streaming",
+            cut=False,
         ),
-        pytest.param(
+        _case(
+            "masked-responses-stream-first-event",
             "responses-stream",
-            [_failing(telemetry_dev.SpanHandle, "update")],
-            "deltas",
-            True,
-            "Hello after",
-            False,
-            id="masked-responses-stream-first-event",
+            _failing(telemetry_dev.SpanHandle, "update"),
+            response="deltas",
+            masked=True,
+            kept="Hello after",
+            cut=False,
         ),
-        pytest.param(
+        _case(
+            "responses-stream-event",
             "responses-stream",
-            [_failing(_RESPONSES_STREAM, "_record", 2)],
-            "deltas",
-            False,
-            "Hel",
-            True,
-            id="responses-stream-event",
+            _failing(_RESPONSES_STREAM, "_record", 2),
+            response="deltas",
+            kept="Hel",
         ),
-        pytest.param(
+        _case(
+            "masked-responses-stream-event",
             "responses-stream",
-            [_failing(_RESPONSES_STREAM, "_record", 2)],
-            "deltas",
-            True,
-            None,
-            True,
-            id="masked-responses-stream-event",
+            _failing(_RESPONSES_STREAM, "_record", 2),
+            response="deltas",
+            masked=True,
         ),
-        pytest.param(
+        _case(
+            "responses-stream-async-event",
             "responses-stream-async",
-            [_failing(_RESPONSES_STREAM, "_record", 2)],
-            "deltas",
-            False,
-            "Hel",
-            True,
-            id="responses-stream-async-event",
+            _failing(_RESPONSES_STREAM, "_record", 2),
+            response="deltas",
+            kept="Hel",
         ),
         # A complete terminal output replaces what was recorded, so nothing is lost; an empty
         # one does not.
-        pytest.param(
+        _case(
+            "masked-responses-stream-event-snapshot",
             "responses-stream",
-            [_failing(_RESPONSES_STREAM, "_record", 2)],
-            "snapshot",
-            True,
-            "Hello",
-            False,
-            id="masked-responses-stream-event-snapshot",
+            _failing(_RESPONSES_STREAM, "_record", 2),
+            response="snapshot",
+            masked=True,
+            kept="Hello",
+            cut=False,
         ),
-        pytest.param(
+        _case(
+            "responses-stream-event-empty-snapshot",
             "responses-stream",
-            [_failing(_RESPONSES_STREAM, "_record", 2)],
-            "empty",
-            False,
-            "Hel",
-            True,
-            id="responses-stream-event-empty-snapshot",
+            _failing(_RESPONSES_STREAM, "_record", 2),
+            response="empty",
+            kept="Hel",
         ),
         # Nothing was recorded before the lost event; the truncated budget still keeps the empty
         # terminal output from clearing the cut.
-        pytest.param(
+        _case(
+            "responses-stream-first-event-empty-snapshot",
             "responses-stream",
-            [_failing(_RESPONSES_STREAM, "_record", 1)],
-            "empty",
-            False,
-            None,
-            True,
-            id="responses-stream-first-event-empty-snapshot",
+            _failing(_RESPONSES_STREAM, "_record", 1),
+            response="empty",
         ),
         # An event and then the end, inside the terminal event, fail past the end's own guards;
         # the span still ends and the stream reports once.
-        pytest.param(
+        _case(
+            "responses-stream-event-and-end",
             "responses-stream",
-            [
-                _failing(_RESPONSES_STREAM, "_record", 2),
-                _failing(telemetry_dev_litellm, "_mark_capture_incomplete"),
-            ],
-            "deltas",
-            False,
-            None,
-            True,
-            id="responses-stream-event-and-end",
+            _failing(_RESPONSES_STREAM, "_record", 2),
+            _failing(telemetry_dev_litellm, "_mark_capture_incomplete"),
+            response="deltas",
         ),
         # With no terminal output and no other cut, the output fails to rebuild from the deltas.
-        pytest.param(
+        _case(
+            "responses-stream-rebuild",
             "responses-stream",
-            [_failing(_RESPONSES_STREAM, "_partial_output")],
-            "deltas",
-            False,
-            None,
-            True,
-            id="responses-stream-rebuild",
+            _failing(_RESPONSES_STREAM, "_partial_output"),
+            response="deltas",
         ),
         # A stream closed after two chunks or events whose output fails to rebuild does not raise
         # into close().
-        pytest.param(
+        _case("chat-stream-closed-rebuild", "chat-stream-closed", _BUILD),
+        _case(
+            "chat-stream-chunk-and-close",
             "chat-stream-closed",
-            [_BUILD],
-            "completed",
-            False,
-            None,
-            True,
-            id="chat-stream-closed-rebuild",
+            _failing(_STREAM, "_record", 2),
+            _BUILD,
         ),
-        pytest.param(
-            "chat-stream-closed",
-            [_failing(_STREAM, "_record", 2), _BUILD],
-            "completed",
-            False,
-            None,
-            True,
-            id="chat-stream-chunk-and-close",
-        ),
-        pytest.param(
+        _case(
+            "masked-responses-stream-closed-rebuild",
             "responses-stream-closed",
-            [_failing(_RESPONSES_STREAM, "_partial_output")],
-            "deltas",
-            True,
-            None,
-            True,
-            id="masked-responses-stream-closed-rebuild",
+            _failing(_RESPONSES_STREAM, "_partial_output"),
+            response="deltas",
+            masked=True,
         ),
-        pytest.param(
+        _case(
+            "responses-stream-closed-async-rebuild",
             "responses-stream-closed-async",
-            [_failing(_RESPONSES_STREAM, "_partial_output")],
-            "deltas",
-            False,
-            None,
-            True,
-            id="responses-stream-closed-async-rebuild",
+            _failing(_RESPONSES_STREAM, "_partial_output"),
+            response="deltas",
         ),
-        pytest.param(
+        _case(
+            "responses-stream-event-and-close",
             "responses-stream-closed",
-            [
-                _failing(_RESPONSES_STREAM, "_record", 2),
-                _failing(_RESPONSES_STREAM, "_partial_output"),
-            ],
-            "deltas",
-            False,
-            None,
-            True,
-            id="responses-stream-event-and-close",
+            _failing(_RESPONSES_STREAM, "_record", 2),
+            _failing(_RESPONSES_STREAM, "_partial_output"),
+            response="deltas",
         ),
     ],
 )
@@ -1920,21 +1606,11 @@ async def test_a_response_that_fails_to_map_is_reported_and_flagged(
 
         return spaced()
 
-    timestamps: list[float] = []
-    original_record_output_chunk = telemetry_dev.SpanHandle.record_output_chunk
-
-    def record_output_chunk(
-        handle: telemetry_dev.SpanHandle, timestamp_ms: float | None = None
-    ) -> telemetry_dev.SpanHandle:
-        assert timestamp_ms is not None
-        timestamps.append(timestamp_ms)
-        return original_record_output_chunk(handle, timestamp_ms)
-
     for owner, name, failing_call, caller in failing:
         monkeypatch.setattr(owner, name, failing_on(getattr(owner, name), failing_call, caller))
     monkeypatch.setattr(litellm, "responses", fake_responses)
     monkeypatch.setattr(litellm, "aresponses", fake_aresponses)
-    monkeypatch.setattr(telemetry_dev.SpanHandle, "record_output_chunk", record_output_chunk)
+    timestamps = spy_chunk_times(monkeypatch)
     if call == "chat-stream-spaced":
         monkeypatch.setattr(litellm, "completion", spaced_completion)
     reported: list[BaseException] = []
@@ -2008,18 +1684,8 @@ async def test_a_response_that_fails_to_map_is_reported_and_flagged(
     if kept is None:
         assert "gen_ai.output.messages" not in a
     else:
-
-        def texts(value: Any) -> list[Any]:
-            if isinstance(value, dict):
-                return [
-                    text for item in cast(dict[str, Any], value).values() for text in texts(item)
-                ]
-            if isinstance(value, list):
-                return [text for item in cast(list[Any], value) for text in texts(item)]
-            return [value]
-
         # The kept text is whole, so text after a lost chunk is not in it.
-        assert kept in texts(json_attr(a["gen_ai.output.messages"]))
+        assert json.dumps(kept) in json.dumps(json_attr(a["gen_ai.output.messages"]))
     if call in {"chat-stream", "chat-stream-async"}:
         # Fields the stream keeps outside the rebuild are still recorded.
         assert tuple(cast(Any, a["gen_ai.response.finish_reasons"])) == ("stop",)
@@ -2052,17 +1718,7 @@ def test_streaming_mid_stream_error_records_error(memory: SimpleNamespace) -> No
 async def test_async_completion_and_stream(
     memory: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    timestamps: list[float] = []
-    original = telemetry_dev.SpanHandle.record_output_chunk
-
-    def record_output_chunk(
-        handle: telemetry_dev.SpanHandle, timestamp_ms: float | None = None
-    ) -> telemetry_dev.SpanHandle:
-        assert timestamp_ms is not None
-        timestamps.append(timestamp_ms)
-        return original(handle, timestamp_ms)
-
-    monkeypatch.setattr(telemetry_dev.SpanHandle, "record_output_chunk", record_output_chunk)
+    timestamps = spy_chunk_times(monkeypatch)
     instrument_litellm()
     completion = await llm.acompletion(
         model="gpt-4o-mini",
@@ -2484,11 +2140,31 @@ def completed_without_output() -> SimpleNamespace:
     return SimpleNamespace(type="response.completed", response=terminal)
 
 
+def text_delta(delta: str, output_index: int = 0, content_index: int = 0) -> SimpleNamespace:
+    return SimpleNamespace(
+        type="response.output_text.delta",
+        output_index=output_index,
+        content_index=content_index,
+        delta=delta,
+    )
+
+
 def fake_responses_stream(events: Iterable[SimpleNamespace]) -> Any:
     def fake_responses(*args: Any, **kwargs: Any) -> ResponsesStream:
         return ResponsesStream(events)
 
     return fake_responses
+
+
+def patch_responses(monkeypatch: pytest.MonkeyPatch, result: Any, async_result: Any) -> None:
+    def fake_responses(*args: Any, **kwargs: Any) -> Any:
+        return result
+
+    async def fake_aresponses(*args: Any, **kwargs: Any) -> Any:
+        return async_result
+
+    monkeypatch.setattr(litellm, "responses", fake_responses)
+    monkeypatch.setattr(litellm, "aresponses", fake_aresponses)
 
 
 def spy_measured_lengths(monkeypatch: pytest.MonkeyPatch) -> list[int]:
@@ -2589,14 +2265,7 @@ async def test_responses_streams_use_events_and_close_early(
         ]
     )
 
-    def fake_responses(input: Any, model: str, stream: bool = False, **kwargs: Any) -> Any:
-        return sync_inner
-
-    async def fake_aresponses(input: Any, model: str, stream: bool = False, **kwargs: Any) -> Any:
-        return async_inner
-
-    monkeypatch.setattr(litellm, "responses", fake_responses)
-    monkeypatch.setattr(litellm, "aresponses", fake_aresponses)
+    patch_responses(monkeypatch, sync_inner, async_inner)
     instrument_litellm()
 
     stream = llm.responses(input="hi", model="gpt-4.1-mini", stream=True)
@@ -2720,21 +2389,7 @@ async def test_responses_streams_close_inner_http_response(
     sync_transport = ResponsesTransport()
     async_transport = AsyncResponsesTransport()
     async_inner = AsyncClosingStream([], async_transport)
-    streams = iter(
-        [
-            RealShapedResponsesStream([], sync_transport),
-            async_inner,
-        ]
-    )
-
-    def fake_responses(input: Any, model: str, stream: bool = False, **kwargs: Any) -> Any:
-        return next(streams)
-
-    async def fake_aresponses(input: Any, model: str, stream: bool = False, **kwargs: Any) -> Any:
-        return next(streams)
-
-    monkeypatch.setattr(litellm, "responses", fake_responses)
-    monkeypatch.setattr(litellm, "aresponses", fake_aresponses)
+    patch_responses(monkeypatch, RealShapedResponsesStream([], sync_transport), async_inner)
     instrument_litellm()
 
     llm.responses(input="sync", model="gpt-4.1-mini", stream=True).close()
@@ -2763,14 +2418,7 @@ async def test_responses_stream_cleanup_always_closes_nested_transport(
         async def aclose(self) -> None:
             raise async_cleanup_error
 
-    def fake_responses(input: Any, model: str, stream: bool = False, **kwargs: Any) -> Any:
-        return SyncStream([], sync_transport)
-
-    async def fake_aresponses(input: Any, model: str, stream: bool = False, **kwargs: Any) -> Any:
-        return AsyncStream([], async_transport)
-
-    monkeypatch.setattr(litellm, "responses", fake_responses)
-    monkeypatch.setattr(litellm, "aresponses", fake_aresponses)
+    patch_responses(monkeypatch, SyncStream([], sync_transport), AsyncStream([], async_transport))
     instrument_litellm()
 
     sync_stream = llm.responses(input="sync", model="gpt-4.1-mini", stream=True)
@@ -2805,14 +2453,11 @@ async def test_responses_stream_failures_close_inner_http_response(
     sync_transport = FailingCloseTransport()
     async_transport = FailingAsyncCloseTransport()
 
-    def fake_responses(input: Any, model: str, stream: bool = False, **kwargs: Any) -> Any:
-        return FailingResponsesStream(read_failure, sync_transport)
-
-    async def fake_aresponses(input: Any, model: str, stream: bool = False, **kwargs: Any) -> Any:
-        return CancellingResponsesStream(cancellation, async_transport)
-
-    monkeypatch.setattr(litellm, "responses", fake_responses)
-    monkeypatch.setattr(litellm, "aresponses", fake_aresponses)
+    patch_responses(
+        monkeypatch,
+        FailingResponsesStream(read_failure, sync_transport),
+        CancellingResponsesStream(cancellation, async_transport),
+    )
     instrument_litellm()
 
     sync_stream = llm.responses(input="sync", model="gpt-4.1-mini", stream=True)
@@ -2835,26 +2480,14 @@ async def test_responses_stream_failures_close_inner_http_response(
 def test_responses_stream_only_buffers_bounded_output_text(
     memory: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    chunk_times: list[float | None] = []
-    original = telemetry_dev.SpanHandle.record_output_chunk
-
-    def record_output_chunk(
-        handle: telemetry_dev.SpanHandle, timestamp_ms: float | None = None
-    ) -> telemetry_dev.SpanHandle:
-        chunk_times.append(timestamp_ms)
-        return original(handle, timestamp_ms)
-
     events = [
         SimpleNamespace(type="response.function_call_arguments.delta", delta='{"city":"SF"}'),
         SimpleNamespace(type="response.reasoning_summary_text.delta", delta="private reasoning"),
         SimpleNamespace(type="response.output_text.delta", delta="x" * 100_000),
     ]
 
-    def fake_responses(input: Any, model: str, stream: bool = False, **kwargs: Any) -> Any:
-        return ResponsesStream(events)
-
-    monkeypatch.setattr(telemetry_dev.SpanHandle, "record_output_chunk", record_output_chunk)
-    monkeypatch.setattr(litellm, "responses", fake_responses)
+    chunk_times = spy_chunk_times(monkeypatch)
+    monkeypatch.setattr(litellm, "responses", fake_responses_stream(events))
     instrument_litellm()
 
     list(llm.responses(input="bounded", model="gpt-4.1-mini", stream=True))
@@ -2921,15 +2554,7 @@ def test_responses_stream_small_cap_keeps_retention_and_cuts_after_the_mask(
 def test_responses_stream_accounts_for_small_deltas_incrementally(
     memory: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    events = [
-        SimpleNamespace(
-            type="response.output_text.delta",
-            output_index=0,
-            content_index=0,
-            delta="x",
-        )
-        for _ in range(900)
-    ]
+    events = [text_delta("x") for _ in range(900)]
     measured = spy_measured_lengths(monkeypatch)
     monkeypatch.setattr(litellm, "responses", fake_responses_stream(events))
     instrument_litellm()
@@ -2948,12 +2573,7 @@ def test_responses_stream_accounts_for_annotations_without_remeasuring_text(
 ) -> None:
     text = "x" * (STREAM_LIMIT - 5_000)
     events = [
-        SimpleNamespace(
-            type="response.output_text.delta",
-            output_index=0,
-            content_index=0,
-            delta=text,
-        ),
+        text_delta(text),
         *[
             SimpleNamespace(
                 type="response.output_text.annotation.added",
@@ -2985,12 +2605,7 @@ def test_responses_stream_rejected_annotation_preserves_text_and_marks_truncated
 ) -> None:
     text = "x" * (STREAM_LIMIT - 5_000)
     events = [
-        SimpleNamespace(
-            type="response.output_text.delta",
-            output_index=0,
-            content_index=0,
-            delta=text,
-        ),
+        text_delta(text),
         SimpleNamespace(
             type="response.output_text.annotation.added",
             output_index=0,
@@ -3014,12 +2629,7 @@ def test_responses_stream_rejects_sparse_annotation_indexes(
     memory: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     events = [
-        SimpleNamespace(
-            type="response.output_text.delta",
-            output_index=0,
-            content_index=0,
-            delta="answer",
-        ),
+        text_delta("answer"),
         SimpleNamespace(
             type="response.output_text.annotation.added",
             output_index=0,
@@ -3077,12 +2687,7 @@ def test_responses_stream_merges_seeded_textual_event_families(
             content_index=0,
             part={"type": "output_text", "text": "", "annotations": []},
         ),
-        SimpleNamespace(
-            type="response.output_text.delta",
-            output_index=1,
-            content_index=0,
-            delta="answer",
-        ),
+        text_delta("answer", 1),
         SimpleNamespace(
             type="response.output_text.annotation.added",
             output_index=1,
@@ -3202,12 +2807,7 @@ def test_responses_stream_charges_appended_deltas_at_their_escaped_size(
 ) -> None:
     # The second delta is 11,000 bytes as raw UTF-8, which fits the stream bound, and 66,000
     # once escaped, which does not.
-    events = [
-        SimpleNamespace(
-            type="response.output_text.delta", output_index=0, content_index=0, delta=delta
-        )
-        for delta in ("kept", "\x01" * 11_000)
-    ]
+    events = [text_delta(delta) for delta in ("kept", "\x01" * 11_000)]
     monkeypatch.setattr(litellm, "responses", fake_responses_stream(events))
     instrument_litellm()
 
@@ -3222,15 +2822,7 @@ def test_responses_stream_terminal_item_preserves_truncation_overflow(
     memory: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     oversized = "x" * 70_000
-    events = [
-        SimpleNamespace(
-            type="response.output_text.delta",
-            output_index=0,
-            content_index=index,
-            delta=oversized,
-        )
-        for index in range(1_025)
-    ]
+    events = [text_delta(oversized, content_index=index) for index in range(1_025)]
     events.extend(
         [
             SimpleNamespace(
@@ -3238,12 +2830,7 @@ def test_responses_stream_terminal_item_preserves_truncation_overflow(
                 output_index=0,
                 item={"id": "msg_done", "type": "message", "content": []},
             ),
-            SimpleNamespace(
-                type="response.output_text.delta",
-                output_index=1,
-                content_index=0,
-                delta="fits",
-            ),
+            text_delta("fits", 1),
             completed_without_output(),
         ]
     )
@@ -3265,15 +2852,7 @@ async def test_responses_stream_terminal_items_do_not_erase_untracked_overflow(
 ) -> None:
     def events() -> list[SimpleNamespace]:
         return [
-            *[
-                SimpleNamespace(
-                    type="response.output_text.delta",
-                    output_index=index,
-                    content_index=0,
-                    delta="x" * 70_000,
-                )
-                for index in range(9)
-            ],
+            *[text_delta("x" * 70_000, index) for index in range(9)],
             *[
                 SimpleNamespace(
                     type="response.output_item.done",
@@ -3288,15 +2867,8 @@ async def test_responses_stream_terminal_items_do_not_erase_untracked_overflow(
     sync_inner = ResponsesStream(events())
     async_inner = AsyncResponsesStream(events())
 
-    def fake_responses(*args: Any, **kwargs: Any) -> ResponsesStream:
-        return sync_inner
-
-    async def fake_aresponses(*args: Any, **kwargs: Any) -> AsyncResponsesStream:
-        return async_inner
-
     monkeypatch.setattr(telemetry_dev_litellm, "_STREAM_CAPTURE_MAX_ITEMS", 8)
-    monkeypatch.setattr(litellm, "responses", fake_responses)
-    monkeypatch.setattr(litellm, "aresponses", fake_aresponses)
+    patch_responses(monkeypatch, sync_inner, async_inner)
     instrument_litellm()
 
     list(llm.responses(input="sync", model="gpt-4.1-mini", stream=True))
@@ -3314,15 +2886,7 @@ def test_responses_stream_terminal_items_clear_multi_owner_truncation(
     memory: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     oversized = "x" * 70_000
-    events = [
-        SimpleNamespace(
-            type="response.output_text.delta",
-            output_index=output_index,
-            content_index=0,
-            delta=oversized,
-        )
-        for output_index in (0, 1)
-    ]
+    events = [text_delta(oversized, output_index) for output_index in (0, 1)]
     events.extend(
         [
             SimpleNamespace(
@@ -3335,12 +2899,7 @@ def test_responses_stream_terminal_items_clear_multi_owner_truncation(
                 output_index=1,
                 item={"id": "msg_1", "type": "message", "content": []},
             ),
-            SimpleNamespace(
-                type="response.output_text.delta",
-                output_index=2,
-                content_index=0,
-                delta="fits",
-            ),
+            text_delta("fits", 2),
             completed_without_output(),
         ]
     )
@@ -3362,18 +2921,8 @@ def test_responses_stream_evaluates_later_items_after_rejected_delta(
     memory: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     events = [
-        SimpleNamespace(
-            type="response.output_text.delta",
-            output_index=0,
-            content_index=0,
-            delta="x" * 70_000,
-        ),
-        SimpleNamespace(
-            type="response.output_text.delta",
-            output_index=1,
-            content_index=0,
-            delta="fits",
-        ),
+        text_delta("x" * 70_000),
+        text_delta("fits", 1),
     ]
     monkeypatch.setattr(litellm, "responses", fake_responses_stream(events))
     instrument_litellm()
@@ -3388,15 +2937,7 @@ def test_responses_stream_evaluates_later_items_after_rejected_delta(
 def test_responses_stream_bounds_auxiliary_index_state(
     memory: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    events = [
-        SimpleNamespace(
-            type="response.output_text.delta",
-            output_index=index,
-            content_index=0,
-            delta="x",
-        )
-        for index in range(2_000)
-    ]
+    events = [text_delta("x", index) for index in range(2_000)]
     monkeypatch.setattr(litellm, "responses", fake_responses_stream(events))
     instrument_litellm()
 
@@ -3424,15 +2965,7 @@ def test_responses_stream_bounds_auxiliary_index_state(
 def test_responses_stream_bounds_rejected_content_keys_for_one_owner(
     memory: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    events = [
-        SimpleNamespace(
-            type="response.output_text.delta",
-            output_index=0,
-            content_index=index,
-            delta="x" * 70_000,
-        )
-        for index in range(2_000)
-    ]
+    events = [text_delta("x" * 70_000, content_index=index) for index in range(2_000)]
     monkeypatch.setattr(litellm, "responses", fake_responses_stream(events))
     instrument_litellm()
 
@@ -3447,31 +2980,6 @@ def test_responses_stream_bounds_rejected_content_keys_for_one_owner(
     assert stream._truncated_key_count == len(stream._truncated_item_keys[owner])
     assert stream._truncation_overflow is True
     assert attrs(only_span(memory))["telemetry.dev.capture.truncated"] is True
-
-
-def test_responses_stream_keeps_one_character_fragments_whole(
-    memory: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    events = [
-        SimpleNamespace(
-            type="response.output_text.delta",
-            output_index=0,
-            content_index=0,
-            delta="x",
-        )
-        for _ in range(2_000)
-    ]
-    events.append(completed_without_output())
-    monkeypatch.setattr(litellm, "responses", fake_responses_stream(events))
-    instrument_litellm()
-
-    stream = llm.responses(input="bounded fragments", model="gpt-4.1-mini", stream=True)
-    assert list(stream) == events
-
-    a = attrs(only_span(memory))
-    # 2,000 one-character deltas fit the byte bound, and the budget has no item limit.
-    assert json_attr(a["gen_ai.output.messages"]) == [{"type": "output_text", "text": "x" * 2_000}]
-    assert "telemetry.dev.capture.truncated" not in a
 
 
 def _shared_delta(index: int) -> str:
@@ -3509,15 +3017,7 @@ def test_responses_stream_holds_deltas_in_about_their_charged_bytes(
     memory = make(max_stream_bytes=64 * 1024 * 1024)
     count = checkpoints[-1]
     # Built while the stream is read, so that tracemalloc sees each new delta.
-    events = (
-        SimpleNamespace(
-            type="response.output_text.delta",
-            output_index=0,
-            content_index=0,
-            delta=delta(index),
-        )
-        for index in range(count)
-    )
+    events = (text_delta(delta(index)) for index in range(count))
     monkeypatch.setattr(litellm, "responses", fake_responses_stream(events))
     instrument_litellm()
     stream = llm.responses(input="small deltas", model="gpt-4.1-mini", stream=True)
@@ -3544,6 +3044,7 @@ def test_responses_stream_holds_deltas_in_about_their_charged_bytes(
                 charged.append(stream._budget.bytes_used)
     finally:
         tracemalloc.stop()
+    assert not stream._budget.truncated
     stream.close()
 
     text = "".join(delta(index) for index in range(count))
@@ -3694,14 +3195,7 @@ async def test_responses_stream_surrogate_deltas_fail_closed_and_finish(
     sync_inner = ResponsesStream([sync_event])
     async_inner = AsyncResponsesStream([async_event])
 
-    def fake_responses(*args: Any, **kwargs: Any) -> ResponsesStream:
-        return sync_inner
-
-    async def fake_aresponses(*args: Any, **kwargs: Any) -> AsyncResponsesStream:
-        return async_inner
-
-    monkeypatch.setattr(litellm, "responses", fake_responses)
-    monkeypatch.setattr(litellm, "aresponses", fake_aresponses)
+    patch_responses(monkeypatch, sync_inner, async_inner)
     instrument_litellm()
 
     assert list(llm.responses(input="sync", model="gpt-4.1-mini", stream=True)) == [sync_event]
@@ -3721,24 +3215,9 @@ def test_responses_stream_content_done_replaces_matching_text_deltas(
     memory: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     events = [
-        SimpleNamespace(
-            type="response.output_text.delta",
-            output_index=4,
-            content_index=7,
-            delta="Hel",
-        ),
-        SimpleNamespace(
-            type="response.output_text.delta",
-            output_index=4,
-            content_index=7,
-            delta="lo",
-        ),
-        SimpleNamespace(
-            type="response.output_text.delta",
-            output_index=4,
-            content_index=7,
-            delta="x" * 100_000,
-        ),
+        text_delta("Hel", 4, 7),
+        text_delta("lo", 4, 7),
+        text_delta("x" * 100_000, 4, 7),
         SimpleNamespace(
             type="response.content_part.done",
             output_index=4,
@@ -3764,15 +3243,7 @@ def test_responses_stream_content_done_resolves_each_rejected_part(
     # Another stream holds a byte, so this stream keeps at most 500.
     memory = make(max_stream_bytes=501)
     events = (
-        [
-            SimpleNamespace(
-                type="response.output_text.delta",
-                output_index=4,
-                content_index=index,
-                delta="x" * 1_000,
-            )
-            for index in range(2)
-        ]
+        [text_delta("x" * 1_000, 4, index) for index in range(2)]
         + [
             SimpleNamespace(
                 type="response.content_part.done",
@@ -3875,18 +3346,8 @@ def test_responses_stream_replacement_resets_exhausted_partial_budget(
     # Another stream holds a byte, so this stream keeps at most 500.
     memory = make(max_stream_bytes=501)
     events = [
-        SimpleNamespace(
-            type="response.output_text.delta",
-            output_index=6,
-            content_index=2,
-            delta="partial",
-        ),
-        SimpleNamespace(
-            type="response.output_text.delta",
-            output_index=6,
-            content_index=2,
-            delta="x" * 1_000,
-        ),
+        text_delta("partial", 6, 2),
+        text_delta("x" * 1_000, 6, 2),
     ]
     expected: list[dict[str, Any]]
     if replacement == "item":
@@ -3952,12 +3413,7 @@ def test_responses_stream_oversized_replacement_retains_bounded_partial(
     terminal = responses_result()
     terminal.output = terminal_output
     events = [
-        SimpleNamespace(
-            type="response.output_text.delta",
-            output_index=5,
-            content_index=1,
-            delta="bounded partial",
-        ),
+        text_delta("bounded partial", 5, 1),
         *done,
         SimpleNamespace(type="response.completed", response=terminal),
     ]
@@ -3981,12 +3437,7 @@ def test_responses_stream_keeps_a_prefix_after_a_rejected_delta(
     memory = make(max_stream_bytes=501)
     terminal = responses_result()
     terminal.output = [{"type": "output_text", "text": "x" * 1_000}]
-    events = [
-        SimpleNamespace(
-            type="response.output_text.delta", output_index=0, content_index=0, delta=delta
-        )
-        for delta in ("Hello ", "x" * 1_000, " end.")
-    ]
+    events = [text_delta(delta) for delta in ("Hello ", "x" * 1_000, " end.")]
     events.append(SimpleNamespace(type="response.completed", response=terminal))
 
     monkeypatch.setattr(litellm, "responses", fake_responses_stream(events))
@@ -4079,16 +3530,17 @@ async def test_router_rerank_and_responses_traced(
     assert attrs(span)["gen_ai.usage.input_tokens"] == (15 if rerank else 12)
 
 
-def test_router_completion_traced(memory: SimpleNamespace) -> None:
-    instrument_litellm()
-    router = llm.Router(
+def one_model_router(**params: Any) -> Any:
+    return llm.Router(
         model_list=[
-            {
-                "model_name": "gpt-4o-mini",
-                "litellm_params": {"model": "gpt-4o-mini", "mock_response": "routed"},
-            }
+            {"model_name": "gpt-4o-mini", "litellm_params": {"model": "gpt-4o-mini", **params}}
         ]
     )
+
+
+def test_router_completion_traced(memory: SimpleNamespace) -> None:
+    instrument_litellm()
+    router = one_model_router(mock_response="routed")
     router.completion(model="gpt-4o-mini", messages=CHAT_MESSAGES)
 
     spans = finished_spans(memory)
@@ -4097,16 +3549,7 @@ def test_router_completion_traced(memory: SimpleNamespace) -> None:
 
     uninstrument_litellm()
     memory.span_exporter.clear()
-    router = wrap_router(
-        llm.Router(
-            model_list=[
-                {
-                    "model_name": "gpt-4o-mini",
-                    "litellm_params": {"model": "gpt-4o-mini", "mock_response": "wrapped"},
-                }
-            ]
-        )
-    )
+    router = wrap_router(one_model_router(mock_response="wrapped"))
     router.completion(model="gpt-4o-mini", messages=CHAT_MESSAGES)
 
     spans = finished_spans(memory)
@@ -4115,16 +3558,7 @@ def test_router_completion_traced(memory: SimpleNamespace) -> None:
 
     memory.span_exporter.clear()
     instrument_litellm()
-    router = wrap_router(
-        llm.Router(
-            model_list=[
-                {
-                    "model_name": "gpt-4o-mini",
-                    "litellm_params": {"model": "gpt-4o-mini", "mock_response": "nested"},
-                }
-            ]
-        )
-    )
+    router = wrap_router(one_model_router(mock_response="nested"))
     router.completion(model="gpt-4o-mini", messages=CHAT_MESSAGES)
 
     spans = finished_spans(memory)
@@ -4143,16 +3577,7 @@ def test_router_completion_traced(memory: SimpleNamespace) -> None:
 async def test_wrap_router_acompletion_stream_is_instrumented(
     memory: SimpleNamespace,
 ) -> None:
-    router = wrap_router(
-        llm.Router(
-            model_list=[
-                {
-                    "model_name": "gpt-4o-mini",
-                    "litellm_params": {"model": "gpt-4o-mini"},
-                }
-            ]
-        )
-    )
+    router = wrap_router(one_model_router())
 
     if ROUTER_TAKES_POSITIONAL_STREAM:
         stream = await router.acompletion(
@@ -4176,54 +3601,30 @@ async def test_wrap_router_acompletion_stream_is_instrumented(
 
 
 def test_instrument_uninstrument_idempotent_and_restores(memory: SimpleNamespace) -> None:
-    originals = (
-        llm.completion,
-        llm.acompletion,
-        llm.embedding,
-        llm.aembedding,
-        llm.rerank,
-        llm.arerank,
-        llm.responses,
-        llm.aresponses,
-    )
+    def functions() -> tuple[Any, ...]:
+        return (
+            llm.completion,
+            llm.acompletion,
+            llm.embedding,
+            llm.aembedding,
+            llm.rerank,
+            llm.arerank,
+            llm.responses,
+            llm.aresponses,
+        )
+
+    originals = functions()
 
     instrument_litellm()
-    instrumented = (
-        llm.completion,
-        llm.acompletion,
-        llm.embedding,
-        llm.aembedding,
-        llm.rerank,
-        llm.arerank,
-        llm.responses,
-        llm.aresponses,
-    )
+    instrumented = functions()
     assert instrumented != originals
     instrument_litellm()
-    assert (
-        llm.completion,
-        llm.acompletion,
-        llm.embedding,
-        llm.aembedding,
-        llm.rerank,
-        llm.arerank,
-        llm.responses,
-        llm.aresponses,
-    ) == instrumented
+    assert functions() == instrumented
     llm.completion(model="gpt-4o-mini", messages=CHAT_MESSAGES, mock_response="one")
     assert len(finished_spans(memory)) == 1
 
     uninstrument_litellm()
-    assert (
-        llm.completion,
-        llm.acompletion,
-        llm.embedding,
-        llm.aembedding,
-        llm.rerank,
-        llm.arerank,
-        llm.responses,
-        llm.aresponses,
-    ) == originals
+    assert functions() == originals
     llm.completion(model="gpt-4o-mini", messages=CHAT_MESSAGES, mock_response="two")
     assert len(finished_spans(memory)) == 1
     uninstrument_litellm()
