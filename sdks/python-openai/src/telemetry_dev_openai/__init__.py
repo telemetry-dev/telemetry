@@ -1632,10 +1632,6 @@ def _hook_response_close(inner: Any, finish: Callable[[], None]) -> None:
         response.aclose = _aclose_hook
 
 
-def _chat_span_capture_policy(handle: telemetry_dev.SpanHandle) -> tuple[bool, bool]:
-    return handle.capture_output, handle.capture_masked
-
-
 def _chat_span_reporter(
     handle: telemetry_dev.SpanHandle,
 ) -> Callable[[BaseException], None]:
@@ -1662,8 +1658,7 @@ def _end_mapped_response(
 ) -> None:
     try:
         if mapper is _text_media_response:
-            capture_output, _ = _chat_span_capture_policy(handle)
-            fields = _text_media_response(response, capture_output=capture_output)
+            fields = _text_media_response(response, capture_output=handle.capture_output)
         else:
             fields = mapper(response)
     except Exception as exc:
@@ -1685,10 +1680,8 @@ class _InstrumentedStream:
         self._handle = handle
         self._injected_usage = injected_usage
         self._started_at = started_at
-        (
-            self._capture_output,
-            self._mask_output_when_incomplete,
-        ) = _chat_span_capture_policy(handle)
+        self._capture_output = handle.capture_output
+        self._mask_output_when_incomplete = handle.capture_masked
         self._report_error = _chat_span_reporter(handle)
         self._states: dict[int, _ChatChoice] = {}
         self._finish_reason_states: dict[int, str] = {}
@@ -1841,10 +1834,8 @@ class _InstrumentedAsyncStream:
         self._handle = handle
         self._injected_usage = injected_usage
         self._started_at = started_at
-        (
-            self._capture_output,
-            self._mask_output_when_incomplete,
-        ) = _chat_span_capture_policy(handle)
+        self._capture_output = handle.capture_output
+        self._mask_output_when_incomplete = handle.capture_masked
         self._report_error = _chat_span_reporter(handle)
         self._states: dict[int, _ChatChoice] = {}
         self._finish_reason_states: dict[int, str] = {}
@@ -1999,7 +1990,7 @@ def _mark_responses_capture_incomplete(fields: dict[str, Any], mask_output: bool
         fields.pop("output", None)
 
 
-class _InstrumentedResponsesStream:
+class _ResponsesStreamBase:
     def __init__(self, inner: Any, handle: telemetry_dev.SpanHandle, started_at: float) -> None:
         self._inner = inner
         self._handle = handle
@@ -2009,19 +2000,99 @@ class _InstrumentedResponsesStream:
             _end_once(handle), partial(_release_budget, self._output_budget)
         )
         self._ended = False
-        (
-            self._capture_output,
-            self._mask_output_when_incomplete,
-        ) = _chat_span_capture_policy(handle)
+        self._capture_output = handle.capture_output
+        self._mask_output_when_incomplete = handle.capture_masked
         self._report_error = _chat_span_reporter(handle)
         self._started_at = started_at
         self._saw_first = False
         self._saw_terminal_snapshot = False
         self._partial: dict[str, Any] = {}
         self._retained_output: Any | None = None
-        self._consume: Iterator[Any] | None = None
         self._in_next = False
         _hook_response_close(inner, self._on_response_close)
+
+    def _finish(self) -> None:
+        if not self._saw_terminal_snapshot:
+            _mark_responses_capture_incomplete(self._partial, self._mask_output_when_incomplete)
+        self._end(**self._partial)
+
+    def _on_response_close(self) -> None:
+        # Mid-iteration closes are part of error/exhaustion unwinding inside next() or
+        # __anext__(); those paths must win the end race to record the right status.
+        if not self._in_next:
+            self._finish()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def _end(self, **fields: Any) -> None:
+        # The span has ended and the stream budget no longer counts bytes, so later events are
+        # not kept.
+        self._ended = True
+        self._end_stream(**fields)
+
+    def _record(self, event: Any, received_at: float) -> None:
+        if self._ended:
+            return
+        if _response_event_has_output(event):
+            self._handle.record_output_chunk(received_at * 1000)
+        if not self._saw_first:
+            self._saw_first = True
+            self._handle.update(
+                time_to_first_chunk_ms=(time.perf_counter() - self._started_at) * 1000
+            )
+        event_type = _field(event, "type")
+        response = _field(event, "response")
+        if response is not None:
+            # Streams keep error out of the partial: their end paths pass an
+            # explicit error= kwarg, which must not collide with mapped fields.
+            fields = _responses_response(response, include_error=False, include_output=False)
+            raw_output = _field(response, "output")
+            output = None
+            truncated = False
+            if raw_output is not None:
+                measured = telemetry_dev.CaptureBudget(self._output_budget.max_bytes)
+                output, truncated = _bounded_responses_capture(
+                    raw_output,
+                    capture_enabled=self._capture_output,
+                    budget=measured,
+                    report_error=self._report_error,
+                )
+                # A snapshot that fits replaces the output kept so far. Until one fits, the
+                # stream keeps the cut one, so it holds that one's bytes.
+                keeps = output and (
+                    not truncated
+                    or (self._retained_output is None and not self._mask_output_when_incomplete)
+                )
+                if keeps and not _reserve_bytes(self._output_budget, measured.bytes_used):
+                    # Another stream took the room after this one measured.
+                    output, truncated = None, True
+                elif keeps and not truncated:
+                    self._retained_output = output
+            self._partial = fields
+            if self._retained_output is not None and not (
+                truncated and self._mask_output_when_incomplete
+            ):
+                self._partial["output"] = self._retained_output
+            elif output is not None:
+                self._partial["output"] = output
+            if truncated:
+                _mark_responses_capture_incomplete(self._partial, self._mask_output_when_incomplete)
+            if event_type in {"response.completed", "response.failed", "response.incomplete"}:
+                self._saw_terminal_snapshot = True
+        if event_type in ("response.completed", "response.incomplete"):
+            self._finish()
+        elif event_type == "response.failed":
+            if not self._saw_terminal_snapshot:
+                _mark_responses_capture_incomplete(self._partial, self._mask_output_when_incomplete)
+            self._end(**self._partial, error=_response_failed_error(response))
+        elif event_type == "error":
+            _mark_responses_capture_incomplete(self._partial, self._mask_output_when_incomplete)
+            self._end(**self._partial, error=_response_stream_error(event))
+
+
+class _InstrumentedResponsesStream(_ResponsesStreamBase):
+    _consume: Iterator[Any] | None = None
 
     def _iterate(self) -> Iterator[Any]:
         try:
@@ -2076,122 +2147,15 @@ class _InstrumentedResponsesStream:
             self._end(**self._partial, error=exc)
         self.close()
 
-    def _finish(self) -> None:
-        if not self._saw_terminal_snapshot:
-            _mark_responses_capture_incomplete(self._partial, self._mask_output_when_incomplete)
-        self._end(**self._partial)
-
-    def _on_response_close(self) -> None:
-        # Mid-iteration closes are part of error/exhaustion unwinding inside
-        # next(); those paths must win the end race to record the right status.
-        if not self._in_next:
-            self._finish()
-
     def close(self) -> None:
         self._finish()
         close = getattr(self._inner, "close", None)
         if close is not None:
             close()
 
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._inner, name)
 
-    def _end(self, **fields: Any) -> None:
-        # The span has ended and the stream budget no longer counts bytes, so later events are
-        # not kept.
-        self._ended = True
-        self._end_stream(**fields)
-
-    def _record(self, event: Any, received_at: float) -> None:
-        if self._ended:
-            return
-        if _response_event_has_output(event):
-            self._handle.record_output_chunk(received_at * 1000)
-        if not self._saw_first:
-            self._saw_first = True
-            self._handle.update(
-                time_to_first_chunk_ms=(time.perf_counter() - self._started_at) * 1000
-            )
-        event_type = _field(event, "type")
-        response = _field(event, "response")
-        if response is not None:
-            # Streams keep error out of the partial: their end paths pass an
-            # explicit error= kwarg, which must not collide with mapped fields.
-            fields = _responses_response(response, include_error=False, include_output=False)
-            raw_output = _field(response, "output")
-            output = None
-            truncated = False
-            if raw_output is not None:
-                # The snapshot replaces the output kept so far.
-                measured = telemetry_dev.CaptureBudget(self._output_budget.max_bytes)
-                output, truncated = _bounded_responses_capture(
-                    raw_output,
-                    capture_enabled=self._capture_output,
-                    budget=measured,
-                    report_error=self._report_error,
-                )
-                # A snapshot that fits replaces the output kept so far. Until one fits, the
-                # stream keeps the cut one, so it holds that one's bytes.
-                keeps = output and (
-                    not truncated
-                    or (self._retained_output is None and not self._mask_output_when_incomplete)
-                )
-                if keeps and not _reserve_bytes(self._output_budget, measured.bytes_used):
-                    # Another stream took the room after this one measured.
-                    output, truncated = None, True
-                elif keeps and not truncated:
-                    self._retained_output = output
-            self._partial = fields
-            if self._retained_output is not None and not (
-                truncated and self._mask_output_when_incomplete
-            ):
-                self._partial["output"] = self._retained_output
-            elif output is not None:
-                self._partial["output"] = output
-            if truncated:
-                _mark_responses_capture_incomplete(self._partial, self._mask_output_when_incomplete)
-            if event_type in {"response.completed", "response.failed", "response.incomplete"}:
-                self._saw_terminal_snapshot = True
-        if event_type == "response.completed":
-            if not self._saw_terminal_snapshot:
-                _mark_responses_capture_incomplete(self._partial, self._mask_output_when_incomplete)
-            self._end(**self._partial)
-        elif event_type == "response.failed":
-            if not self._saw_terminal_snapshot:
-                _mark_responses_capture_incomplete(self._partial, self._mask_output_when_incomplete)
-            self._end(**self._partial, error=_response_failed_error(response))
-        elif event_type == "response.incomplete":
-            if not self._saw_terminal_snapshot:
-                _mark_responses_capture_incomplete(self._partial, self._mask_output_when_incomplete)
-            self._end(**self._partial)
-        elif event_type == "error":
-            _mark_responses_capture_incomplete(self._partial, self._mask_output_when_incomplete)
-            self._end(**self._partial, error=_response_stream_error(event))
-
-
-class _InstrumentedAsyncResponsesStream:
-    def __init__(self, inner: Any, handle: telemetry_dev.SpanHandle, started_at: float) -> None:
-        self._inner = inner
-        self._handle = handle
-        self._output_budget = _stream_budget()
-        # Bound to the budget, not self, so the callback adds no reference cycle.
-        self._end_stream = _ending_stream(
-            _end_once(handle), partial(_release_budget, self._output_budget)
-        )
-        self._ended = False
-        (
-            self._capture_output,
-            self._mask_output_when_incomplete,
-        ) = _chat_span_capture_policy(handle)
-        self._report_error = _chat_span_reporter(handle)
-        self._started_at = started_at
-        self._saw_first = False
-        self._saw_terminal_snapshot = False
-        self._partial: dict[str, Any] = {}
-        self._retained_output: Any | None = None
-        self._consume: AsyncIterator[Any] | None = None
-        self._in_next = False
-        _hook_response_close(inner, self._on_response_close)
+class _InstrumentedAsyncResponsesStream(_ResponsesStreamBase):
+    _consume: AsyncIterator[Any] | None = None
 
     async def _aiterate(self) -> AsyncIterator[Any]:
         try:
@@ -2249,17 +2213,6 @@ class _InstrumentedAsyncResponsesStream:
             self._end(**self._partial, error=exc)
         await self.close()
 
-    def _finish(self) -> None:
-        if not self._saw_terminal_snapshot:
-            _mark_responses_capture_incomplete(self._partial, self._mask_output_when_incomplete)
-        self._end(**self._partial)
-
-    def _on_response_close(self) -> None:
-        # Mid-iteration closes are part of error/exhaustion unwinding inside
-        # __anext__(); those paths must win the end race to record the right status.
-        if not self._in_next:
-            self._finish()
-
     async def close(self) -> None:
         self._finish()
         close = getattr(self._inner, "close", None)
@@ -2267,81 +2220,6 @@ class _InstrumentedAsyncResponsesStream:
             result = close()
             if hasattr(result, "__await__"):
                 await cast(Awaitable[Any], result)
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._inner, name)
-
-    def _end(self, **fields: Any) -> None:
-        # The span has ended and the stream budget no longer counts bytes, so later events are
-        # not kept.
-        self._ended = True
-        self._end_stream(**fields)
-
-    def _record(self, event: Any, received_at: float) -> None:
-        if self._ended:
-            return
-        if _response_event_has_output(event):
-            self._handle.record_output_chunk(received_at * 1000)
-        if not self._saw_first:
-            self._saw_first = True
-            self._handle.update(
-                time_to_first_chunk_ms=(time.perf_counter() - self._started_at) * 1000
-            )
-        event_type = _field(event, "type")
-        response = _field(event, "response")
-        if response is not None:
-            # Streams keep error out of the partial: their end paths pass an
-            # explicit error= kwarg, which must not collide with mapped fields.
-            fields = _responses_response(response, include_error=False, include_output=False)
-            raw_output = _field(response, "output")
-            output = None
-            truncated = False
-            if raw_output is not None:
-                # The snapshot replaces the output kept so far.
-                measured = telemetry_dev.CaptureBudget(self._output_budget.max_bytes)
-                output, truncated = _bounded_responses_capture(
-                    raw_output,
-                    capture_enabled=self._capture_output,
-                    budget=measured,
-                    report_error=self._report_error,
-                )
-                # A snapshot that fits replaces the output kept so far. Until one fits, the
-                # stream keeps the cut one, so it holds that one's bytes.
-                keeps = output and (
-                    not truncated
-                    or (self._retained_output is None and not self._mask_output_when_incomplete)
-                )
-                if keeps and not _reserve_bytes(self._output_budget, measured.bytes_used):
-                    # Another stream took the room after this one measured.
-                    output, truncated = None, True
-                elif keeps and not truncated:
-                    self._retained_output = output
-            self._partial = fields
-            if self._retained_output is not None and not (
-                truncated and self._mask_output_when_incomplete
-            ):
-                self._partial["output"] = self._retained_output
-            elif output is not None:
-                self._partial["output"] = output
-            if truncated:
-                _mark_responses_capture_incomplete(self._partial, self._mask_output_when_incomplete)
-            if event_type in {"response.completed", "response.failed", "response.incomplete"}:
-                self._saw_terminal_snapshot = True
-        if event_type == "response.completed":
-            if not self._saw_terminal_snapshot:
-                _mark_responses_capture_incomplete(self._partial, self._mask_output_when_incomplete)
-            self._end(**self._partial)
-        elif event_type == "response.failed":
-            if not self._saw_terminal_snapshot:
-                _mark_responses_capture_incomplete(self._partial, self._mask_output_when_incomplete)
-            self._end(**self._partial, error=_response_failed_error(response))
-        elif event_type == "response.incomplete":
-            if not self._saw_terminal_snapshot:
-                _mark_responses_capture_incomplete(self._partial, self._mask_output_when_incomplete)
-            self._end(**self._partial)
-        elif event_type == "error":
-            _mark_responses_capture_incomplete(self._partial, self._mask_output_when_incomplete)
-            self._end(**self._partial, error=_response_stream_error(event))
 
 
 def _media_stream_event_fields(
@@ -2441,17 +2319,15 @@ _MEDIA_TERMINAL_EVENTS = frozenset(
 )
 
 
-class _InstrumentedMediaStream:
+class _MediaStreamBase:
     def __init__(
         self, inner: Any, handle: telemetry_dev.SpanHandle, response_mapper: ResponseMapper
     ) -> None:
         self._inner = inner
         self._fields: dict[str, Any] = {}
         self._response_mapper = response_mapper
-        (
-            self._capture_output,
-            self._mask_output_when_incomplete,
-        ) = _chat_span_capture_policy(handle)
+        self._capture_output = handle.capture_output
+        self._mask_output_when_incomplete = handle.capture_masked
         self._budget = _stream_budget()
         # Bound to the budget, not self, so the callback adds no reference cycle.
         self._end_stream = _ending_stream(_end_once(handle), partial(_release_budget, self._budget))
@@ -2461,46 +2337,6 @@ class _InstrumentedMediaStream:
         self._saw_terminal = False
         self._report_error = _chat_span_reporter(handle)
         self._mapping_failed = False
-
-    def __iter__(self) -> _InstrumentedMediaStream:
-        return self
-
-    def __enter__(self) -> _InstrumentedMediaStream:
-        enter = getattr(self._inner, "__enter__", None)
-        if callable(enter):
-            enter()
-        return self
-
-    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
-        exit_method = getattr(self._inner, "__exit__", None)
-        if exc is not None:
-            self._end(**self._finish_fields(), error=exc)
-        try:
-            if callable(exit_method):
-                suppressed = bool(exit_method(exc_type, exc, tb))
-            else:
-                close = getattr(self._inner, "close", None)
-                if callable(close):
-                    close()
-                suppressed = False
-        except BaseException as exit_error:
-            self._end(**self._finish_fields(), error=exit_error)
-            raise
-        else:
-            self._end(**self._finish_fields())
-            return suppressed
-
-    def __next__(self) -> Any:
-        try:
-            event = next(self._inner)
-        except StopIteration:
-            self.close()
-            raise
-        except BaseException as exc:
-            self._end(**self._finish_fields(), error=exc)
-            raise
-        self._record_safely(event)
-        return event
 
     def _record_safely(self, event: Any) -> None:
         try:
@@ -2559,37 +2395,59 @@ class _InstrumentedMediaStream:
             not self._saw_terminal or self._mapping_failed,
         )
 
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+class _InstrumentedMediaStream(_MediaStreamBase):
+    def __iter__(self) -> _InstrumentedMediaStream:
+        return self
+
+    def __enter__(self) -> _InstrumentedMediaStream:
+        enter = getattr(self._inner, "__enter__", None)
+        if callable(enter):
+            enter()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        exit_method = getattr(self._inner, "__exit__", None)
+        if exc is not None:
+            self._end(**self._finish_fields(), error=exc)
+        try:
+            if callable(exit_method):
+                suppressed = bool(exit_method(exc_type, exc, tb))
+            else:
+                close = getattr(self._inner, "close", None)
+                if callable(close):
+                    close()
+                suppressed = False
+        except BaseException as exit_error:
+            self._end(**self._finish_fields(), error=exit_error)
+            raise
+        else:
+            self._end(**self._finish_fields())
+            return suppressed
+
+    def __next__(self) -> Any:
+        try:
+            event = next(self._inner)
+        except StopIteration:
+            self.close()
+            raise
+        except BaseException as exc:
+            self._end(**self._finish_fields(), error=exc)
+            raise
+        self._record_safely(event)
+        return event
+
     def close(self) -> None:
         self._end(**self._finish_fields())
         close = getattr(self._inner, "close", None)
         if callable(close):
             close()
 
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._inner, name)
 
-
-class _InstrumentedAsyncMediaStream:
-    def __init__(
-        self, inner: Any, handle: telemetry_dev.SpanHandle, response_mapper: ResponseMapper
-    ) -> None:
-        self._inner = inner
-        self._fields: dict[str, Any] = {}
-        self._response_mapper = response_mapper
-        (
-            self._capture_output,
-            self._mask_output_when_incomplete,
-        ) = _chat_span_capture_policy(handle)
-        self._budget = _stream_budget()
-        # Bound to the budget, not self, so the callback adds no reference cycle.
-        self._end_stream = _ending_stream(_end_once(handle), partial(_release_budget, self._budget))
-        self._ended = False
-        self._text_fragments = _DeltaBuffer()
-        self._saw_delta = False
-        self._saw_terminal = False
-        self._report_error = _chat_span_reporter(handle)
-        self._mapping_failed = False
-
+class _InstrumentedAsyncMediaStream(_MediaStreamBase):
     def __aiter__(self) -> _InstrumentedAsyncMediaStream:
         return self
 
@@ -2637,63 +2495,6 @@ class _InstrumentedAsyncMediaStream:
         self._record_safely(event)
         return event
 
-    def _record_safely(self, event: Any) -> None:
-        try:
-            self._record(event)
-        except Exception as exc:
-            self._report_error(exc)
-            self._mapping_failed = True
-            failure = _media_event_failure(event)
-            if failure is not None:
-                self._end(**self._finish_fields(), error=failure)
-
-    def _end(self, **fields: Any) -> None:
-        # The span has ended and the stream budget no longer counts bytes, so later events are
-        # not kept.
-        self._ended = True
-        self._end_stream(**fields)
-
-    def _record(self, event: Any) -> None:
-        if self._ended:
-            return
-        event_type = _string(_field(event, "type")) or ""
-        if event_type in _MEDIA_TERMINAL_EVENTS:
-            self._saw_terminal = True
-        mapped = _media_stream_event_fields(
-            event,
-            self._response_mapper,
-            self._capture_output,
-            self._budget,
-        )
-        if "output" in mapped:
-            self._fields = _clean_fields(mapped)
-        else:
-            self._fields.update(_clean_fields(mapped))
-        if self._capture_output and self._response_mapper is _text_media_response:
-            text: str | None = None
-            if event_type == "transcript.text.delta":
-                self._saw_delta = True
-                text = _string(_field(event, "delta"))
-            elif event_type == "transcript.text.segment" and not self._saw_delta:
-                text = _string(_field(event, "text"))
-            if text:
-                captured = _capture_text(text, self._budget)
-                if captured:
-                    self._text_fragments.write(captured)
-        if event_type in _MEDIA_TERMINAL_EVENTS:
-            error = _media_stream_error(event, event_type)
-            self._end(**self._finish_fields(), **({"error": error} if error is not None else {}))
-
-    def _finish_fields(self) -> dict[str, Any]:
-        return _media_stream_end_fields(
-            self._fields,
-            self._response_mapper,
-            self._text_fragments,
-            self._budget,
-            self._mask_output_when_incomplete,
-            not self._saw_terminal or self._mapping_failed,
-        )
-
     async def close(self) -> None:
         self._end(**self._finish_fields())
         close = getattr(self._inner, "close", None)
@@ -2701,9 +2502,6 @@ class _InstrumentedAsyncMediaStream:
             result = close()
             if hasattr(result, "__await__"):
                 await cast(Awaitable[Any], result)
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._inner, name)
 
 
 def _inject_chat_usage(kwargs: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
