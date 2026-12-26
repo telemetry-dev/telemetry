@@ -100,7 +100,6 @@ export function converseResponseFields<T>(output: T): SpanFields {
     responseModel: stringValue(promptRouter?.invokedModelId),
     metadata: omitUndefined({
       server_latency_ms: numberValue(metrics?.latencyMs),
-      guardrail_action: stringValue(result.guardrailAction) ?? stringValue(guardrail?.action),
       guardrail_action_reason: stringValue(guardrail?.actionReason),
     }),
   });
@@ -230,7 +229,7 @@ function normalizeContentBlock(block: JsonRecord): MessagePart[] {
     }
 
     const s3 = isRecord(source?.s3Location) ? source?.s3Location : undefined;
-    const uri = stringValue(source?.uri) ?? stringValue(s3?.uri) ?? s3Uri(s3);
+    const uri = stringValue(source?.uri) ?? stringValue(s3?.uri);
 
     if (uri) return [omitUndefined({ type: "uri", uri, modality, mime_type: format })];
   }
@@ -273,13 +272,6 @@ function simplifyToolResult<T>(content: T): JsonValue {
   if (blocks.length === 1 && text !== undefined) return text;
 
   return blocks.flatMap((block) => normalizeContentBlock(block)) as JsonValue[];
-}
-
-function s3Uri(value: JsonRecord | undefined): string | undefined {
-  const bucket = stringValue(value?.bucket);
-  const key = stringValue(value?.key);
-
-  return bucket && key ? `s3://${bucket}/${key}` : undefined;
 }
 
 interface StreamBlock {
@@ -331,7 +323,6 @@ export class ConverseStreamState implements StreamState {
                 content: {
                   toolResult: omitUndefined({
                     toolUseId: stringValue(toolResult.toolUseId),
-                    status: stringValue(toolResult.status),
                     content: [],
                   }),
                 },
@@ -420,7 +411,6 @@ export class ConverseStreamState implements StreamState {
         ...this.metadata,
         ...omitUndefined({
           server_latency_ms: numberValue(metrics?.latencyMs),
-          guardrail_action: stringValue(guardrail?.action),
           guardrail_action_reason: stringValue(guardrail?.actionReason),
         }),
       };
