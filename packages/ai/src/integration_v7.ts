@@ -23,7 +23,7 @@ import {
   contentAttr,
   providerLabel,
   reportTelemetryError,
-  readId,
+  readMetadata,
   SEVERITY_ERROR,
   SEVERITY_INFO,
   SEVERITY_WARN,
@@ -166,10 +166,8 @@ interface V7LanguageModelCallStartEvent {
 }
 
 interface V7Performance {
-  stepTimeMs?: number;
   responseTimeMs?: number;
   timeToFirstOutputMs?: number;
-  toolExecutionMs?: Record<string, number>;
 }
 
 // StepResult: the onStepEnd event IS the step result.
@@ -201,7 +199,6 @@ interface V7LanguageModelContentPart {
   invalid?: boolean;
   providerExecuted?: boolean;
   preliminary?: boolean;
-  dynamic?: boolean;
 }
 
 interface V7LanguageModelCallEndEvent {
@@ -261,8 +258,6 @@ interface V7ToolExecutionEndEvent {
 
 interface V7ObjectStepStartEvent {
   callId: string;
-  provider?: string;
-  modelId?: string;
   promptMessages?: JsonValue;
 }
 
@@ -278,8 +273,6 @@ interface V7ObjectStepEndEvent {
 interface V7EmbedCallStartEvent {
   callId: string;
   embedCallId: string;
-  provider?: string;
-  modelId?: string;
 }
 
 interface V7EmbedCallEndEvent {
@@ -320,13 +313,12 @@ interface V7EvaluationModelCallEndEvent {
   callId: string;
   answers?: JsonValue;
   usage?: V7Usage;
-  response?: { id?: string; modelId?: string; timestamp?: Date };
+  response?: { id?: string; modelId?: string };
 }
 
 interface V7EvaluateEndEvent extends V7EvaluateStartEvent {
   answers?: JsonValue;
-  usage?: V7Usage;
-  response?: { id?: string; modelId?: string; timestamp?: Date };
+  response?: { id?: string; modelId?: string };
 }
 
 // The ai@7 `callId` correlation key, when the event carries one (every v7 event does; no v6
@@ -459,32 +451,30 @@ function createV7Hooks(
     return callId === undefined ? undefined : calls.get(callId);
   };
 
-  const readRuntimeContext = (runtimeContext: Record<string, JsonValue> | undefined) => {
-    const userId = readId(runtimeContext?.userId);
-    const sessionId = readId(runtimeContext?.sessionId);
-    let restMetadata: Record<string, JsonValue> | undefined;
+  /** Makes a hook that runs for a known call and reports what it throws to onError. */
+  const callHook =
+    <E extends object>(run: (state: CallState, event: E) => void): TelemetryDevHook =>
+    (event) => {
+      try {
+        const state = stateOf(event);
 
-    if (runtimeContext) {
-      const rest: Record<string, JsonValue> = {};
-
-      for (const [key, value] of Object.entries(runtimeContext)) {
-        if (key !== "userId" && key !== "sessionId") {
-          rest[key] = value;
-        }
+        if (state) run(state, event as E);
+      } catch (err) {
+        reportTelemetryError(onError, err);
       }
+    };
 
-      restMetadata = Object.keys(rest).length > 0 ? rest : undefined;
-    }
-
-    return { userId, sessionId, restMetadata };
-  };
+  /** The context of the current step, or of the root span between steps. */
+  const currentCtx = (state: CallState): Context =>
+    (state.currentStepNumber != null ? state.steps.get(state.currentStepNumber)?.ctx : undefined) ??
+    state.rootCtx;
 
   const applyRuntimeContext = (
     state: CallState,
     runtimeContext: Record<string, JsonValue> | undefined,
   ) => {
     if (runtimeContext === undefined) return;
-    const next = readRuntimeContext(runtimeContext);
+    const next = readMetadata(runtimeContext);
     state.userId = next.userId;
     state.restMetadata = next.restMetadata;
   };
@@ -548,7 +538,7 @@ function createV7Hooks(
     }
   };
 
-  const markSpanFailed = (span: Span, errorType: string, message: string, endedAt: Date) => {
+  const markSpanFailed = (span: Span, errorType: string, message: string) => {
     span.setStatus({ code: SpanStatusCode.ERROR });
     span.setAttribute("error.type", errorType);
     span.addEvent("exception", {
@@ -556,36 +546,17 @@ function createV7Hooks(
       "exception.message": message,
       "log.severity_number": SEVERITY_ERROR,
     });
-    span.end(endedAt);
   };
 
   const detailedErrorMessage = (value: unknown, fallback: string): string => {
     try {
-      if (value instanceof Error && value.message.length > 0) return value.message;
+      if (Object(value) !== value) return String(value) || fallback;
+      const message = Array.isArray(value) ? undefined : (value as { message?: unknown }).message;
 
-      if (typeof value === "string" && value.length > 0) return value;
-
-      if (
-        value === null ||
-        value === undefined ||
-        typeof value === "number" ||
-        typeof value === "boolean" ||
-        typeof value === "bigint" ||
-        typeof value === "symbol"
-      ) {
-        return String(value);
-      }
-
-      if (value !== null && typeof value === "object" && !Array.isArray(value)) {
-        const message = (value as { message?: unknown }).message;
-
-        if (typeof message === "string" && message.length > 0) return message;
-      }
+      return typeof message === "string" && message.length > 0 ? message : fallback;
     } catch {
       return fallback;
     }
-
-    return fallback;
   };
 
   const failureDetails = (
@@ -593,20 +564,12 @@ function createV7Hooks(
     recordOutputs: boolean,
     errorType = "tool_error",
     fallback = "Tool execution failed",
-  ): ProviderToolFailure => {
-    try {
-      errorType = errorTypeOf(value, errorType);
-    } catch {
-      return { errorType, message: fallback };
-    }
-
-    return {
-      errorType,
-      message: recordOutputs
-        ? (maskedAttr("exception.message", detailedErrorMessage(value, fallback)) ?? fallback)
-        : fallback,
-    };
-  };
+  ): ProviderToolFailure => ({
+    errorType: errorTypeOf(value, errorType),
+    message: recordOutputs
+      ? (maskedAttr("exception.message", detailedErrorMessage(value, fallback)) ?? fallback)
+      : fallback,
+  });
 
   const providerToolResultError = (part: V7LanguageModelContentPart): unknown => {
     if (part.type !== "tool-result") return undefined;
@@ -647,68 +610,36 @@ function createV7Hooks(
   const providerToolIdentityKey = (identity: ProviderToolIdentity) =>
     JSON.stringify([identity.toolCallId, identity.toolName]);
 
-  const unavailableProviderToolInput = Symbol();
-
   const rememberProviderToolInputs = (state: CallState, messages: unknown) => {
     if (!state.recordInputs || !Array.isArray(messages)) return;
 
-    const messageCount = messages.length;
-    let malformed = false;
-
     state.providerToolInputs.clear();
 
-    for (let messageIndex = 0; messageIndex < messageCount; messageIndex++) {
-      try {
-        const value = messages[messageIndex];
+    try {
+      for (const message of messages as Array<{ role?: unknown; content?: unknown } | null>) {
+        if (message?.role !== "assistant" || !Array.isArray(message.content)) continue;
 
-        if (value === null || typeof value !== "object") continue;
-        const message = value as { role?: unknown; content?: unknown };
+        for (const part of message.content as Array<V7LanguageModelContentPart | null>) {
+          if (part?.type !== "tool-call" || part.providerExecuted !== true) continue;
+          const identity = providerToolIdentity(part);
 
-        if (message.role !== "assistant" || !Array.isArray(message.content)) continue;
-        const contentCount = message.content.length;
+          if (identity === undefined) continue;
+          let args: string | undefined;
 
-        for (let contentIndex = 0; contentIndex < contentCount; contentIndex++) {
           try {
-            const content = message.content[contentIndex];
-
-            if (content === null || typeof content !== "object") continue;
-            const part = content as V7LanguageModelContentPart;
-            const identity = providerToolIdentity(part);
-
-            if (
-              part.type === "tool-call" &&
-              part.providerExecuted === true &&
-              identity !== undefined
-            ) {
-              let input: unknown = unavailableProviderToolInput;
-
-              try {
-                input = part.input;
-              } catch {
-                input = unavailableProviderToolInput;
-              }
-
-              // Rebuild from the current history on every scan: a retained input object can be
-              // mutated in place between steps, so a cached serialization goes stale.
-              state.providerToolInputs.set(
-                providerToolIdentityKey(identity),
-                input === unavailableProviderToolInput
-                  ? undefined
-                  : maskedAttr("gen_ai.tool.call.arguments", input),
-              );
-            }
+            // Rebuild from the current history on every scan: a retained input object can be
+            // mutated in place between steps, so a cached serialization goes stale.
+            args = maskedAttr("gen_ai.tool.call.arguments", part.input);
           } catch {
-            malformed = true;
-            continue;
+            // An input that cannot be read loses only its own arguments.
           }
-        }
-      } catch {
-        malformed = true;
-        continue;
-      }
-    }
 
-    if (malformed) state.providerToolInputs.clear();
+          state.providerToolInputs.set(providerToolIdentityKey(identity), args);
+        }
+      }
+    } catch {
+      state.providerToolInputs.clear();
+    }
   };
 
   const providerToolOutput = (
@@ -804,25 +735,18 @@ function createV7Hooks(
 
     if (output?.type === "tool-result") {
       if (output.result !== undefined) span.setAttribute("gen_ai.tool.call.result", output.result);
-
-      span.end(spanTime);
     } else if (output?.type === "tool-error") {
-      markSpanFailed(span, output.failure.errorType, output.failure.message, spanTime);
+      markSpanFailed(span, output.failure.errorType, output.failure.message);
     } else if (pending.invalidFailure) {
-      markSpanFailed(
-        span,
-        pending.invalidFailure.errorType,
-        pending.invalidFailure.message,
-        spanTime,
-      );
+      markSpanFailed(span, pending.invalidFailure.errorType, pending.invalidFailure.message);
     } else {
       span.addEvent("tool.result_unobserved", {
         "log.severity_number": SEVERITY_INFO,
         "log.message": "Provider tool result was not observed",
       });
-      span.end(spanTime);
     }
 
+    span.end(spanTime);
     state.childSpans.push(span);
     state.hasToolSpan = true;
   };
@@ -996,14 +920,9 @@ function createV7Hooks(
 
         if (blockedToolCalls.some((blocked) => blocked.contentIndex === contentIndex)) continue;
 
-        const parentCtx =
-          (state.currentStepNumber != null
-            ? state.steps.get(state.currentStepNumber)?.ctx
-            : undefined) ?? state.rootCtx;
-
         state.providerToolCalls.push({
           ...identity,
-          parentCtx,
+          parentCtx: currentCtx(state),
           stepNumber: state.currentStepNumber,
           occurrenceIndex,
           confirmed: false,
@@ -1028,17 +947,12 @@ function createV7Hooks(
         continue;
       }
 
-      const parentCtx =
-        (state.currentStepNumber != null
-          ? state.steps.get(state.currentStepNumber)?.ctx
-          : undefined) ?? state.rootCtx;
-
       let pending = latestProviderToolCall(state, identity);
 
       if (!pending) {
         pending = {
           ...identity,
-          parentCtx,
+          parentCtx: currentCtx(state),
           stepNumber: state.currentStepNumber,
           occurrenceIndex: undefined,
           confirmed: false,
@@ -1081,12 +995,9 @@ function createV7Hooks(
     failure?: { errorType: string; message: string },
   ) => {
     const close = (span: Span) => {
-      if (failure) {
-        markSpanFailed(span, failure.errorType, failure.message, endedAt);
-      } else {
-        span.end(endedAt);
-      }
+      if (failure) markSpanFailed(span, failure.errorType, failure.message);
 
+      span.end(endedAt);
       state.childSpans.push(span);
     };
 
@@ -1169,7 +1080,7 @@ function createV7Hooks(
 
         // User context arrives pre-filtered by `telemetry.includeRuntimeContext` (default: all
         // keys dropped), so an empty/absent runtimeContext means no user/session/metadata.
-        const runtime = readRuntimeContext(e.runtimeContext);
+        const runtime = readMetadata(e.runtimeContext);
 
         const samplingAttributes = omitUndefined({
           "gen_ai.request.temperature": e.temperature,
@@ -1228,217 +1139,182 @@ function createV7Hooks(
       }
     },
 
-    onStepStart(event) {
-      try {
-        const state = stateOf(event);
+    onStepStart: callHook<V7StepStartEvent>((state, e) => {
+      applyRuntimeContext(state, e.runtimeContext);
+      rememberProviderToolInputs(state, e.messages);
+      // Open the step (model `chat`) span now so tool calls that finish within this step parent
+      // to it. Attributes/finish state land at onStepEnd; the span ends there too.
+      const startedAt = new Date();
 
-        if (!state) return;
-        const e = event as V7StepStartEvent;
-        applyRuntimeContext(state, e.runtimeContext);
-        rememberProviderToolInputs(state, e.messages);
-        // Open the step (model `chat`) span now so tool calls that finish within this step parent
-        // to it. Attributes/finish state land at onStepEnd; the span ends there too.
-        const startedAt = new Date();
+      const span = emitter.tracer.startSpan(
+        "chat",
+        {
+          startTime: startedAt,
+          kind: SpanKind.CLIENT,
+          attributes: omitUndefined({
+            ...conversationAttributes(state),
+            "gen_ai.operation.name": "chat",
+            "gen_ai.provider.name": providerLabel(e.provider),
+            "gen_ai.request.model": e.modelId,
+          }),
+        },
+        state.rootCtx,
+      );
 
+      state.steps.set(e.stepNumber, {
+        span,
+        ctx: trace.setSpan(state.rootCtx, span),
+        startedAt,
+        instructions: e.instructions,
+        messages: e.messages,
+        open: true,
+      });
+      state.currentStepNumber = e.stepNumber;
+    }),
+
+    onLanguageModelCallStart: callHook<V7LanguageModelCallStartEvent>((state, e) => {
+      if (state.currentStepNumber === null) return;
+      const step = state.steps.get(state.currentStepNumber);
+      const definitions = toolDefinitionsAttr(
+        config,
+        preparedToolDefinitions(e.tools),
+        state.recordInputs,
+      );
+
+      if (step?.open && definitions !== undefined) {
+        step.span.setAttribute("gen_ai.tool.definitions", definitions);
+      }
+    }),
+
+    onLanguageModelCallEnd: callHook<V7LanguageModelCallEndEvent>((state, e) => {
+      recordProviderToolSpans(state, e.content);
+    }),
+
+    onStepEnd: callHook<V7StepEndEvent>((state, e) => {
+      applyRuntimeContext(state, e.runtimeContext);
+
+      if (e.content) {
+        const blockedToolCalls = providerToolCallsBlockedByApproval(e.content);
+
+        for (const toolCall of blockedToolCalls) {
+          removeLatestUnmatchedProviderToolCall(state, toolCall, e.stepNumber);
+        }
+      }
+
+      for (const pending of state.providerToolCalls) {
+        if (pending.stepNumber === e.stepNumber) pending.confirmed = true;
+      }
+
+      const endedAt = new Date();
+      let step = state.steps.get(e.stepNumber);
+
+      if (!step) {
+        // No matching onStepStart: open the span anchored to the trace start so startTime never
+        // exceeds endTime.
         const span = emitter.tracer.startSpan(
           "chat",
           {
-            startTime: startedAt,
+            startTime: state.rootStartedAt,
             kind: SpanKind.CLIENT,
-            attributes: omitUndefined({
-              ...conversationAttributes(state),
-              "gen_ai.operation.name": "chat",
-              "gen_ai.provider.name": providerLabel(e.provider),
-              "gen_ai.request.model": e.modelId,
-            }),
+            attributes: conversationAttributes(state),
           },
           state.rootCtx,
         );
 
-        state.steps.set(e.stepNumber, {
+        step = {
           span,
           ctx: trace.setSpan(state.rootCtx, span),
-          startedAt,
-          instructions: e.instructions,
-          messages: e.messages,
+          startedAt: state.rootStartedAt,
           open: true,
-        });
-        state.currentStepNumber = e.stepNumber;
-      } catch (err) {
-        reportTelemetryError(onError, err);
+        };
+        state.steps.set(e.stepNumber, step);
       }
-    },
 
-    onLanguageModelCallStart(event) {
-      try {
-        const state = stateOf(event);
+      const usage = e.usage;
+      const inputTokens = usage.inputTokens ?? null;
+      const outputTokens = usage.outputTokens ?? null;
+      // ai@7 has no flat cachedInputTokens/reasoningTokens fallbacks: details only.
+      const cacheReadTokens = usage.inputTokenDetails?.cacheReadTokens ?? null;
+      const cacheCreationTokens = usage.inputTokenDetails?.cacheWriteTokens ?? null;
+      const reasoningTokens = usage.outputTokenDetails?.reasoningTokens ?? null;
+      const stepProvider = providerLabel(e.model.provider);
+      state.responseModel = e.response?.modelId ?? state.responseModel;
+      const timeToFirstOutputMs = e.performance?.timeToFirstOutputMs;
 
-        if (!state || state.currentStepNumber === null) return;
-        const e = event as V7LanguageModelCallStartEvent;
-        const step = state.steps.get(state.currentStepNumber);
-        const definitions = toolDefinitionsAttr(
-          config,
-          preparedToolDefinitions(e.tools),
-          state.recordInputs,
-        );
+      step.span.setAttributes(
+        omitUndefined({
+          "gen_ai.operation.name": "chat",
+          "gen_ai.provider.name": stepProvider,
+          "gen_ai.request.model": e.model.modelId,
+          "gen_ai.response.model": e.response?.modelId ?? undefined,
+          "gen_ai.response.id": e.response?.id ?? undefined,
+          "gen_ai.usage.input_tokens": inputTokens ?? undefined,
+          "gen_ai.usage.output_tokens": outputTokens ?? undefined,
+          "gen_ai.usage.cache_read.input_tokens": cacheReadTokens ?? undefined,
+          "gen_ai.usage.cache_creation.input_tokens": cacheCreationTokens ?? undefined,
+          "gen_ai.usage.reasoning.output_tokens": reasoningTokens ?? undefined,
+          "gen_ai.response.finish_reasons": e.finishReason ? [e.finishReason] : undefined,
+          "gen_ai.output.type": "text",
+          "gen_ai.system_instructions":
+            state.recordInputs && step.instructions !== undefined
+              ? maskedAttr("gen_ai.system_instructions", step.instructions)
+              : undefined,
+          "gen_ai.input.messages": state.recordInputs
+            ? maskedAttr("gen_ai.input.messages", step.messages)
+            : undefined,
+          "gen_ai.output.messages": state.recordOutputs
+            ? maskedAttr("gen_ai.output.messages", e.text)
+            : undefined,
+          // Seconds, per semconv; ingest converts back to ms.
+          "gen_ai.client.operation.time_to_first_chunk":
+            timeToFirstOutputMs != null ? timeToFirstOutputMs / 1000 : undefined,
+        }),
+      );
 
-        if (step?.open && definitions !== undefined) {
-          step.span.setAttribute("gen_ai.tool.definitions", definitions);
-        }
-      } catch (err) {
-        reportTelemetryError(onError, err);
+      if (e.finishReason === "error") {
+        step.span.setStatus({ code: SpanStatusCode.ERROR });
       }
-    },
 
-    onLanguageModelCallEnd(event) {
-      try {
-        const state = stateOf(event);
+      for (const warning of e.warnings ?? []) {
+        const detail =
+          warning.message?.constructor === String
+            ? String(warning.message)
+            : warning.type?.constructor === String
+              ? String(warning.type)
+              : "warning";
 
-        if (!state) return;
-        const e = event as V7LanguageModelCallEndEvent;
-        recordProviderToolSpans(state, e.content);
-      } catch (err) {
-        reportTelemetryError(onError, err);
-      }
-    },
-
-    onStepEnd(event) {
-      try {
-        const state = stateOf(event);
-
-        if (!state) return;
-        const e = event as V7StepEndEvent;
-        applyRuntimeContext(state, e.runtimeContext);
-
-        if (e.content) {
-          const blockedToolCalls = providerToolCallsBlockedByApproval(e.content);
-
-          for (const toolCall of blockedToolCalls) {
-            removeLatestUnmatchedProviderToolCall(state, toolCall, e.stepNumber);
-          }
-        }
-
-        for (const pending of state.providerToolCalls) {
-          if (pending.stepNumber === e.stepNumber) pending.confirmed = true;
-        }
-
-        const endedAt = new Date();
-        let step = state.steps.get(e.stepNumber);
-
-        if (!step) {
-          // No matching onStepStart: open the span anchored to the trace start so startTime never
-          // exceeds endTime.
-          const span = emitter.tracer.startSpan(
-            "chat",
-            {
-              startTime: state.rootStartedAt,
-              kind: SpanKind.CLIENT,
-              attributes: conversationAttributes(state),
-            },
-            state.rootCtx,
-          );
-
-          step = {
-            span,
-            ctx: trace.setSpan(state.rootCtx, span),
-            startedAt: state.rootStartedAt,
-            open: true,
-          };
-          state.steps.set(e.stepNumber, step);
-        }
-
-        const startedAt =
-          step.startedAt.getTime() <= endedAt.getTime() ? step.startedAt : state.rootStartedAt;
-
-        const usage = e.usage;
-        const inputTokens = usage.inputTokens ?? null;
-        const outputTokens = usage.outputTokens ?? null;
-        // ai@7 has no flat cachedInputTokens/reasoningTokens fallbacks: details only.
-        const cacheReadTokens = usage.inputTokenDetails?.cacheReadTokens ?? null;
-        const cacheCreationTokens = usage.inputTokenDetails?.cacheWriteTokens ?? null;
-        const reasoningTokens = usage.outputTokenDetails?.reasoningTokens ?? null;
-        const stepProvider = providerLabel(e.model.provider);
-        state.responseModel = e.response?.modelId ?? state.responseModel;
-        const timeToFirstOutputMs = e.performance?.timeToFirstOutputMs;
-
-        step.span.setAttributes(
+        step.span.addEvent(
+          "model.warning",
           omitUndefined({
-            "gen_ai.operation.name": "chat",
-            "gen_ai.provider.name": stepProvider,
-            "gen_ai.request.model": e.model.modelId,
-            "gen_ai.response.model": e.response?.modelId ?? undefined,
-            "gen_ai.response.id": e.response?.id ?? undefined,
-            "gen_ai.usage.input_tokens": inputTokens ?? undefined,
-            "gen_ai.usage.output_tokens": outputTokens ?? undefined,
-            "gen_ai.usage.cache_read.input_tokens": cacheReadTokens ?? undefined,
-            "gen_ai.usage.cache_creation.input_tokens": cacheCreationTokens ?? undefined,
-            "gen_ai.usage.reasoning.output_tokens": reasoningTokens ?? undefined,
-            "gen_ai.response.finish_reasons": e.finishReason ? [e.finishReason] : undefined,
-            "gen_ai.output.type": "text",
-            "gen_ai.system_instructions":
-              state.recordInputs && step.instructions !== undefined
-                ? maskedAttr("gen_ai.system_instructions", step.instructions)
-                : undefined,
-            "gen_ai.input.messages": state.recordInputs
-              ? maskedAttr("gen_ai.input.messages", step.messages)
-              : undefined,
-            "gen_ai.output.messages": state.recordOutputs
-              ? maskedAttr("gen_ai.output.messages", e.text)
-              : undefined,
-            // Seconds, per semconv; ingest converts back to ms.
-            "gen_ai.client.operation.time_to_first_chunk":
-              timeToFirstOutputMs != null ? timeToFirstOutputMs / 1000 : undefined,
+            "log.severity_number": SEVERITY_WARN,
+            "log.message":
+              (state.recordInputs && state.recordOutputs
+                ? maskedAttr("log.message", `Model warning: ${detail}`)
+                : undefined) ?? "Model warning",
+            "warning.type": warning.type?.constructor === String ? String(warning.type) : undefined,
           }),
         );
-
-        if (e.finishReason === "error") {
-          step.span.setStatus({ code: SpanStatusCode.ERROR });
-        }
-
-        for (const warning of e.warnings ?? []) {
-          const detail =
-            warning.message?.constructor === String
-              ? String(warning.message)
-              : warning.type?.constructor === String
-                ? String(warning.type)
-                : "warning";
-
-          step.span.addEvent(
-            "model.warning",
-            omitUndefined({
-              "log.severity_number": SEVERITY_WARN,
-              "log.message":
-                (state.recordInputs && state.recordOutputs
-                  ? maskedAttr("log.message", `Model warning: ${detail}`)
-                  : undefined) ?? "Model warning",
-              "warning.type":
-                warning.type?.constructor === String ? String(warning.type) : undefined,
-            }),
-          );
-        }
-
-        step.span.end(endedAt);
-        step.open = false;
-        state.childSpans.push(step.span);
-        const responseTimeMs = e.performance?.responseTimeMs;
-        state.stepMetrics.push({
-          operation: "chat",
-          // Model-call time when reported (semconv gen_ai.client.operation.duration), else the
-          // wall-clock step time.
-          durationSec:
-            responseTimeMs != null
-              ? responseTimeMs / 1000
-              : Math.max(endedAt.getTime() - startedAt.getTime(), 0) / 1000,
-          inputTokens,
-          outputTokens,
-          provider: stepProvider,
-          requestModel: e.model.modelId,
-          responseModel: e.response?.modelId ?? null,
-        });
-      } catch (err) {
-        reportTelemetryError(onError, err);
       }
-    },
+
+      step.span.end(endedAt);
+      step.open = false;
+      state.childSpans.push(step.span);
+      const responseTimeMs = e.performance?.responseTimeMs;
+      state.stepMetrics.push({
+        operation: "chat",
+        // Model-call time when reported (semconv gen_ai.client.operation.duration), else the
+        // wall-clock step time.
+        durationSec:
+          responseTimeMs != null
+            ? responseTimeMs / 1000
+            : Math.max(endedAt.getTime() - step.startedAt.getTime(), 0) / 1000,
+        inputTokens,
+        outputTokens,
+        provider: stepProvider,
+        requestModel: e.model.modelId,
+        responseModel: e.response?.modelId ?? null,
+      });
+    }),
 
     // Runs the provider model call inside the current step (or root) span context, so
     // auto-instrumented provider requests parent to the model-call span instead of the ambient
@@ -1448,12 +1324,7 @@ function createV7Hooks(
 
       if (!state) return execute();
 
-      const ctx =
-        (state.currentStepNumber != null
-          ? state.steps.get(state.currentStepNumber)?.ctx
-          : undefined) ?? state.rootCtx;
-
-      return otelContext.with(ctx, execute);
+      return otelContext.with(currentCtx(state), execute);
     },
 
     onToolExecutionStart(event) {
@@ -1480,10 +1351,7 @@ function createV7Hooks(
         try {
           const startedAt = state.toolStarts.get(toolCallId) ?? new Date();
 
-          const parentCtx =
-            (state.currentStepNumber != null
-              ? state.steps.get(state.currentStepNumber)?.ctx
-              : undefined) ?? state.rootCtx;
+          const parentCtx = currentCtx(state);
 
           const span = emitter.tracer.startSpan(
             "execute_tool",
@@ -1539,15 +1407,10 @@ function createV7Hooks(
           const startedAt = started.getTime() <= endedAt.getTime() ? started : state.rootStartedAt;
 
           // The event carries no stepNumber: the tool belongs to the currently open step.
-          const parentCtx =
-            (state.currentStepNumber != null
-              ? state.steps.get(state.currentStepNumber)?.ctx
-              : undefined) ?? state.rootCtx;
-
           span = emitter.tracer.startSpan(
             "execute_tool",
             { startTime: startedAt, kind: SpanKind.INTERNAL, attributes },
-            parentCtx,
+            currentCtx(state),
           );
         }
 
@@ -1556,13 +1419,7 @@ function createV7Hooks(
         if (e.toolOutput.type === "tool-error") {
           const failure = failureDetails(e.toolOutput.error, state.recordOutputs);
 
-          span.setStatus({ code: SpanStatusCode.ERROR });
-          span.setAttribute("error.type", failure.errorType);
-          span.addEvent("exception", {
-            "exception.type": failure.errorType,
-            "exception.message": failure.message,
-            "log.severity_number": SEVERITY_ERROR,
-          });
+          markSpanFailed(span, failure.errorType, failure.message);
         }
 
         span.end(endedAt);
@@ -1576,223 +1433,162 @@ function createV7Hooks(
 
     // Deprecated in ai@7 but the only per-model-call signal for generateObject/streamObject:
     // exactly one step (step 0) per object operation.
-    onObjectStepStart(event) {
-      try {
-        const state = stateOf(event);
+    onObjectStepStart: callHook<V7ObjectStepStartEvent>((state, e) => {
+      const startedAt = new Date();
 
-        if (!state) return;
-        const e = event as V7ObjectStepStartEvent;
-        const startedAt = new Date();
-
-        const span = emitter.tracer.startSpan(
-          "chat",
-          {
-            startTime: startedAt,
-            kind: SpanKind.CLIENT,
-            attributes: omitUndefined({
-              ...conversationAttributes(state),
-              "gen_ai.operation.name": "chat",
-              "gen_ai.provider.name": providerLabel(e.provider ?? state.provider),
-              "gen_ai.request.model": e.modelId ?? state.model,
-              "gen_ai.output.type": "json",
-              "gen_ai.input.messages": state.recordInputs
-                ? maskedAttr("gen_ai.input.messages", e.promptMessages)
-                : undefined,
-            }),
-          },
-          state.rootCtx,
-        );
-
-        state.objectStep = { span, startedAt };
-      } catch (err) {
-        reportTelemetryError(onError, err);
-      }
-    },
-
-    onObjectStepEnd(event) {
-      try {
-        const state = stateOf(event);
-
-        if (!state?.objectStep) return;
-        const e = event as V7ObjectStepEndEvent;
-        const endedAt = new Date();
-        const { span, startedAt } = state.objectStep;
-        const usage = e.usage;
-        const inputTokens = usage.inputTokens ?? null;
-        const outputTokens = usage.outputTokens ?? null;
-        state.responseModel = e.response?.modelId ?? state.responseModel;
-
-        span.setAttributes(
-          omitUndefined({
+      const span = emitter.tracer.startSpan(
+        "chat",
+        {
+          startTime: startedAt,
+          kind: SpanKind.CLIENT,
+          attributes: omitUndefined({
+            ...conversationAttributes(state),
             "gen_ai.operation.name": "chat",
             "gen_ai.provider.name": state.provider,
             "gen_ai.request.model": state.model,
-            "gen_ai.response.model": e.response?.modelId ?? undefined,
-            "gen_ai.response.id": e.response?.id ?? undefined,
-            "gen_ai.usage.input_tokens": inputTokens ?? undefined,
-            "gen_ai.usage.output_tokens": outputTokens ?? undefined,
-            "gen_ai.usage.cache_read.input_tokens":
-              usage.inputTokenDetails?.cacheReadTokens ?? undefined,
-            "gen_ai.usage.cache_creation.input_tokens":
-              usage.inputTokenDetails?.cacheWriteTokens ?? undefined,
-            "gen_ai.usage.reasoning.output_tokens":
-              usage.outputTokenDetails?.reasoningTokens ?? undefined,
-            "gen_ai.response.finish_reasons": e.finishReason ? [e.finishReason] : undefined,
-            "gen_ai.output.messages": state.recordOutputs
-              ? maskedAttr("gen_ai.output.messages", e.objectText)
+            "gen_ai.output.type": "json",
+            "gen_ai.input.messages": state.recordInputs
+              ? maskedAttr("gen_ai.input.messages", e.promptMessages)
               : undefined,
-            "gen_ai.client.operation.time_to_first_chunk":
-              e.msToFirstChunk != null ? e.msToFirstChunk / 1000 : undefined,
           }),
-        );
+        },
+        state.rootCtx,
+      );
 
-        if (e.finishReason === "error") {
-          span.setStatus({ code: SpanStatusCode.ERROR });
-        }
+      state.objectStep = { span, startedAt };
+    }),
 
-        span.end(endedAt);
-        state.childSpans.push(span);
-        state.objectStep = undefined;
-        state.stepMetrics.push({
-          operation: "chat",
-          durationSec: Math.max(endedAt.getTime() - startedAt.getTime(), 0) / 1000,
-          inputTokens,
-          outputTokens,
-          provider: state.provider,
-          requestModel: state.model,
-          responseModel: e.response?.modelId ?? null,
-        });
-      } catch (err) {
-        reportTelemetryError(onError, err);
+    onObjectStepEnd: callHook<V7ObjectStepEndEvent>((state, e) => {
+      if (!state.objectStep) return;
+      const endedAt = new Date();
+      const { span, startedAt } = state.objectStep;
+      const usage = e.usage;
+      const inputTokens = usage.inputTokens ?? null;
+      const outputTokens = usage.outputTokens ?? null;
+      state.responseModel = e.response?.modelId ?? state.responseModel;
+
+      span.setAttributes(
+        omitUndefined({
+          "gen_ai.response.model": e.response?.modelId ?? undefined,
+          "gen_ai.response.id": e.response?.id ?? undefined,
+          "gen_ai.usage.input_tokens": inputTokens ?? undefined,
+          "gen_ai.usage.output_tokens": outputTokens ?? undefined,
+          "gen_ai.usage.cache_read.input_tokens":
+            usage.inputTokenDetails?.cacheReadTokens ?? undefined,
+          "gen_ai.usage.cache_creation.input_tokens":
+            usage.inputTokenDetails?.cacheWriteTokens ?? undefined,
+          "gen_ai.usage.reasoning.output_tokens":
+            usage.outputTokenDetails?.reasoningTokens ?? undefined,
+          "gen_ai.response.finish_reasons": e.finishReason ? [e.finishReason] : undefined,
+          "gen_ai.output.messages": state.recordOutputs
+            ? maskedAttr("gen_ai.output.messages", e.objectText)
+            : undefined,
+          "gen_ai.client.operation.time_to_first_chunk":
+            e.msToFirstChunk != null ? e.msToFirstChunk / 1000 : undefined,
+        }),
+      );
+
+      if (e.finishReason === "error") {
+        span.setStatus({ code: SpanStatusCode.ERROR });
       }
-    },
+
+      span.end(endedAt);
+      state.childSpans.push(span);
+      state.objectStep = undefined;
+      state.stepMetrics.push({
+        operation: "chat",
+        durationSec: Math.max(endedAt.getTime() - startedAt.getTime(), 0) / 1000,
+        inputTokens,
+        outputTokens,
+        provider: state.provider,
+        requestModel: state.model,
+        responseModel: e.response?.modelId ?? null,
+      });
+    }),
 
     // Per doEmbed model call; embedMany may fire several (keyed by embedCallId).
-    onEmbedStart(event) {
-      try {
-        const state = stateOf(event);
+    onEmbedStart: callHook<V7EmbedCallStartEvent>((state, e) => {
+      const startedAt = new Date();
 
-        if (!state) return;
-        const e = event as V7EmbedCallStartEvent;
-        const startedAt = new Date();
-
-        const span = emitter.tracer.startSpan(
-          "embeddings",
-          {
-            startTime: startedAt,
-            kind: SpanKind.CLIENT,
-            attributes: omitUndefined({
-              ...conversationAttributes(state),
-              "gen_ai.operation.name": "embeddings",
-              "gen_ai.provider.name": providerLabel(e.provider ?? state.provider),
-              "gen_ai.request.model": e.modelId ?? state.model,
-            }),
-          },
-          state.rootCtx,
-        );
-
-        state.embedSpans.set(e.embedCallId, { span, startedAt });
-      } catch (err) {
-        reportTelemetryError(onError, err);
-      }
-    },
-
-    onEmbedEnd(event) {
-      try {
-        const state = stateOf(event);
-
-        if (!state) return;
-        const e = event as V7EmbedCallEndEvent;
-        const entry = state.embedSpans.get(e.embedCallId);
-
-        if (!entry) return;
-        const endedAt = new Date();
-        const inputTokens = e.usage?.tokens ?? null;
-
-        entry.span.setAttributes(
-          omitUndefined({
+      const span = emitter.tracer.startSpan(
+        "embeddings",
+        {
+          startTime: startedAt,
+          kind: SpanKind.CLIENT,
+          attributes: omitUndefined({
+            ...conversationAttributes(state),
             "gen_ai.operation.name": "embeddings",
             "gen_ai.provider.name": state.provider,
             "gen_ai.request.model": state.model,
-            "gen_ai.usage.input_tokens": inputTokens ?? undefined,
           }),
-        );
-        entry.span.end(endedAt);
-        state.childSpans.push(entry.span);
-        state.embedSpans.delete(e.embedCallId);
-        state.stepMetrics.push({
-          operation: "embeddings",
-          durationSec: Math.max(endedAt.getTime() - entry.startedAt.getTime(), 0) / 1000,
-          inputTokens,
-          outputTokens: null,
-          provider: state.provider,
-          requestModel: state.model,
-          responseModel: null,
-        });
-      } catch (err) {
-        reportTelemetryError(onError, err);
-      }
-    },
+        },
+        state.rootCtx,
+      );
 
-    onRerankStart(event) {
-      try {
-        const state = stateOf(event);
+      state.embedSpans.set(e.embedCallId, { span, startedAt });
+    }),
 
-        if (!state) return;
-        const startedAt = new Date();
-        const e = event as { provider?: string; modelId?: string };
+    onEmbedEnd: callHook<V7EmbedCallEndEvent>((state, e) => {
+      const entry = state.embedSpans.get(e.embedCallId);
 
-        const span = emitter.tracer.startSpan(
-          "rerank",
-          {
-            startTime: startedAt,
-            kind: SpanKind.CLIENT,
-            attributes: omitUndefined({
-              ...conversationAttributes(state),
-              "gen_ai.operation.name": "rerank",
-              "gen_ai.provider.name": providerLabel(e.provider ?? state.provider),
-              "gen_ai.request.model": e.modelId ?? state.model,
-            }),
-          },
-          state.rootCtx,
-        );
+      if (!entry) return;
+      const endedAt = new Date();
+      const inputTokens = e.usage?.tokens ?? null;
 
-        state.rerankSpan = { span, startedAt };
-      } catch (err) {
-        reportTelemetryError(onError, err);
-      }
-    },
+      if (inputTokens !== null) entry.span.setAttribute("gen_ai.usage.input_tokens", inputTokens);
 
-    onRerankEnd(event) {
-      try {
-        const state = stateOf(event);
+      entry.span.end(endedAt);
+      state.childSpans.push(entry.span);
+      state.embedSpans.delete(e.embedCallId);
+      state.stepMetrics.push({
+        operation: "embeddings",
+        durationSec: Math.max(endedAt.getTime() - entry.startedAt.getTime(), 0) / 1000,
+        inputTokens,
+        outputTokens: null,
+        provider: state.provider,
+        requestModel: state.model,
+        responseModel: null,
+      });
+    }),
 
-        if (!state?.rerankSpan) return;
-        const endedAt = new Date();
-        const { span, startedAt } = state.rerankSpan;
-        span.setAttributes(
-          omitUndefined({
+    onRerankStart: callHook((state) => {
+      const startedAt = new Date();
+
+      const span = emitter.tracer.startSpan(
+        "rerank",
+        {
+          startTime: startedAt,
+          kind: SpanKind.CLIENT,
+          attributes: omitUndefined({
+            ...conversationAttributes(state),
             "gen_ai.operation.name": "rerank",
             "gen_ai.provider.name": state.provider,
             "gen_ai.request.model": state.model,
           }),
-        );
-        span.end(endedAt);
-        state.childSpans.push(span);
-        state.rerankSpan = undefined;
-        state.stepMetrics.push({
-          operation: "rerank",
-          durationSec: Math.max(endedAt.getTime() - startedAt.getTime(), 0) / 1000,
-          inputTokens: null,
-          outputTokens: null,
-          provider: state.provider,
-          requestModel: state.model,
-          responseModel: null,
-        });
-      } catch (err) {
-        reportTelemetryError(onError, err);
-      }
-    },
+        },
+        state.rootCtx,
+      );
+
+      state.rerankSpan = { span, startedAt };
+    }),
+
+    onRerankEnd: callHook((state) => {
+      if (!state.rerankSpan) return;
+      const endedAt = new Date();
+      const { span, startedAt } = state.rerankSpan;
+      span.end(endedAt);
+      state.childSpans.push(span);
+      state.rerankSpan = undefined;
+      state.stepMetrics.push({
+        operation: "rerank",
+        durationSec: Math.max(endedAt.getTime() - startedAt.getTime(), 0) / 1000,
+        inputTokens: null,
+        outputTokens: null,
+        provider: state.provider,
+        requestModel: state.model,
+        responseModel: null,
+      });
+    }),
 
     experimental_onEvaluateStart(event) {
       try {
@@ -1800,7 +1596,7 @@ function createV7Hooks(
 
         if (callIdOf(e) === undefined) return;
         const startedAt = new Date();
-        const runtime = readRuntimeContext(e.runtimeContext);
+        const runtime = readMetadata(e.runtimeContext);
 
         const rootSpan = emitter.tracer.startSpan(
           e.functionId || "evaluate",
@@ -1843,75 +1639,61 @@ function createV7Hooks(
       }
     },
 
-    experimental_onEvaluationModelCallStart(event) {
-      try {
-        const state = stateOf(event);
+    experimental_onEvaluationModelCallStart: callHook((state) => {
+      const startedAt = new Date();
 
-        if (!state) return;
-        const startedAt = new Date();
-
-        const span = emitter.tracer.startSpan(
-          "evaluate",
-          {
-            startTime: startedAt,
-            kind: SpanKind.CLIENT,
-            attributes: omitUndefined({
-              ...conversationAttributes(state),
-              "gen_ai.operation.name": "evaluate",
-              "gen_ai.provider.name": state.provider,
-              "gen_ai.request.model": state.model,
-              "gen_ai.input.messages": state.recordInputs
-                ? maskedAttr("gen_ai.input.messages", state.rootInput)
-                : undefined,
-            }),
-          },
-          state.rootCtx,
-        );
-
-        state.evaluationSpan = { span, startedAt };
-      } catch (err) {
-        reportTelemetryError(onError, err);
-      }
-    },
-
-    experimental_onEvaluationModelCallEnd(event) {
-      try {
-        const state = stateOf(event);
-
-        if (!state?.evaluationSpan) return;
-        const e = event as V7EvaluationModelCallEndEvent;
-        const endedAt = new Date();
-        const { span, startedAt } = state.evaluationSpan;
-        const inputTokens = e.usage?.inputTokens ?? null;
-        const outputTokens = e.usage?.outputTokens ?? null;
-        state.responseModel = e.response?.modelId ?? state.responseModel;
-        span.setAttributes(
-          omitUndefined({
-            "gen_ai.response.model": e.response?.modelId,
-            "gen_ai.response.id": e.response?.id,
-            "gen_ai.usage.input_tokens": inputTokens ?? undefined,
-            "gen_ai.usage.output_tokens": outputTokens ?? undefined,
-            "gen_ai.output.messages": state.recordOutputs
-              ? maskedAttr("gen_ai.output.messages", e.answers)
+      const span = emitter.tracer.startSpan(
+        "evaluate",
+        {
+          startTime: startedAt,
+          kind: SpanKind.CLIENT,
+          attributes: omitUndefined({
+            ...conversationAttributes(state),
+            "gen_ai.operation.name": "evaluate",
+            "gen_ai.provider.name": state.provider,
+            "gen_ai.request.model": state.model,
+            "gen_ai.input.messages": state.recordInputs
+              ? maskedAttr("gen_ai.input.messages", state.rootInput)
               : undefined,
           }),
-        );
-        span.end(endedAt);
-        state.childSpans.push(span);
-        state.evaluationSpan = undefined;
-        state.stepMetrics.push({
-          operation: "evaluate",
-          durationSec: Math.max(endedAt.getTime() - startedAt.getTime(), 0) / 1000,
-          inputTokens,
-          outputTokens,
-          provider: state.provider,
-          requestModel: state.model,
-          responseModel: e.response?.modelId ?? null,
-        });
-      } catch (err) {
-        reportTelemetryError(onError, err);
-      }
-    },
+        },
+        state.rootCtx,
+      );
+
+      state.evaluationSpan = { span, startedAt };
+    }),
+
+    experimental_onEvaluationModelCallEnd: callHook<V7EvaluationModelCallEndEvent>((state, e) => {
+      if (!state.evaluationSpan) return;
+      const endedAt = new Date();
+      const { span, startedAt } = state.evaluationSpan;
+      const inputTokens = e.usage?.inputTokens ?? null;
+      const outputTokens = e.usage?.outputTokens ?? null;
+      state.responseModel = e.response?.modelId ?? state.responseModel;
+      span.setAttributes(
+        omitUndefined({
+          "gen_ai.response.model": e.response?.modelId,
+          "gen_ai.response.id": e.response?.id,
+          "gen_ai.usage.input_tokens": inputTokens ?? undefined,
+          "gen_ai.usage.output_tokens": outputTokens ?? undefined,
+          "gen_ai.output.messages": state.recordOutputs
+            ? maskedAttr("gen_ai.output.messages", e.answers)
+            : undefined,
+        }),
+      );
+      span.end(endedAt);
+      state.childSpans.push(span);
+      state.evaluationSpan = undefined;
+      state.stepMetrics.push({
+        operation: "evaluate",
+        durationSec: Math.max(endedAt.getTime() - startedAt.getTime(), 0) / 1000,
+        inputTokens,
+        outputTokens,
+        provider: state.provider,
+        requestModel: state.model,
+        responseModel: e.response?.modelId ?? null,
+      });
+    }),
 
     async experimental_onEvaluateEnd(event) {
       try {
@@ -1988,13 +1770,7 @@ function createV7Hooks(
           );
 
           if (hasError) {
-            root.setStatus({ code: SpanStatusCode.ERROR });
-            root.setAttribute("error.type", finishReason);
-            root.addEvent("exception", {
-              "exception.type": finishReason,
-              "exception.message": `Generation failed (${finishReason})`,
-              "log.severity_number": SEVERITY_ERROR,
-            });
+            markSpanFailed(root, finishReason, `Generation failed (${finishReason})`);
           }
         } else if (state.opKind === "object") {
           root.setAttributes(
@@ -2021,13 +1797,7 @@ function createV7Hooks(
                 : `Generation failed (${e.finishReason})`,
             );
 
-            root.setStatus({ code: SpanStatusCode.ERROR });
-            root.setAttribute("error.type", errorType);
-            root.addEvent("exception", {
-              "exception.type": errorType,
-              "exception.message": message,
-              "log.severity_number": SEVERITY_ERROR,
-            });
+            markSpanFailed(root, errorType, message);
           }
         } else if (state.opKind === "embed") {
           root.setAttributes(
@@ -2088,7 +1858,8 @@ function createV7Hooks(
             ...rootBaseAttributes(state),
           }),
         );
-        markSpanFailed(state.rootSpan, errorType, message, endedAt);
+        markSpanFailed(state.rootSpan, errorType, message);
+        state.rootSpan.end(endedAt);
         await finishCall(state, callId);
       } catch (err) {
         reportTelemetryError(onError, err);

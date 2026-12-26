@@ -1,16 +1,7 @@
 import type { Sampler } from "@opentelemetry/sdk-trace-base";
 import { warnMissingApiKey } from "@telemetry-dev/otel";
 
-export type TelemetryError =
-  | Error
-  | string
-  | number
-  | boolean
-  | bigint
-  | null
-  | undefined
-  | { [key: string]: TelemetryError }
-  | TelemetryError[];
+export type TelemetryError = Error | string;
 
 export interface TelemetryDevOptions {
   /** telemetry.dev ingest key (`td_live_…`). Falls back to `TELEMETRY_DEV_API_KEY`. When absent the integration is a no-op that warns once per process. */
