@@ -29,6 +29,10 @@ __version__ = "0.2.10"
 ProviderResolver = Callable[[object | None], str]
 RequestMapper = Callable[[Mapping[str, Any]], tuple[str, dict[str, Any]]]
 ResponseMapper = Callable[[Any], dict[str, Any]]
+WrapperFactory = Callable[
+    [Callable[..., Any], str, RequestMapper, ResponseMapper, ProviderResolver, bool],
+    Callable[..., Any],
+]
 
 _WRAPPED_ATTR = "_telemetry_dev_openai_wrapped"
 _ORIGINAL_ATTR = "_telemetry_dev_openai_original"
@@ -709,12 +713,12 @@ def _batch_response(response: Any) -> dict[str, Any]:
     return {"attributes": attrs or None}
 
 
-def _batch_params(args: tuple[Any, ...], kwargs: Mapping[str, Any]) -> dict[str, Any]:
+def _id_params(args: tuple[Any, ...], kwargs: Mapping[str, Any], name: str) -> dict[str, Any]:
     params = dict(kwargs)
-    if "batch_id" not in params:
+    if name not in params:
         offset = 1 if args and hasattr(args[0], "_client") else 0
         if len(args) > offset:
-            params["batch_id"] = args[offset]
+            params[name] = args[offset]
     return params
 
 
@@ -2822,7 +2826,8 @@ def _wrap_sync(
         injected = False
         if operation == "chat" and streaming and inject_usage:
             call_kwargs, injected = _inject_chat_usage(call_kwargs)
-        handle, end, started_at = _start_span(call_kwargs, request_mapper, provider(resource))
+        params = _id_params(args, call_kwargs, "batch_id") if operation == "batch" else call_kwargs
+        handle, end, started_at = _start_span(params, request_mapper, provider(resource))
         try:
             result = original(*args, **call_kwargs)
         except BaseException as exc:
@@ -2858,7 +2863,8 @@ def _wrap_async(
         injected = False
         if operation == "chat" and streaming and inject_usage:
             call_kwargs, injected = _inject_chat_usage(call_kwargs)
-        handle, end, started_at = _start_span(call_kwargs, request_mapper, provider(resource))
+        params = _id_params(args, call_kwargs, "batch_id") if operation == "batch" else call_kwargs
+        handle, end, started_at = _start_span(params, request_mapper, provider(resource))
         try:
             result = await original(*args, **call_kwargs)
         except BaseException as exc:
@@ -2878,82 +2884,11 @@ def _wrap_async(
     return wrapper
 
 
-def _wrap_sync_batch(
-    original: Callable[..., Any],
-    operation: str,
-    request_mapper: RequestMapper,
-    response_mapper: ResponseMapper,
-    provider: ProviderResolver,
-    inject_usage: bool,
-) -> Callable[..., Any]:
-    del operation, inject_usage
-
-    @wraps(original)
-    def wrapper(*args: Any, **kwargs: Any) -> Any:
-        resource = args[0] if args and hasattr(args[0], "_client") else None
-        handle, end, _started_at = _start_span(
-            _batch_params(args, kwargs), request_mapper, provider(resource)
-        )
-        try:
-            result = original(*args, **kwargs)
-        except BaseException as exc:
-            end(error=exc)
-            raise
-        _end_mapped_response(handle, end, response_mapper, result)
-        return result
-
-    setattr(wrapper, _WRAPPED_ATTR, True)
-    setattr(wrapper, _ORIGINAL_ATTR, original)
-    return wrapper
-
-
-def _wrap_async_batch(
-    original: Callable[..., Any],
-    operation: str,
-    request_mapper: RequestMapper,
-    response_mapper: ResponseMapper,
-    provider: ProviderResolver,
-    inject_usage: bool,
-) -> Callable[..., Any]:
-    del operation, inject_usage
-
-    @wraps(original)
-    async def wrapper(*args: Any, **kwargs: Any) -> Any:
-        resource = args[0] if args and hasattr(args[0], "_client") else None
-        handle, end, _started_at = _start_span(
-            _batch_params(args, kwargs), request_mapper, provider(resource)
-        )
-        try:
-            result = await original(*args, **kwargs)
-        except BaseException as exc:
-            end(error=exc)
-            raise
-        _end_mapped_response(handle, end, response_mapper, result)
-        return result
-
-    setattr(wrapper, _WRAPPED_ATTR, True)
-    setattr(wrapper, _ORIGINAL_ATTR, original)
-    return wrapper
-
-
 def _responses_retrieve_request(params: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
     return (
         "chat unknown",
-        _clean_fields(
-            {
-                "type": "generation",
-                "response_id": _string(params.get("response_id")),
-            }
-        ),
+        {"type": "generation", "response_id": _string(params.get("response_id"))},
     )
-
-
-def _retrieve_response_id(args: tuple[Any, ...], kwargs: Mapping[str, Any]) -> Any:
-    if "response_id" in kwargs:
-        return kwargs["response_id"]
-    if args and hasattr(args[0], "_client"):
-        return args[1] if len(args) > 1 else None
-    return args[0] if args else None
 
 
 def _wrap_sync_retrieve(
@@ -2971,7 +2906,7 @@ def _wrap_sync_retrieve(
         if kwargs.get("stream") is not True:
             return original(*args, **kwargs)
         resource = args[0] if args and hasattr(args[0], "_client") else None
-        params = {**kwargs, "response_id": _retrieve_response_id(args, kwargs)}
+        params = _id_params(args, kwargs, "response_id")
         handle, end, started_at = _start_span(params, request_mapper, provider(resource))
         try:
             result = original(*args, **kwargs)
@@ -3000,7 +2935,7 @@ def _wrap_async_retrieve(
         if kwargs.get("stream") is not True:
             return await original(*args, **kwargs)
         resource = args[0] if args and hasattr(args[0], "_client") else None
-        params = {**kwargs, "response_id": _retrieve_response_id(args, kwargs)}
+        params = _id_params(args, kwargs, "response_id")
         handle, end, started_at = _start_span(params, request_mapper, provider(resource))
         try:
             result = await original(*args, **kwargs)
@@ -3017,10 +2952,7 @@ def _wrap_async_retrieve(
 def _patch_instance(
     resource: object,
     method: str,
-    wrapper_factory: Callable[
-        [Callable[..., Any], str, RequestMapper, ResponseMapper, ProviderResolver, bool],
-        Callable[..., Any],
-    ],
+    wrapper_factory: WrapperFactory,
     operation: str,
     request_mapper: RequestMapper,
     response_mapper: ResponseMapper,
@@ -3052,10 +2984,7 @@ def _patch_instance(
 def _patch_class(
     cls: type[Any],
     method: str,
-    wrapper_factory: Callable[
-        [Callable[..., Any], str, RequestMapper, ResponseMapper, ProviderResolver, bool],
-        Callable[..., Any],
-    ],
+    wrapper_factory: WrapperFactory,
     operation: str,
     request_mapper: RequestMapper,
     response_mapper: ResponseMapper,
@@ -3076,109 +3005,81 @@ def _patch_class(
     setattr(cls, method, wrapped)
 
 
+def _patch_methods(
+    patch: Callable[[Any, str, WrapperFactory, str, RequestMapper, ResponseMapper, bool], None],
+    async_mode: bool,
+    inject_usage: bool,
+    *,
+    completions: Any,
+    responses: Any,
+    embeddings: Any,
+    images: Any,
+    speech: Any,
+    transcriptions: Any,
+    translations: Any,
+    batches: Any,
+) -> None:
+    wrap = _wrap_async if async_mode else _wrap_sync
+    wrap_retrieve = _wrap_async_retrieve if async_mode else _wrap_sync_retrieve
+    image_request = _media_request("image", "image")
+    for target, method, factory, operation, request_mapper, response_mapper in (
+        (completions, "create", wrap, "chat", _chat_request, _chat_response),
+        (completions, "parse", wrap, "chat", _chat_request, _chat_response),
+        (responses, "create", wrap, "responses", _responses_request, _responses_response),
+        (responses, "parse", wrap, "responses", _responses_request, _responses_response),
+        (
+            responses,
+            "retrieve",
+            wrap_retrieve,
+            "responses",
+            _responses_retrieve_request,
+            _responses_response,
+        ),
+        (embeddings, "create", wrap, "embeddings", _embeddings_request, _embeddings_response),
+        (images, "generate", wrap, "media", image_request, _media_response),
+        (images, "edit", wrap, "media", image_request, _media_response),
+        (images, "create_variation", wrap, "media", image_request, _media_response),
+        (speech, "create", wrap, "media", _media_request("speech", "speech"), _media_response),
+        (
+            transcriptions,
+            "create",
+            wrap,
+            "media",
+            _media_request("transcription", "text"),
+            _text_media_response,
+        ),
+        (
+            translations,
+            "create",
+            wrap,
+            "media",
+            _media_request("translation", "text"),
+            _text_media_response,
+        ),
+        (batches, "create", wrap, "batch", _batch_request("create"), _batch_response),
+        (batches, "retrieve", wrap, "batch", _batch_request("retrieve"), _batch_response),
+        (batches, "cancel", wrap, "batch", _batch_request("cancel"), _batch_response),
+    ):
+        patch(target, method, factory, operation, request_mapper, response_mapper, inject_usage)
+
+
 def wrap_openai(client: _T, *, inject_stream_usage: bool = False) -> _T:
     if getattr(client, _WRAPPED_ATTR, False):
         return client
     dynamic_client = cast(Any, client)
-    async_client = isinstance(client, openai.AsyncOpenAI)
-    wrapper_factory = _wrap_async if async_client else _wrap_sync
-    _patch_instance(
-        client.chat.completions,  # type: ignore[attr-defined]
-        "create",
-        wrapper_factory,
-        "chat",
-        _chat_request,
-        _chat_response,
+    _patch_methods(
+        _patch_instance,
+        isinstance(client, openai.AsyncOpenAI),
         inject_stream_usage,
+        completions=dynamic_client.chat.completions,
+        responses=dynamic_client.responses,
+        embeddings=dynamic_client.embeddings,
+        images=dynamic_client.images,
+        speech=dynamic_client.audio.speech,
+        transcriptions=dynamic_client.audio.transcriptions,
+        translations=dynamic_client.audio.translations,
+        batches=dynamic_client.batches,
     )
-    _patch_instance(
-        client.chat.completions,  # type: ignore[attr-defined]
-        "parse",
-        wrapper_factory,
-        "chat",
-        _chat_request,
-        _chat_response,
-        inject_stream_usage,
-    )
-    _patch_instance(
-        client.responses,  # type: ignore[attr-defined]
-        "create",
-        wrapper_factory,
-        "responses",
-        _responses_request,
-        _responses_response,
-        inject_stream_usage,
-    )
-    _patch_instance(
-        client.responses,  # type: ignore[attr-defined]
-        "retrieve",
-        _wrap_async_retrieve if async_client else _wrap_sync_retrieve,
-        "responses",
-        _responses_retrieve_request,
-        _responses_response,
-        inject_stream_usage,
-    )
-    _patch_instance(
-        client.responses,  # type: ignore[attr-defined]
-        "parse",
-        wrapper_factory,
-        "responses",
-        _responses_request,
-        _responses_response,
-        inject_stream_usage,
-    )
-    _patch_instance(
-        client.embeddings,  # type: ignore[attr-defined]
-        "create",
-        wrapper_factory,
-        "embeddings",
-        _embeddings_request,
-        _embeddings_response,
-        inject_stream_usage,
-    )
-    for method in ("generate", "edit", "create_variation"):
-        _patch_instance(
-            dynamic_client.images,
-            method,
-            wrapper_factory,
-            "media",
-            _media_request("image", "image"),
-            _media_response,
-            False,
-        )  # type: ignore[attr-defined]
-    _patch_instance(
-        dynamic_client.audio.speech,
-        "create",
-        wrapper_factory,
-        "media",
-        _media_request("speech", "speech"),
-        _media_response,
-        False,
-    )  # type: ignore[attr-defined]
-    for resource, endpoint in (
-        (dynamic_client.audio.transcriptions, "transcription"),
-        (dynamic_client.audio.translations, "translation"),
-    ):
-        _patch_instance(
-            resource,
-            "create",
-            wrapper_factory,
-            "media",
-            _media_request(endpoint, "text"),
-            _text_media_response,
-            False,
-        )
-    batch_wrapper = _wrap_async_batch if async_client else _wrap_sync_batch
-    for method in ("create", "retrieve", "cancel"):
-        _patch_instance(
-            dynamic_client.batches,
-            method,
-            batch_wrapper,
-            "batch",
-            _batch_request(method),
-            _batch_response,
-            False,
-        )
     setattr(client, _WRAPPED_ATTR, True)
     return client
 
@@ -3188,93 +3089,32 @@ def instrument_openai(*, inject_stream_usage: bool = False) -> None:
     with _install_lock:
         if _installed:
             return
-        for cls, wrapper_factory in (
-            (Completions, _wrap_sync),
-            (AsyncCompletions, _wrap_async),
-        ):
-            for method in ("create", "parse"):
-                _patch_class(
-                    cls,
-                    method,
-                    wrapper_factory,
-                    "chat",
-                    _chat_request,
-                    _chat_response,
-                    inject_stream_usage,
-                )
-        for cls, wrapper_factory, retrieve_factory in (
-            (Responses, _wrap_sync, _wrap_sync_retrieve),
-            (AsyncResponses, _wrap_async, _wrap_async_retrieve),
-        ):
-            for method, factory, request_mapper in (
-                ("create", wrapper_factory, _responses_request),
-                ("retrieve", retrieve_factory, _responses_retrieve_request),
-                ("parse", wrapper_factory, _responses_request),
-            ):
-                _patch_class(
-                    cls,
-                    method,
-                    factory,
-                    "responses",
-                    request_mapper,
-                    _responses_response,
-                    inject_stream_usage,
-                )
-        for cls, wrapper_factory in (
-            (Embeddings, _wrap_sync),
-            (AsyncEmbeddings, _wrap_async),
-        ):
-            _patch_class(
-                cls,
-                "create",
-                wrapper_factory,
-                "embeddings",
-                _embeddings_request,
-                _embeddings_response,
-                inject_stream_usage,
-            )
-        for cls, wrapper_factory in ((Images, _wrap_sync), (AsyncImages, _wrap_async)):
-            for method in ("generate", "edit", "create_variation"):
-                _patch_class(
-                    cls,
-                    method,
-                    wrapper_factory,
-                    "media",
-                    _media_request("image", "image"),
-                    _media_response,
-                    False,
-                )
-        for cls, wrapper_factory, endpoint, output_type in (
-            (Speech, _wrap_sync, "speech", "speech"),
-            (AsyncSpeech, _wrap_async, "speech", "speech"),
-            (Transcriptions, _wrap_sync, "transcription", "text"),
-            (AsyncTranscriptions, _wrap_async, "transcription", "text"),
-            (Translations, _wrap_sync, "translation", "text"),
-            (AsyncTranslations, _wrap_async, "translation", "text"),
-        ):
-            _patch_class(
-                cls,
-                "create",
-                wrapper_factory,
-                "media",
-                _media_request(endpoint, output_type),
-                _text_media_response if output_type == "text" else _media_response,
-                False,
-            )
-        for cls, wrapper_factory in (
-            (Batches, _wrap_sync_batch),
-            (AsyncBatches, _wrap_async_batch),
-        ):
-            for method in ("create", "retrieve", "cancel"):
-                _patch_class(
-                    cls,
-                    method,
-                    wrapper_factory,
-                    "batch",
-                    _batch_request(method),
-                    _batch_response,
-                    False,
-                )
+        _patch_methods(
+            _patch_class,
+            False,
+            inject_stream_usage,
+            completions=Completions,
+            responses=Responses,
+            embeddings=Embeddings,
+            images=Images,
+            speech=Speech,
+            transcriptions=Transcriptions,
+            translations=Translations,
+            batches=Batches,
+        )
+        _patch_methods(
+            _patch_class,
+            True,
+            inject_stream_usage,
+            completions=AsyncCompletions,
+            responses=AsyncResponses,
+            embeddings=AsyncEmbeddings,
+            images=AsyncImages,
+            speech=AsyncSpeech,
+            transcriptions=AsyncTranscriptions,
+            translations=AsyncTranslations,
+            batches=AsyncBatches,
+        )
         _installed = True
 
 
