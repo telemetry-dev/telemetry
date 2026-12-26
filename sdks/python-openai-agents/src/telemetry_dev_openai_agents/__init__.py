@@ -114,10 +114,6 @@ class _Fields:
     values: dict[str, Any] = field(default_factory=lambda: {})
     attributes: _Attributes = field(default_factory=lambda: {})
 
-    def merge(self, other: _Fields) -> None:
-        self.values.update(other.values)
-        self.attributes.update(other.attributes)
-
     def content(self, input: Any, output: Any) -> None:
         """Sets input and output that the span recorded: the core SDK would send None as "null"."""
         if input is not None:
@@ -366,50 +362,45 @@ def instrument_sandbox_client(client: _Client) -> _Client:
         if original is None:
             continue
 
-        def wrapper(*args: Any, __original: Any = original, **kwargs: Any) -> Any:
-            async def run() -> Any:
-                session = await __original(*args, **kwargs)
-                try:
-                    span = get_current_span()
-                    if session is not None and span is not None:
-                        with _sandbox_sessions_lock:
-                            if len(_sandbox_sessions) >= MAX_OPEN_SPANS:
-                                del _sandbox_sessions[next(iter(_sandbox_sessions))]
-                            _sandbox_sessions[span.span_id] = session
-                except Exception:
-                    # Telemetry must never fail creating or resuming a sandbox.
-                    pass
-                return session
-
-            return run()
+        async def wrapper(*args: Any, __original: Any = original, **kwargs: Any) -> Any:
+            session = await __original(*args, **kwargs)
+            try:
+                span = get_current_span()
+                if session is not None and span is not None:
+                    with _sandbox_sessions_lock:
+                        if len(_sandbox_sessions) >= MAX_OPEN_SPANS:
+                            del _sandbox_sessions[next(iter(_sandbox_sessions))]
+                        _sandbox_sessions[span.span_id] = session
+            except Exception:
+                # Telemetry must never fail creating or resuming a sandbox.
+                pass
+            return session
 
         setattr(client, method, wrapper)
     return client
 
 
-def _sandbox_span_end(data: Any, sandbox: _Attributes | None) -> _Fields:
+def _sandbox_span_end(data: Any, sandbox: _Attributes | None) -> _Attributes:
     """The ``sandbox.*`` attributes of a span: the sandbox of its agent, and for the sandbox spans
     themselves their operation and exit code."""
-    fields = _Fields()
-    if sandbox is not None:
-        fields.attributes.update(sandbox)
+    attributes = dict(sandbox or {})
     if data.type != "custom" or not data.name.startswith(_SANDBOX_SPAN_PREFIX):
-        return fields
-    fields.attributes["sandbox.operation"] = data.name[len(_SANDBOX_SPAN_PREFIX) :]
+        return attributes
+    attributes["sandbox.operation"] = data.name[len(_SANDBOX_SPAN_PREFIX) :]
     exit_code = _int(_get(data.data, "process.exit.code"))
     if data.name == "sandbox.exec" and exit_code is not None:
-        fields.attributes["process.exit.code"] = exit_code
-    return fields
+        attributes["process.exit.code"] = exit_code
+    return attributes
 
 
-def _command_tool_end(data: Any) -> _Fields:
-    fields = _Fields()
+def _command_tool_end(data: Any) -> _Attributes:
+    attributes: _Attributes = {}
     if data.type == "function" and data.name in _SANDBOX_COMMAND_TOOLS:
         exit_code = _exit_code_of(data.output)
         # A non-zero exit is recorded, not raised: `grep` exits 1 when nothing matches.
         if exit_code is not None:
-            fields.attributes["process.exit.code"] = exit_code
-    return fields
+            attributes["process.exit.code"] = exit_code
+    return attributes
 
 
 def _report(exc: BaseException) -> None:
@@ -621,8 +612,8 @@ class TelemetryDevProcessor(TracingProcessor):
                 # A model call that ran a hosted tool records that container instead.
                 if "sandbox.provider" in fields.attributes:
                     sandbox = None
-                fields.merge(_sandbox_span_end(data, sandbox))
-                fields.merge(_command_tool_end(data))
+                fields.attributes.update(_sandbox_span_end(data, sandbox))
+                fields.attributes.update(_command_tool_end(data))
                 if tool_call_id:
                     fields.values["tool_call_id"] = tool_call_id
                 end_time = _time(span.ended_at)
