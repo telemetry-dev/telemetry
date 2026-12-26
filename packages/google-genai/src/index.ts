@@ -46,15 +46,6 @@ const WRAPPED = Symbol("telemetry.dev.google-genai.wrapped");
 const ORIGINAL = Symbol("telemetry.dev.google-genai.original");
 const wrappedClients = new WeakSet<object>();
 
-// Older cores enforce captureOutput and masking when the span ends but expose no policy, so
-// withhold incomplete output from their mask. Retention uses the fixed stream bounds either way;
-// maxAttributeLength is only here to satisfy the policy type.
-const LEGACY_CAPTURE_POLICY: NonNullable<SpanHandle["capturePolicy"]> = {
-  output: true,
-  mask: true,
-  maxAttributeLength: 65_536,
-};
-
 const usageCollectorModels = new WeakSet<object>();
 const AlsCtor = loadAls();
 
@@ -1034,7 +1025,7 @@ function capturesWithMask(span: SpanHandle): boolean {
 }
 
 // Cores older than captureMasked expose no mask policy before a span starts; treat them as
-// masked, like LEGACY_CAPTURE_POLICY. A namespace read keeps them loadable without the export.
+// masked, like capturesWithMask. A namespace read keeps them loadable without the export.
 function captureMaskedBeforeStart(): boolean {
   const read = (telemetrySdk as { captureMasked?: () => boolean }).captureMasked;
 
@@ -1759,7 +1750,7 @@ function createObservedStream(
   requestInputCut = false,
 ): AsyncGenerator<unknown> {
   const iterator = source[Symbol.asyncIterator]();
-  const masked = (span.capturePolicy ?? LEGACY_CAPTURE_POLICY).mask;
+  const masked = capturesWithMask(span);
   const reportError = createSpanErrorReporter(span);
   const aggregator = new StreamAggregator(requestInput, requestInputCut, masked, reportError);
   let sawFirst = false;

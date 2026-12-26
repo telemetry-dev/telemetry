@@ -234,7 +234,7 @@ function isCut(fields: SpanFields | undefined): boolean {
 }
 
 // Cores older than captureMasked expose no mask policy before a span starts; treat them as
-// masked, like LEGACY_CAPTURE_POLICY. A namespace read keeps them loadable without the export.
+// masked, like capturesWithMask. A namespace read keeps them loadable without the export.
 export function captureMaskedBeforeStart(): boolean {
   const read = (telemetrySdk as { captureMasked?: () => boolean }).captureMasked;
 
@@ -418,15 +418,6 @@ export function parseJson<T>(value: T, strict = false): JsonValue {
 export const STREAM_CAPTURE_MAX_ITEMS = 1_000;
 const CAPTURE_TRUNCATED_ATTRIBUTE = "telemetry.dev.capture.truncated";
 
-// Older cores enforce captureOutput and masking when the span ends but expose no policy, so
-// withhold incomplete output from their mask. Retention uses the stream bounds either way;
-// maxAttributeLength is only here to satisfy the policy type.
-const LEGACY_CAPTURE_POLICY: NonNullable<SpanHandle["capturePolicy"]> = {
-  output: true,
-  mask: true,
-  maxAttributeLength: 65_536,
-};
-
 /**
  * A stream state's share of the shared stream bound. After the first output value that does not
  * fit, it accepts nothing more, so the kept output is a prefix of the stream; metadata that does
@@ -523,7 +514,7 @@ function finishStream(
   fields.attributes = { ...fields.attributes, [CAPTURE_TRUNCATED_ATTRIBUTE]: true };
   const outputTruncated = state.outputTruncated?.() ?? state.retention.truncated;
 
-  if ((span.capturePolicy ?? LEGACY_CAPTURE_POLICY).mask && (interrupted || outputTruncated)) {
+  if (capturesWithMask(span) && (interrupted || outputTruncated)) {
     delete fields.output;
   }
 

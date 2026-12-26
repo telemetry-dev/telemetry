@@ -30,16 +30,9 @@ const TERMINAL_RESPONSE_EVENTS = new Set([
 ]);
 
 // Older cores enforce captureOutput and masking when the span ends but expose no policy, so
-// withhold incomplete output from their mask. Retention uses the fixed stream bounds either way;
-// maxAttributeLength is only here to satisfy the policy type.
-const LEGACY_CAPTURE_POLICY: NonNullable<SpanHandle["capturePolicy"]> = {
-  output: true,
-  mask: true,
-  maxAttributeLength: 65_536,
-};
-
+// withhold incomplete output from their mask.
 function maskOutputWhenIncomplete(span: SpanHandle): boolean {
-  return (span.capturePolicy ?? LEGACY_CAPTURE_POLICY).mask;
+  return span.capturePolicy?.mask ?? true;
 }
 
 function markCaptureIncomplete(fields: SpanFields, maskOutput: boolean): SpanFields {
