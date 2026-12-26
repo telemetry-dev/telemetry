@@ -1,5 +1,3 @@
-import { createServer, type RequestListener } from "node:http";
-import type { AddressInfo } from "node:net";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 
@@ -19,14 +17,7 @@ import {
   updateActiveSpan,
   withPrompt,
 } from "../src/index.ts";
-import { captureProbeAnswer, setup } from "./helpers.ts";
-
-interface Call {
-  url: URL;
-  init: RequestInit | undefined;
-}
-
-type Reply = Record<string, unknown> | Response | Promise<Response> | Error;
+import { captureProbeAnswer, fakeFetch, serve, setup } from "./helpers.ts";
 
 let baseCount = 0;
 
@@ -35,25 +26,6 @@ function newBaseUrl(): string {
   baseCount += 1;
 
   return `https://ingest-${baseCount}.test`;
-}
-
-function fakeFetch(...replies: Reply[]) {
-  const calls: Call[] = [];
-
-  const fetch = vi.fn(async (input: string | URL, init?: RequestInit) => {
-    calls.push({ url: new URL(input), init });
-    const reply = replies.length > 1 ? replies.shift()! : replies[0]!;
-
-    if (reply instanceof Error) throw reply;
-
-    if (reply instanceof Response) return reply.clone();
-
-    if (reply instanceof Promise) return (await reply).clone();
-
-    return Response.json(reply);
-  });
-
-  return { fetch: fetch as unknown as typeof globalThis.fetch, calls };
 }
 
 function reply(overrides: Record<string, unknown> = {}): Record<string, unknown> {
@@ -88,20 +60,6 @@ function deferred(): { promise: Promise<Response>; resolve: (response: Response)
   });
 
   return { promise, resolve };
-}
-
-async function serve(handler: RequestListener): Promise<{ url: string; close: () => void }> {
-  const server = createServer(handler);
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const { port } = server.address() as AddressInfo;
-
-  return {
-    url: `http://127.0.0.1:${port}`,
-    close: () => {
-      server.closeAllConnections();
-      server.close();
-    },
-  };
 }
 
 beforeEach(() => {
@@ -560,12 +518,7 @@ test("one session keeps one version of a gradual rollout", async () => {
 });
 
 test("compile fills variables and expands placeholders", async () => {
-  const { fetch } = fakeFetch(reply());
-  const prompt = await getPrompt("support/reply", {
-    apiKey: "td_live_a",
-    baseUrl: newBaseUrl(),
-    fetch,
-  });
+  const prompt = await promptOf({});
 
   const history = [
     { role: "user" as const, content: "Hi {{tone}}" },
@@ -588,13 +541,8 @@ test("compile fills variables and expands placeholders", async () => {
     content: "true",
   });
 
-  const { fetch: prototypeFetch } = fakeFetch(
-    reply({ messages: [{ role: "user", content: "{{__proto__}}{{constructor}}" }] }),
-  );
-  const tricky = await getPrompt("support/reply", {
-    apiKey: "td_live_a",
-    baseUrl: newBaseUrl(),
-    fetch: prototypeFetch,
+  const tricky = await promptOf({
+    messages: [{ role: "user", content: "{{__proto__}}{{constructor}}" }],
   });
   expect(tricky.compile()).toEqual([{ role: "user", content: "" }]);
 
@@ -608,12 +556,7 @@ test("compile fills variables and expands placeholders", async () => {
 
 test("withPrompt stamps model-call spans in scope and no others", async () => {
   const { spans } = setup();
-  const { fetch } = fakeFetch(reply());
-  const prompt = await getPrompt("support/reply", {
-    apiKey: "td_live_a",
-    baseUrl: newBaseUrl(),
-    fetch,
-  });
+  const prompt = await promptOf({});
 
   startSpan("before", { type: "generation" }).end();
   const outside = startSpan("outside");
@@ -657,12 +600,7 @@ test.each(["before", "inside"])(
   "each task records its own variables when it compiles a shared prompt %s withPrompt",
   async (where) => {
     const { spans } = setup();
-    const { fetch } = fakeFetch(reply());
-    const prompt = await getPrompt("support/reply", {
-      apiKey: "td_live_a",
-      baseUrl: newBaseUrl(),
-      fetch,
-    });
+    const prompt = await promptOf({});
 
     const task = async (name: string, customerMessage: string, wait: Promise<void>) => {
       if (where === "before") prompt.compile({ customer_message: customerMessage });
@@ -854,13 +792,7 @@ test("a rollout with two versions of the same messages records the version of ea
 
 test("the newest compiled message wins, also after 170 messages of history", async () => {
   setup();
-  const prompt = await promptOf({
-    messages: [
-      { role: "system", content: "Answer as the {{team}} desk." },
-      { role: "placeholder", name: "history" },
-      { role: "user", content: "{{question}}" },
-    ],
-  });
+  const prompt = await promptOf(CHAT_PROMPT);
   const history = Array.from({ length: 170 }, (_, index) => ({
     role: index % 2 === 0 ? ("user" as const) : ("assistant" as const),
     content: `message ${index}`,
@@ -1487,14 +1419,12 @@ test("promptAttributesFor reports an error and gives undefined", async () => {
 
 test("variables past the attribute size limit keep every key and cut the longest values", async () => {
   const { spans } = setup({ maxAttributeLength: 200 });
-  const { fetch } = fakeFetch(reply());
-  const prompt = await getPrompt("support/reply", {
-    apiKey: "td_live_a",
-    baseUrl: newBaseUrl(),
-    fetch,
-  });
+  const prompt = await promptOf({});
 
-  const history = Array.from({ length: 20 }, () => ({ role: "user", content: 'a "quoted" turn' }));
+  const history = Array.from({ length: 20 }, () => ({
+    role: "user" as const,
+    content: 'a "quoted" turn',
+  }));
 
   prompt.compile({
     customer: "Ada",
@@ -1516,65 +1446,43 @@ test("variables past the attribute size limit keep every key and cut the longest
   expect(variables.note).toMatch(/^(😀)*(\.\.\.\[truncated\])?$/);
 });
 
+async function recordedVariables(maxAttributeLength: number, variables: Record<string, string>) {
+  const { spans } = setup({ maxAttributeLength });
+  const prompt = await promptOf({});
+
+  prompt.compile(variables);
+  withPrompt(prompt, () => startSpan("chat", { type: "generation" }).end());
+  await flush();
+  const json = spans.getFinishedSpans()[0]!.attributes["td.prompt.variables"];
+
+  await shutdown();
+
+  return json;
+}
+
 test("a value with no room for its marker keeps the marker, or the JSON is cut as a whole", async () => {
-  const variablesOf = async (maxAttributeLength: number, variables: Record<string, string>) => {
-    const { spans } = setup({ maxAttributeLength });
-    const { fetch } = fakeFetch(reply());
-    const prompt = await getPrompt("support/reply", {
-      apiKey: "td_live_a",
-      baseUrl: newBaseUrl(),
-      fetch,
-    });
-
-    prompt.compile(variables);
-    withPrompt(prompt, () => startSpan("chat", { type: "generation" }).end());
-    await flush();
-    const json = spans.getFinishedSpans()[0]!.attributes["td.prompt.variables"];
-
-    await shutdown();
-
-    return json;
-  };
-
   // Control characters escape to 6 units each, so the cut text is the marker alone.
-  expect(await variablesOf(28, { a: "\u0001".repeat(50) })).toBe('{"a":"...[truncated]"}');
+  expect(await recordedVariables(28, { a: "\u0001".repeat(50) })).toBe('{"a":"...[truncated]"}');
 
   // A share of 12 units holds no marker.
   const three = { a: "x".repeat(50), b: "y".repeat(50), c: "z".repeat(50) };
 
-  expect(await variablesOf(60, three)).toBe(`${JSON.stringify(three).slice(0, 46)}...[truncated]`);
+  expect(await recordedVariables(60, three)).toBe(
+    `${JSON.stringify(three).slice(0, 46)}...[truncated]`,
+  );
 
   // A short text of escapes gets a share of the marker's length, so it becomes the marker.
-  expect(await variablesOf(22, { a: "\n".repeat(8) })).toBe('{"a":"...[truncated]"}');
+  expect(await recordedVariables(22, { a: "\n".repeat(8) })).toBe('{"a":"...[truncated]"}');
 });
 
 test("a value with lone surrogates is cut by UTF-16 units, and the span keeps it as JSON", async () => {
-  const variablesOf = async (variables: Record<string, string>) => {
-    const { spans } = setup({ maxAttributeLength: 50 });
-    const { fetch } = fakeFetch(reply());
-    const prompt = await getPrompt("support/reply", {
-      apiKey: "td_live_a",
-      baseUrl: newBaseUrl(),
-      fetch,
-    });
-
-    prompt.compile(variables);
-    withPrompt(prompt, () => startSpan("chat", { type: "generation" }).end());
-    await flush();
-    const [span] = spans.getFinishedSpans();
-
-    await shutdown();
-
-    return span!.attributes["td.prompt.variables"];
-  };
-
-  expect(await variablesOf({ a: "\ud800".repeat(100) })).toBe('{"a":"...[truncated]"}');
+  expect(await recordedVariables(50, { a: "\ud800".repeat(100) })).toBe('{"a":"...[truncated]"}');
   // A lone surrogate counts as one unit, and its JSON escape as 6.
-  expect(await variablesOf({ a: `\udc00${"x".repeat(100)}` })).toBe(
+  expect(await recordedVariables(50, { a: `\udc00${"x".repeat(100)}` })).toBe(
     `{"a":"\\udc00${"x".repeat(22)}...[truncated]"}`,
   );
   // A high surrogate right before the marker goes.
-  expect(await variablesOf({ a: `${"x".repeat(27)}\ud800${"y".repeat(100)}` })).toBe(
+  expect(await recordedVariables(50, { a: `${"x".repeat(27)}\ud800${"y".repeat(100)}` })).toBe(
     `{"a":"${"x".repeat(27)}...[truncated]"}`,
   );
 });

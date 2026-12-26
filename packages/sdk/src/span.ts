@@ -99,7 +99,6 @@ export interface SpanHandle {
 interface SpanMeta {
   type: SpanType;
   capture: FieldCaptureConfig;
-  onError?: (cause: Error) => void;
   /** The span got its prompt from withPrompt. */
   scopedPrompt?: boolean;
 }
@@ -149,13 +148,11 @@ function resolveParent(parent: ParentRef | undefined): Context {
     return trace.setSpanContext(base, { ...parsed, isRemote: true });
   }
 
-  const ref = parent as Exclude<ParentRef, string>;
+  if (isSpanHandle(parent)) return withAmbientPropagated(parent.context);
 
-  if (isSpanHandle(ref)) return withAmbientPropagated(ref.context);
+  if (isContext(parent)) return withAmbientPropagated(parent);
 
-  if (isContext(ref)) return withAmbientPropagated(ref);
-
-  return trace.setSpanContext(base, ref);
+  return trace.setSpanContext(base, parent);
 }
 
 function applyError(span: Span, error: unknown, capture: FieldCaptureConfig): void {
@@ -214,7 +211,6 @@ function metaFor(core: ClientCore, options?: StartSpanOptions): SpanMeta {
       captureInput: options?.captureInput ?? cfg.captureInput,
       captureOutput: options?.captureOutput ?? cfg.captureOutput,
     },
-    onError: cfg.onError,
   };
 }
 
@@ -300,7 +296,7 @@ export function createSpanHandle(
       try {
         applyFields(span, meta, fields);
       } catch (error) {
-        reportError(meta.onError, error instanceof Error ? error : new Error(String(error)));
+        reportError(core.config.onError, error instanceof Error ? error : new Error(String(error)));
       }
 
       return handle;
@@ -341,7 +337,7 @@ export function createSpanHandle(
       previousOutputChunkTime = now;
     },
     reportError(cause) {
-      reportError(meta.onError, cause instanceof Error ? cause : new Error(String(cause)));
+      reportError(core.config.onError, cause instanceof Error ? cause : new Error(String(cause)));
     },
     serializeContent(value, key) {
       return prepareCaptureValue(key, value, meta.capture);
@@ -350,7 +346,7 @@ export function createSpanHandle(
       try {
         if (fields) applyFields(span, meta, fields);
       } catch (error) {
-        reportError(meta.onError, error instanceof Error ? error : new Error(String(error)));
+        reportError(core.config.onError, error instanceof Error ? error : new Error(String(error)));
       }
 
       span.end(fields?.endTime);

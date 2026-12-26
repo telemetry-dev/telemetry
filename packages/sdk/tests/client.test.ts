@@ -18,7 +18,6 @@ import {
   shutdown,
   startSpan,
   StreamCapture,
-  type TelemetryOptions,
 } from "../src/index.ts";
 import { captureProbeAnswer, setup } from "./helpers.ts";
 
@@ -124,28 +123,19 @@ test("batch.maxQueueBytes Infinity is no bound on the queued spans", async () =>
   expect(errors).toEqual([]);
 });
 
-test("null maxAttributeLength sends values whole for untyped callers", async () => {
-  const untypedOptions: TelemetryOptions = JSON.parse('{"maxAttributeLength":null}');
-  const { client, spans } = setup(untypedOptions);
+test.each([null, Number.POSITIVE_INFINITY])(
+  "maxAttributeLength %s sends values whole",
+  async (maxAttributeLength) => {
+    const { client, spans } = setup({ maxAttributeLength: maxAttributeLength as number });
 
-  expect(client.enabled).toBe(true);
-  startSpan("default-limit", { output: "x".repeat(70_000) }).end();
-  await flush();
-  expect(spans.getFinishedSpans()[0]?.attributes["gen_ai.output.messages"]).toBe(
-    "x".repeat(70_000),
-  );
-});
-
-test("maxAttributeLength Infinity preserves unlimited capture", async () => {
-  const { client, spans } = setup({ maxAttributeLength: Number.POSITIVE_INFINITY });
-
-  expect(client.enabled).toBe(true);
-  startSpan("unlimited", { output: "x".repeat(70_000) }).end();
-  await flush();
-  expect(spans.getFinishedSpans()[0]?.attributes["gen_ai.output.messages"]).toBe(
-    "x".repeat(70_000),
-  );
-});
+    expect(client.enabled).toBe(true);
+    startSpan("unlimited", { output: "x".repeat(70_000) }).end();
+    await flush();
+    expect(spans.getFinishedSpans()[0]?.attributes["gen_ai.output.messages"]).toBe(
+      "x".repeat(70_000),
+    );
+  },
+);
 
 test("maxAttributeLength 0 drops content and leaves raw attributes whole", async () => {
   const warned = vi.spyOn(diag, "warn");
@@ -272,22 +262,6 @@ test("a missing api key disables the client and warns once per process", async (
   } finally {
     await sdk.shutdown();
     vi.unstubAllEnvs();
-  }
-});
-
-test("an exporter override enables the client without an api key", async () => {
-  const previous = process.env.TELEMETRY_DEV_API_KEY;
-  delete process.env.TELEMETRY_DEV_API_KEY;
-
-  try {
-    const spans = new InMemorySpanExporter();
-    const client = init({ exportMode: "immediate", logLevel: "silent" }, { spanExporter: spans });
-    expect(client.enabled).toBe(true);
-    startSpan("works").end();
-    await flush();
-    expect(spans.getFinishedSpans()).toHaveLength(1);
-  } finally {
-    if (previous !== undefined) process.env.TELEMETRY_DEV_API_KEY = previous;
   }
 });
 

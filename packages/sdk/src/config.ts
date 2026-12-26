@@ -88,15 +88,11 @@ export interface ResolvedConfig {
   spanFilter?: (span: ReadableSpan) => boolean;
   sessionRootOf?: SessionRootOf;
   resourceAttributes?: Record<string, AttributeValue>;
-  logLevel: SdkLogLevel;
   fetchImpl: typeof fetch;
   waitUntil?: (p: Promise<unknown>) => void;
   onError?: (cause: Error) => void;
   sdkName: string;
 }
-
-/** @deprecated The old default of maxAttributeLength. Values are now sent whole by default. */
-export const DEFAULT_MAX_ATTRIBUTE_LENGTH = 65536;
 
 export function resolveConfig(options: TelemetryOptions = {}): ResolvedConfig {
   const env = resolveEnv();
@@ -142,7 +138,6 @@ export function resolveConfig(options: TelemetryOptions = {}): ResolvedConfig {
     spanFilter: options.spanFilter,
     sessionRootOf: options.sessionRootOf,
     resourceAttributes: options.resourceAttributes,
-    logLevel: options.logLevel ?? "warn",
     fetchImpl: options.fetch ?? globalThis.fetch,
     waitUntil: options.waitUntil,
     onError: options.onError,

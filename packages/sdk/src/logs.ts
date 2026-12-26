@@ -6,6 +6,7 @@ import {
   PROPAGATED_KEY,
   propagatedFromContext,
   reportError,
+  sessionIdOf,
 } from "@telemetry-dev/otel";
 
 import { prepareCaptureValue, truncate } from "./capture.ts";
@@ -51,15 +52,11 @@ export function log(message: string, options?: LogOptions): void {
 
     const severity = SEVERITIES[options?.level ?? "info"];
     const active = activeContext();
-    const explicitSession = options?.attributes?.["gen_ai.conversation.id"];
-    const propagatedSession = propagatedFromContext(active)?.["gen_ai.conversation.id"];
 
     const sessionId =
-      explicitSession !== undefined
-        ? undefined
-        : typeof propagatedSession === "string"
-          ? propagatedSession
-          : cfg.processSessionId;
+      options?.attributes?.["gen_ai.conversation.id"] === undefined
+        ? (sessionIdOf(active) ?? cfg.processSessionId)
+        : undefined;
 
     const ctx =
       sessionId === undefined

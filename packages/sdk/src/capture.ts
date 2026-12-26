@@ -144,8 +144,7 @@ export function boundedCaptureDetails(
       typeof value === "number" ||
       typeof value === "string"
     ) {
-      const length =
-        typeof value === "string" ? measure(value) : (JSON.stringify(value)?.length ?? 0);
+      const length = typeof value === "string" ? measure(value) : JSON.stringify(value).length;
 
       if (bytes + length > maxBytes) {
         truncated = true;
@@ -340,9 +339,7 @@ export function fitObjectValues(json: string, maxLength: number): string {
     room -= extra(cut);
   }
 
-  const result = JSON.stringify(fitted);
-
-  return result.length <= maxLength ? result : truncate(json, maxLength);
+  return JSON.stringify(fitted);
 }
 
 /** The single content funnel: mask → JSON stringify → truncate. */
