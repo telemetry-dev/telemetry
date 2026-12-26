@@ -401,8 +401,7 @@ def _rag_model(params: dict[str, Any]) -> str | None:
 
 def _rag_name(params: dict[str, Any]) -> str:
     model = _rag_model(params)
-    basename = model.replace(":", "/").split("/")[-1] if model else "knowledge-base"
-    return f"retrieve_and_generate {basename}"
+    return f"retrieve_and_generate {model.rsplit('/', 1)[-1] if model else 'knowledge-base'}"
 
 
 def _rag_request(params: dict[str, Any]) -> dict[str, Any]:

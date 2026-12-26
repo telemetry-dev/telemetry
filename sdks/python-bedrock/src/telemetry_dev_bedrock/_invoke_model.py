@@ -15,14 +15,13 @@ _CLAUDE_USAGE_KEYS = (
 )
 
 
-def usage_number(value: Any) -> float | None:
+def usage_number(value: Any) -> int | float | None:
     if not isinstance(value, int | float) or isinstance(value, bool):
         return None
     try:
-        number = float(value)
+        return value if math.isfinite(value) else None
     except OverflowError:
         return None
-    return number if math.isfinite(number) else None
 
 
 def claude_usage_fields(usage: dict[str, Any]) -> dict[str, Any]:
@@ -174,7 +173,7 @@ def response_fields(
             headers,
         )
     if "amazon.titan" in lower:
-        first = body.get("results", [{}])[0] if isinstance(body.get("results"), list) else {}
+        first = (body.get("results") or [{}])[0] if isinstance(body.get("results"), list) else {}
         first = first if isinstance(first, dict) else {}
         return clean(
             {
@@ -231,7 +230,7 @@ def response_fields(
             }
         )
     if "mistral" in lower:
-        first = body.get("outputs", [{}])[0] if isinstance(body.get("outputs"), list) else {}
+        first = (body.get("outputs") or [{}])[0] if isinstance(body.get("outputs"), list) else {}
         first = first if isinstance(first, dict) else {}
         return _with_header_usage(
             {"output": body, "finish_reason": first.get("stop_reason")}, headers
@@ -242,7 +241,9 @@ def response_fields(
         )
     if "cohere.command" in lower:
         first = (
-            body.get("generations", [{}])[0] if isinstance(body.get("generations"), list) else {}
+            (body.get("generations") or [{}])[0]
+            if isinstance(body.get("generations"), list)
+            else {}
         )
         first = first if isinstance(first, dict) else {}
         return _with_header_usage(
