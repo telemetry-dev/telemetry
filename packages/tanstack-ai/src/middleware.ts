@@ -31,45 +31,25 @@ import {
 
 import { resolveConfig, type TelemetryDevOptions } from "./config.ts";
 import { errorDetails } from "./errors.ts";
-import { inputTokens } from "./usage.ts";
+import { inputTokens, usageAttributes } from "./usage.ts";
 
-type JsonValue =
-  | string
-  | number
-  | bigint
-  | boolean
-  | null
-  | undefined
-  | JsonValue[]
-  | { [key: string]: JsonValue };
-
-const isString = <T>(value: T): value is T & string => typeof value === "string";
-const isNumber = <T>(value: T): value is T & number => typeof value === "number";
-const isBigInt = <T>(value: T): value is T & bigint => typeof value === "bigint";
-
-const isObject = <T>(value: T): value is T & { [key: string]: JsonValue } =>
+const isObject = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object";
 
-function readId<T>(value: T): string | null {
-  if (isString(value)) {
+function readId(value: unknown): string | null {
+  if (typeof value === "string") {
     return value.length > 0 ? value : null;
   }
 
-  if (isNumber(value) || isBigInt(value)) {
+  if (typeof value === "number" || typeof value === "bigint") {
     return value.toString();
   }
 
   return null;
 }
 
-function firstNumber<T>(...candidates: T[]): number | undefined {
-  for (const candidate of candidates) {
-    if (isNumber(candidate) && Number.isFinite(candidate)) {
-      return candidate;
-    }
-  }
-
-  return undefined;
+function firstNumber(...candidates: unknown[]): number | undefined {
+  return candidates.find((candidate): candidate is number => Number.isFinite(candidate));
 }
 
 const SEVERITY_INFO = 9;
@@ -88,13 +68,9 @@ const MAX_TOKENS_KEYS = [
 
 // Sampling options live in opaque provider-native `modelOptions`; pick the first numeric value
 // among the known spellings (including Ollama's nested `options`) for the gen_ai.request.* attrs.
-function samplingAttributes(modelOptions: Record<string, JsonValue> | undefined): Attributes {
+function samplingAttributes(modelOptions: Record<string, unknown> | undefined): Attributes {
   const sampling = modelOptions ?? {};
-
-  const nested =
-    sampling["options"] && isObject(sampling["options"])
-      ? (sampling["options"] as Record<string, JsonValue>)
-      : undefined;
+  const nested = isObject(sampling["options"]) ? sampling["options"] : undefined;
 
   return omitUndefined({
     "gen_ai.request.temperature": firstNumber(sampling["temperature"], nested?.["temperature"]),
@@ -125,7 +101,7 @@ interface RunState {
   responseModel: string | null;
   userId: string | null;
   sessionId: string;
-  restMetadata: Record<string, JsonValue> | undefined;
+  restMetadata: Record<string, unknown>;
   rootInput: string | undefined;
   rootSampling: Attributes;
   rootCaptured: boolean;
@@ -133,7 +109,7 @@ interface RunState {
   // Raw JSON from the legacy `chat({ outputSchema })` finalization iteration; preferred over
   // onFinish's `info.content` for the root output (finalization never updates accumulatedContent).
   structuredOutput: string | null;
-  openTools: Map<string, { span: Span; startedAt: Date }>;
+  openTools: Map<string, Span>;
   childSpans: Span[];
   hasToolSpan: boolean;
   iterationMetrics: Array<{
@@ -142,6 +118,13 @@ interface RunState {
     outputTokens: number | null;
   }>;
   toolMetrics: Array<{ durationSec: number }>;
+}
+
+/** The sum of a token count over the run's iterations, or undefined when no iteration has one. */
+function tokenTotal(state: RunState, key: "inputTokens" | "outputTokens"): number | undefined {
+  const counts = state.iterationMetrics.map((m) => m[key]).filter((count) => count !== null);
+
+  return counts.length > 0 ? counts.reduce((sum, count) => sum + count, 0) : undefined;
 }
 
 /**
@@ -190,18 +173,7 @@ export function chatTelemetryDev(
         "gen_ai.response.finish_reasons": iteration.finishReason
           ? [iteration.finishReason]
           : undefined,
-        "gen_ai.usage.input_tokens": inputTokens(state.provider, usage),
-        "gen_ai.usage.output_tokens": usage?.completionTokens,
-        "gen_ai.usage.cache_read.input_tokens": usage?.promptTokensDetails?.cachedTokens,
-        "gen_ai.usage.cache_creation.input_tokens": usage?.promptTokensDetails?.cacheWriteTokens,
-        "gen_ai.usage.reasoning.output_tokens": usage?.completionTokensDetails?.reasoningTokens,
-        "gen_ai.usage.text.input_tokens": usage?.promptTokensDetails?.textTokens,
-        "gen_ai.usage.text.output_tokens": usage?.completionTokensDetails?.textTokens,
-        "gen_ai.usage.image.input_tokens": usage?.promptTokensDetails?.imageTokens,
-        "gen_ai.usage.image.output_tokens": usage?.completionTokensDetails?.imageTokens,
-        "gen_ai.usage.audio.input_tokens": usage?.promptTokensDetails?.audioTokens,
-        "gen_ai.usage.audio.output_tokens": usage?.completionTokensDetails?.audioTokens,
-        "gen_ai.usage.cost": usage?.cost,
+        ...usageAttributes(state.provider, usage),
         "gen_ai.output.type": iteration.structured ? "json" : "text",
         "gen_ai.output.messages": jsonAttr(iteration.outputText ?? undefined),
       }),
@@ -238,31 +210,13 @@ export function chatTelemetryDev(
       }),
     );
 
-    if (state.restMetadata) {
-      for (const [key, value] of Object.entries(state.restMetadata)) {
-        const attr = isString(value) ? value : jsonAttr(value);
+    for (const [key, value] of Object.entries(state.restMetadata)) {
+      const attr = jsonAttr(value);
 
-        if (attr !== undefined) {
-          state.rootSpan.setAttribute(`td.metadata.${key}`, attr);
-        }
+      if (attr !== undefined) {
+        state.rootSpan.setAttribute(`td.metadata.${key}`, attr);
       }
     }
-  };
-
-  const addSummaryEvent = (state: RunState, hasError: boolean, message: string): void => {
-    const inputPresent = state.iterationMetrics.some((m) => m.inputTokens !== null);
-    const outputPresent = state.iterationMetrics.some((m) => m.outputTokens !== null);
-    const inputTokens = state.iterationMetrics.reduce((sum, m) => sum + (m.inputTokens ?? 0), 0);
-    const outputTokens = state.iterationMetrics.reduce((sum, m) => sum + (m.outputTokens ?? 0), 0);
-    state.rootSpan.addEvent(
-      "generation.summary",
-      omitUndefined({
-        "log.severity_number": hasError ? SEVERITY_ERROR : SEVERITY_INFO,
-        "log.message": message,
-        "gen_ai.usage.input_tokens": inputPresent ? inputTokens : undefined,
-        "gen_ai.usage.output_tokens": outputPresent ? outputTokens : undefined,
-      }),
-    );
   };
 
   const recordRunMetrics = (state: RunState): void => {
@@ -289,14 +243,30 @@ export function chatTelemetryDev(
     }
   };
 
+  const endRun = (state: RunState, hasError: boolean, message: string): Promise<void> => {
+    state.rootSpan.addEvent(
+      "generation.summary",
+      omitUndefined({
+        "log.severity_number": hasError ? SEVERITY_ERROR : SEVERITY_INFO,
+        "log.message": message,
+        "gen_ai.usage.input_tokens": tokenTotal(state, "inputTokens"),
+        "gen_ai.usage.output_tokens": tokenTotal(state, "outputTokens"),
+      }),
+    );
+    state.rootSpan.end();
+    recordRunMetrics(state);
+
+    return emitter.flush([state.rootSpan, ...state.childSpans]);
+  };
+
   // Mark every still-open iteration/tool span failed and end it, so the terminal error/abort
   // hooks never leave dangling spans out of the flushed batch.
   const failOpenSpans = (state: RunState, errType: string, message: string): void => {
-    for (const [, entry] of state.openTools) {
-      entry.span.setStatus({ code: SpanStatusCode.ERROR, message });
-      entry.span.setAttribute("error.type", errType);
-      entry.span.end();
-      state.childSpans.push(entry.span);
+    for (const span of state.openTools.values()) {
+      span.setStatus({ code: SpanStatusCode.ERROR, message });
+      span.setAttribute("error.type", errType);
+      span.end();
+      state.childSpans.push(span);
     }
 
     state.openTools.clear();
@@ -314,33 +284,15 @@ export function chatTelemetryDev(
     onStart(ctx) {
       try {
         const rawMetadata = ctx.options?.["metadata"];
-
-        const metadata =
-          rawMetadata && isObject(rawMetadata)
-            ? (rawMetadata as Record<string, JsonValue>)
-            : undefined;
-
-        const userId = readId(metadata?.["userId"]);
-        const sessionId = readId(metadata?.["sessionId"]) ?? ctx.threadId;
-        let restMetadata: Record<string, JsonValue> | undefined;
-
-        if (metadata) {
-          const rest: Record<string, JsonValue> = {};
-
-          for (const [key, value] of Object.entries(metadata)) {
-            if (key !== "userId" && key !== "sessionId") {
-              rest[key] = value;
-            }
-          }
-
-          restMetadata = Object.keys(rest).length > 0 ? rest : undefined;
-        }
+        const metadata: Record<string, unknown> = isObject(rawMetadata) ? rawMetadata : {};
+        const { userId, sessionId: metadataSessionId, ...restMetadata } = metadata;
+        const sessionId = readId(metadataSessionId) ?? ctx.threadId;
 
         // Session-parented: see withSessionParent.
         const rootSpan = emitter.tracer.startSpan(
           "chat",
           { startTime: new Date(), kind: SpanKind.INTERNAL },
-          withSessionParent(otelContext.active(), sessionId ?? undefined, config.apiKey),
+          withSessionParent(otelContext.active(), sessionId, config.apiKey),
         );
 
         states.set(ctx, {
@@ -349,7 +301,7 @@ export function chatTelemetryDev(
           provider: ctx.provider,
           requestModel: ctx.model,
           responseModel: null,
-          userId,
+          userId: readId(userId),
           sessionId,
           restMetadata,
           rootInput: undefined,
@@ -389,7 +341,7 @@ export function chatTelemetryDev(
         for (const prompt of chatConfig.systemPrompts) {
           inputMessages.push({
             role: "system",
-            content: isString(prompt) ? prompt : prompt.content,
+            content: typeof prompt === "string" ? prompt : prompt.content,
           });
         }
 
@@ -399,9 +351,7 @@ export function chatTelemetryDev(
 
         const inputJson = jsonAttr(inputMessages);
 
-        const sampling = samplingAttributes(
-          (chatConfig.modelOptions ?? ctx.modelOptions) as Record<string, JsonValue> | undefined,
-        );
+        const sampling = samplingAttributes(chatConfig.modelOptions ?? ctx.modelOptions);
 
         if (!state.rootCaptured) {
           state.rootCaptured = true;
@@ -469,7 +419,7 @@ export function chatTelemetryDev(
           if (iteration.structured && event.name === "structured-output.complete") {
             const raw = (event.value as { raw?: unknown } | null | undefined)?.raw;
 
-            if (isString(raw)) iteration.outputText = raw;
+            if (typeof raw === "string") iteration.outputText = raw;
           }
 
           return undefined;
@@ -495,15 +445,9 @@ export function chatTelemetryDev(
     },
 
     onUsage(ctx, usage: UsageInfo) {
-      try {
-        const state = states.get(ctx);
+      const state = states.get(ctx);
 
-        if (state?.iteration) {
-          state.iteration.usage = usage;
-        }
-      } catch (err) {
-        onError?.(err);
-      }
+      if (state?.iteration) state.iteration.usage = usage;
     },
 
     onBeforeToolCall(ctx, hookCtx: ToolCallHookContext) {
@@ -511,12 +455,11 @@ export function chatTelemetryDev(
         const state = states.get(ctx);
 
         if (!state) return undefined;
-        const startedAt = new Date();
 
         const span = emitter.tracer.startSpan(
           "execute_tool",
           {
-            startTime: startedAt,
+            startTime: new Date(),
             kind: SpanKind.INTERNAL,
             attributes: omitUndefined({
               "gen_ai.operation.name": "execute_tool",
@@ -529,7 +472,7 @@ export function chatTelemetryDev(
           state.iteration?.otelCtx ?? state.rootCtx,
         );
 
-        state.openTools.set(hookCtx.toolCallId, { span, startedAt });
+        state.openTools.set(hookCtx.toolCallId, span);
         state.hasToolSpan = true;
       } catch (err) {
         onError?.(err);
@@ -541,11 +484,10 @@ export function chatTelemetryDev(
     onAfterToolCall(ctx, info: AfterToolCallInfo) {
       try {
         const state = states.get(ctx);
-        const entry = state?.openTools.get(info.toolCallId);
+        const span = state?.openTools.get(info.toolCallId);
 
-        if (!state || !entry) return;
+        if (!state || !span) return;
         state.openTools.delete(info.toolCallId);
-        const { span } = entry;
 
         if (info.ok) {
           const result = jsonAttr(info.result ?? null);
@@ -586,9 +528,9 @@ export function chatTelemetryDev(
         // never fires onFinish/onError/onAbort for this invocation — the resumed call is a new
         // chat() with a fresh ctx. Treat this as a terminal hook: close everything and flush,
         // otherwise the whole run's spans leak unexported.
-        for (const [, entry] of state.openTools) {
-          entry.span.end();
-          state.childSpans.push(entry.span);
+        for (const span of state.openTools.values()) {
+          span.end();
+          state.childSpans.push(span);
         }
 
         state.openTools.clear();
@@ -612,11 +554,7 @@ export function chatTelemetryDev(
           .map((t) => t.toolName)
           .join(", ");
 
-        addSummaryEvent(state, false, `Generation paused awaiting tools (${waitingTools})`);
-
-        state.rootSpan.end();
-        recordRunMetrics(state);
-        await emitter.flush([state.rootSpan, ...state.childSpans]);
+        await endRun(state, false, `Generation paused awaiting tools (${waitingTools})`);
       } catch (err) {
         onError?.(err);
       }
@@ -631,9 +569,9 @@ export function chatTelemetryDev(
 
         // Close any tool spans that never received onAfterToolCall before the iteration span, so
         // the hierarchy ends depth-first and nothing dangles out of the flushed batch.
-        for (const [, entry] of state.openTools) {
-          entry.span.end();
-          state.childSpans.push(entry.span);
+        for (const span of state.openTools.values()) {
+          span.end();
+          state.childSpans.push(span);
         }
 
         state.openTools.clear();
@@ -648,33 +586,16 @@ export function chatTelemetryDev(
         );
 
         const finishReason = info.finishReason ?? "unknown";
-
-        const inputTokens = state.iterationMetrics.reduce(
-          (sum, m) => sum + (m.inputTokens ?? 0),
-          0,
-        );
-
-        const outputTokens = state.iterationMetrics.reduce(
-          (sum, m) => sum + (m.outputTokens ?? 0),
-          0,
-        );
-
+        const inputTotal = tokenTotal(state, "inputTokens");
+        const outputTotal = tokenTotal(state, "outputTokens");
         const tokenParts: string[] = [];
 
-        if (state.iterationMetrics.some((m) => m.inputTokens !== null)) {
-          tokenParts.push(`${inputTokens} in`);
-        }
+        if (inputTotal !== undefined) tokenParts.push(`${inputTotal} in`);
 
-        if (state.iterationMetrics.some((m) => m.outputTokens !== null)) {
-          tokenParts.push(`${outputTokens} out`);
-        }
+        if (outputTotal !== undefined) tokenParts.push(`${outputTotal} out`);
 
         const tokenText = tokenParts.length > 0 ? `: ${tokenParts.join(" / ")} tokens` : "";
-        addSummaryEvent(state, false, `Generation completed (${finishReason})${tokenText}`);
-
-        state.rootSpan.end();
-        recordRunMetrics(state);
-        await emitter.flush([state.rootSpan, ...state.childSpans]);
+        await endRun(state, false, `Generation completed (${finishReason})${tokenText}`);
       } catch (err) {
         onError?.(err);
       }
@@ -698,11 +619,7 @@ export function chatTelemetryDev(
           "exception.message": message,
           "log.severity_number": SEVERITY_ERROR,
         });
-        addSummaryEvent(state, true, `Generation failed (${errType})`);
-
-        state.rootSpan.end();
-        recordRunMetrics(state);
-        await emitter.flush([state.rootSpan, ...state.childSpans]);
+        await endRun(state, true, `Generation failed (${errType})`);
       } catch (err) {
         onError?.(err);
       }
@@ -722,11 +639,7 @@ export function chatTelemetryDev(
         state.rootSpan.setStatus({ code: SpanStatusCode.ERROR, message });
         state.rootSpan.setAttribute("error.type", "cancelled");
         state.rootSpan.setAttribute("gen_ai.response.finish_reasons", ["cancelled"]);
-        addSummaryEvent(state, true, `Generation cancelled (${message})`);
-
-        state.rootSpan.end();
-        recordRunMetrics(state);
-        await emitter.flush([state.rootSpan, ...state.childSpans]);
+        await endRun(state, true, `Generation cancelled (${message})`);
       } catch (err) {
         onError?.(err);
       }
