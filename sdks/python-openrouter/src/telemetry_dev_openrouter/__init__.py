@@ -6,7 +6,7 @@ import threading
 import time
 import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
-from functools import partial, wraps
+from functools import wraps
 from io import StringIO
 from typing import Any, TypeVar, cast
 
@@ -104,12 +104,8 @@ def _response_native(value: Any, seen: dict[int, Any] | None = None) -> Any:
     value_id = id(value)
     if value_id in seen:
         return seen[value_id]
-    raw = _field(value, "raw")
-    if raw is not None and (
-        _field(value, "is_unknown") is True
-        or _field(value, "isUnknown") is True
-        or _field(value, "type") == "UNKNOWN"
-    ):
+    raw = _response_event(value)
+    if raw is not value:
         return _response_native(raw, seen)
     if hasattr(value, "model_dump"):
         return _response_native(value.model_dump(mode="json", exclude_none=True), seen)
@@ -130,11 +126,7 @@ def _response_native(value: Any, seen: dict[int, Any] | None = None) -> Any:
 
 def _response_event(event: Any) -> Any:
     raw = _field(event, "raw")
-    unknown = (
-        _field(event, "is_unknown") is True
-        or _field(event, "isUnknown") is True
-        or _field(event, "type") == "UNKNOWN"
-    )
+    unknown = _field(event, "is_unknown") is True or _field(event, "type") == "UNKNOWN"
     return raw if raw is not None and unknown else event
 
 
@@ -447,19 +439,6 @@ def _embeddings_response(response: Any) -> dict[str, Any]:
     }
 
 
-def _end_once(handle: telemetry_dev.SpanHandle) -> Callable[..., None]:
-    ended = False
-
-    def end(**fields: Any) -> None:
-        nonlocal ended
-        if ended:
-            return
-        ended = True
-        handle.end(**_clean_fields(fields))
-
-    return end
-
-
 # On Python 3.10 and 3.11, StringIO keeps up to 100,000 written strings in a list before it
 # joins them, about 60 bytes each that the stream bound does not charge: 15 bytes a character
 # for 4-character deltas. Deltas are joined 256 at a time, so that those waiting hold under
@@ -643,13 +622,9 @@ def _chat_chunk_has_output(chunk: Any) -> bool:
         audio = _field(delta, "audio")
         if isinstance(_field(audio, "data"), str) and _field(audio, "data"):
             return True
-        reasoning_details = [
-            *_sequence_items(_field(delta, "reasoning_details")),
-            *_sequence_items(_field(delta, "reasoningDetails")),
-        ]
         if any(
             isinstance(_field(detail, key), str) and _field(detail, key)
-            for detail in reasoning_details
+            for detail in _sequence_items(_field(delta, "reasoning_details"))
             for key in ("text", "summary")
         ):
             return True
@@ -752,16 +727,6 @@ def _adopt_budget(
     stream.items_used = measured.items_used
     stream.truncated = measured.truncated
     return True
-
-
-def _ending_stream(end: Callable[..., None], release: Callable[[], None]) -> Callable[..., None]:
-    def end_stream(**fields: Any) -> None:
-        try:
-            end(**fields)
-        finally:
-            release()
-
-    return end_stream
 
 
 def _mark_capture_incomplete(fields: dict[str, Any], mask_output: bool) -> dict[str, Any]:
@@ -874,7 +839,7 @@ async def _close_async_stream(inner: Any) -> None:
     task.result()
 
 
-class _InstrumentedStream:
+class _ChatStreamBase:
     def __init__(self, inner: Any, handle: telemetry_dev.SpanHandle, started_at: float) -> None:
         self._inner = inner
         self._handle = handle
@@ -883,16 +848,66 @@ class _InstrumentedStream:
         self._usage: dict[str, int | float] | None = None
         self._cost_usd: float | None = None
         self._saw_first = False
-        self._consume: Iterator[Any] | None = None
+        self._consume: Any = None
         self._in_next = False
         self._completed = False
         self._mask_output_when_incomplete = handle.capture_masked
         self._budget = _stream_capture_budget()
-        # Bound to the budget, not self, so the callback adds no reference cycle.
-        self._end_stream = _ending_stream(_end_once(handle), partial(_release_budget, self._budget))
         self._ended = False
         _hook_response_close(inner, self._on_response_close)
 
+    def _partial(self) -> dict[str, Any]:
+        return _chat_partial(
+            self._states,
+            self._usage,
+            self._cost_usd,
+            self._budget,
+            completed=self._completed,
+            mask_output=self._mask_output_when_incomplete,
+        )
+
+    def _finish(self) -> None:
+        self._end(**self._partial())
+
+    def _on_response_close(self) -> None:
+        if not self._in_next:
+            self._finish()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def _end(self, **fields: Any) -> None:
+        if self._ended:
+            return
+        # The span has ended and the stream budget no longer counts bytes, so later events are
+        # not kept.
+        self._ended = True
+        try:
+            self._handle.end(**_clean_fields(fields))
+        finally:
+            _release_budget(self._budget)
+
+    def _record(self, chunk: Any, received_at: float) -> bool:
+        if self._ended:
+            return True
+        update = _record_chat_chunk(chunk, self._states, self._budget)
+        if _chat_chunk_has_output(chunk):
+            self._handle.record_output_chunk(received_at * 1000)
+        if not self._saw_first:
+            self._saw_first = True
+            self._handle.update(
+                time_to_first_chunk_ms=(time.perf_counter() - self._started_at) * 1000,
+                response_id=update.get("response_id"),
+                response_model=update.get("response_model"),
+            )
+        if update.get("usage") is not None:
+            self._usage = update["usage"]
+        if update.get("cost_usd") is not None:
+            self._cost_usd = update["cost_usd"]
+        return _chunk_error(chunk) is None
+
+
+class _InstrumentedStream(_ChatStreamBase):
     def _iterate(self) -> Iterator[Any]:
         try:
             while True:
@@ -935,77 +950,14 @@ class _InstrumentedStream:
             self._end(**self._partial(), error=exc)
         self.close()
 
-    def _partial(self) -> dict[str, Any]:
-        return _chat_partial(
-            self._states,
-            self._usage,
-            self._cost_usd,
-            self._budget,
-            completed=self._completed,
-            mask_output=self._mask_output_when_incomplete,
-        )
-
-    def _finish(self) -> None:
-        self._end(**self._partial())
-
-    def _on_response_close(self) -> None:
-        if not self._in_next:
-            self._finish()
-
     def close(self) -> None:
         self._finish()
         close = getattr(self._inner, "close", None)
         if close is not None:
             close()
 
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._inner, name)
 
-    def _end(self, **fields: Any) -> None:
-        # The span has ended and the stream budget no longer counts bytes, so later events are
-        # not kept.
-        self._ended = True
-        self._end_stream(**fields)
-
-    def _record(self, chunk: Any, received_at: float) -> bool:
-        if self._ended:
-            return True
-        update = _record_chat_chunk(chunk, self._states, self._budget)
-        if _chat_chunk_has_output(chunk):
-            self._handle.record_output_chunk(received_at * 1000)
-        if not self._saw_first:
-            self._saw_first = True
-            self._handle.update(
-                time_to_first_chunk_ms=(time.perf_counter() - self._started_at) * 1000,
-                response_id=update.get("response_id"),
-                response_model=update.get("response_model"),
-            )
-        if update.get("usage") is not None:
-            self._usage = update["usage"]
-        if update.get("cost_usd") is not None:
-            self._cost_usd = update["cost_usd"]
-        return _chunk_error(chunk) is None
-
-
-class _InstrumentedAsyncStream:
-    def __init__(self, inner: Any, handle: telemetry_dev.SpanHandle, started_at: float) -> None:
-        self._inner = inner
-        self._handle = handle
-        self._started_at = started_at
-        self._states: dict[int, _ChatChoice] = {}
-        self._usage: dict[str, int | float] | None = None
-        self._cost_usd: float | None = None
-        self._saw_first = False
-        self._consume: AsyncIterator[Any] | None = None
-        self._in_next = False
-        self._completed = False
-        self._mask_output_when_incomplete = handle.capture_masked
-        self._budget = _stream_capture_budget()
-        # Bound to the budget, not self, so the callback adds no reference cycle.
-        self._end_stream = _ending_stream(_end_once(handle), partial(_release_budget, self._budget))
-        self._ended = False
-        _hook_response_close(inner, self._on_response_close)
-
+class _InstrumentedAsyncStream(_ChatStreamBase):
     async def _aiterate(self) -> AsyncIterator[Any]:
         try:
             while True:
@@ -1051,56 +1003,21 @@ class _InstrumentedAsyncStream:
             self._end(**self._partial(), error=exc)
         await self.close()
 
-    def _partial(self) -> dict[str, Any]:
-        return _chat_partial(
-            self._states,
-            self._usage,
-            self._cost_usd,
-            self._budget,
-            completed=self._completed,
-            mask_output=self._mask_output_when_incomplete,
-        )
-
-    def _finish(self) -> None:
-        self._end(**self._partial())
-
-    def _on_response_close(self) -> None:
-        if not self._in_next:
-            self._finish()
-
     async def close(self) -> None:
         try:
             await _close_async_stream(self._inner)
         finally:
             self._finish()
 
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._inner, name)
 
-    def _end(self, **fields: Any) -> None:
-        # The span has ended and the stream budget no longer counts bytes, so later events are
-        # not kept.
-        self._ended = True
-        self._end_stream(**fields)
-
-    def _record(self, chunk: Any, received_at: float) -> bool:
-        if self._ended:
-            return True
-        update = _record_chat_chunk(chunk, self._states, self._budget)
-        if _chat_chunk_has_output(chunk):
-            self._handle.record_output_chunk(received_at * 1000)
-        if not self._saw_first:
-            self._saw_first = True
-            self._handle.update(
-                time_to_first_chunk_ms=(time.perf_counter() - self._started_at) * 1000,
-                response_id=update.get("response_id"),
-                response_model=update.get("response_model"),
-            )
-        if update.get("usage") is not None:
-            self._usage = update["usage"]
-        if update.get("cost_usd") is not None:
-            self._cost_usd = update["cost_usd"]
-        return _chunk_error(chunk) is None
+def _new_text_part(event_type: str) -> dict[str, Any]:
+    if event_type.startswith("response.refusal."):
+        return {"type": "refusal", "refusal": ""}
+    if event_type.startswith("response.reasoning_text."):
+        return {"type": "reasoning_text", "text": ""}
+    if event_type.startswith("response.reasoning_summary_text."):
+        return {"type": "summary_text", "text": ""}
+    return {"type": "output_text", "text": "", "annotations": []}
 
 
 def _write_fragment(target: dict[str, Any], key: str, value: str) -> None:
@@ -1143,6 +1060,8 @@ class _ResponsesStreamState:
         self._items: dict[int, dict[str, Any]] = {}
         self._content: dict[tuple[int, int], dict[str, Any]] = {}
         self._summary: dict[tuple[int, int], dict[str, Any]] = {}
+        # The parts by the item field that lists them.
+        self._parts = {"content": self._content, "summary": self._summary}
         self._synthetic_events: list[dict[str, Any]] = []
         self._provider_events_truncated = False
 
@@ -1195,14 +1114,12 @@ class _ResponsesStreamState:
 
     def _hydrate_item(self, output_index: int, item: dict[str, Any]) -> dict[str, Any]:
         self._items[output_index] = item
-        self._content = {key: part for key, part in self._content.items() if key[0] != output_index}
-        self._summary = {key: part for key, part in self._summary.items() if key[0] != output_index}
-        for index, part in enumerate(_sequence_items(item.get("content"))):
-            if isinstance(part, dict):
-                self._content[(output_index, index)] = cast(dict[str, Any], part)
-        for index, part in enumerate(_sequence_items(item.get("summary"))):
-            if isinstance(part, dict):
-                self._summary[(output_index, index)] = cast(dict[str, Any], part)
+        for field, parts in self._parts.items():
+            for key in [key for key in parts if key[0] == output_index]:
+                del parts[key]
+            for index, part in enumerate(_sequence_items(item.get(field))):
+                if isinstance(part, dict):
+                    parts[(output_index, index)] = cast(dict[str, Any], part)
         return item
 
     def _item(self, event: Any, event_type: str) -> dict[str, Any]:
@@ -1222,49 +1139,21 @@ class _ResponsesStreamState:
         return item
 
     def _sync_item(self, output_index: int, item: dict[str, Any]) -> None:
-        content = [
-            value
-            for (item_index, _), value in sorted(self._content.items())
-            if item_index == output_index
-        ]
-        summary = [
-            value
-            for (item_index, _), value in sorted(self._summary.items())
-            if item_index == output_index
-        ]
-        if content:
-            item["content"] = content
-        if summary:
-            item["summary"] = summary
+        for field, parts in self._parts.items():
+            values = [
+                value
+                for (item_index, _), value in sorted(parts.items())
+                if item_index == output_index
+            ]
+            if values:
+                item[field] = values
 
     def _item_candidate(
-        self,
-        item: dict[str, Any],
-        *,
-        output_index: int,
-        content_index: int | None = None,
-        content: dict[str, Any] | None = None,
-        summary_index: int | None = None,
-        summary: dict[str, Any] | None = None,
+        self, item: dict[str, Any], field: str, key: tuple[int, int], part: dict[str, Any]
     ) -> dict[str, Any]:
-        candidate = dict(item)
-        if content_index is not None and content is not None:
-            values = {
-                index: value
-                for (item_index, index), value in self._content.items()
-                if item_index == output_index
-            }
-            values[content_index] = content
-            candidate["content"] = [value for _, value in sorted(values.items())]
-        if summary_index is not None and summary is not None:
-            values = {
-                index: value
-                for (item_index, index), value in self._summary.items()
-                if item_index == output_index
-            }
-            values[summary_index] = summary
-            candidate["summary"] = [value for _, value in sorted(values.items())]
-        return candidate
+        parts = {**self._parts[field], key: part}
+        values = [value for (item_index, _), value in sorted(parts.items()) if item_index == key[0]]
+        return {**item, field: values}
 
     def _record_event(self, event: Any) -> bool:
         event_type = _string(_field(event, "type"))
@@ -1289,7 +1178,18 @@ class _ResponsesStreamState:
                 return False
             self._hydrate_item(output_index, item)
             return True
-        if event_type in {"response.content_part.added", "response.content_part.done"}:
+        part_field = "content"
+        part_index = self._event_index(event, "content_index", "contentIndex")
+        if event_type.startswith("response.reasoning_summary_"):
+            part_field = "summary"
+            part_index = self._event_index(event, "summary_index", "summaryIndex")
+        part_key = (output_index, part_index)
+        if event_type in {
+            "response.content_part.added",
+            "response.content_part.done",
+            "response.reasoning_summary_part.added",
+            "response.reasoning_summary_part.done",
+        }:
             event_part = _field(event, "part")
             replacement = event_type.endswith(".done")
             preflight = _measuring_budget(self._budget) if replacement else self._budget
@@ -1302,27 +1202,19 @@ class _ResponsesStreamState:
             part = cast(dict[str, Any], raw_part)
             existing = self._items.get(output_index)
             item = self._item(event, event_type)
-            content_index = self._event_index(event, "content_index", "contentIndex")
             if replacement:
-                candidate = self._item_candidate(
-                    item,
-                    output_index=output_index,
-                    content_index=content_index,
-                    content=part,
-                )
+                candidate = self._item_candidate(item, part_field, part_key, part)
                 if not self._replace_output(self._output_with_item(output_index, candidate)):
                     if existing is None:
                         self._items.pop(output_index, None)
                     return False
             elif not self._budget.accept(part):
                 return False
-            self._content[(output_index, content_index)] = part
+            self._parts[part_field][part_key] = part
             self._sync_item(output_index, item)
             return True
         if event_type == "response.output_text.annotation.added":
-            content_index = self._event_index(event, "content_index", "contentIndex")
-            content_key = (output_index, content_index)
-            part = self._content.get(content_key)
+            part = self._content.get(part_key)
             annotations = _sequence_items(part.get("annotations")) if part is not None else []
             raw_annotation_index = _event_field(event, "annotation_index", "annotationIndex")
             if raw_annotation_index is not None and (
@@ -1342,8 +1234,8 @@ class _ResponsesStreamState:
                 return False
             item = self._item(event, event_type)
             if part is None:
-                part = cast(dict[str, Any], {"type": "output_text", "text": "", "annotations": []})
-                self._content[content_key] = part
+                part = _new_text_part(event_type)
+                self._content[part_key] = part
             if isinstance(raw_annotation_index, int):
                 if raw_annotation_index == len(annotations):
                     annotations.append(annotation)
@@ -1400,39 +1292,6 @@ class _ResponsesStreamState:
                     item["name"] = name
             return True
         if event_type in {
-            "response.reasoning_summary_part.added",
-            "response.reasoning_summary_part.done",
-        }:
-            event_part = _field(event, "part")
-            replacement = event_type.endswith(".done")
-            preflight = _measuring_budget(self._budget) if replacement else self._budget
-            if not self._can_accept(preflight, event_part):
-                self._budget.truncated = True
-                return False
-            raw_part = _response_native(event_part)
-            if not isinstance(raw_part, dict):
-                return False
-            part = cast(dict[str, Any], raw_part)
-            existing = self._items.get(output_index)
-            item = self._item(event, event_type)
-            summary_index = self._event_index(event, "summary_index", "summaryIndex")
-            if replacement:
-                candidate = self._item_candidate(
-                    item,
-                    output_index=output_index,
-                    summary_index=summary_index,
-                    summary=part,
-                )
-                if not self._replace_output(self._output_with_item(output_index, candidate)):
-                    if existing is None:
-                        self._items.pop(output_index, None)
-                    return False
-            elif not self._budget.accept(part):
-                return False
-            self._summary[(output_index, summary_index)] = part
-            self._sync_item(output_index, item)
-            return True
-        if event_type in {
             "response.image_generation_call.partial_image",
             "response.image_generation_call.in_progress",
             "response.image_generation_call.generating",
@@ -1487,81 +1346,30 @@ class _ResponsesStreamState:
         }:
             return False
         done = event_type.endswith(".done")
-        refusal = event_type.startswith("response.refusal.")
-        value = _string(
-            _field(event, "refusal" if refusal else "text") if done else _field(event, "delta")
-        )
+        text_key = "refusal" if event_type.startswith("response.refusal.") else "text"
+        value = _string(_field(event, text_key if done else "delta"))
         if value is None or (not done and not self._budget.accept(value)):
             return False
-        summary_text = event_type.startswith("response.reasoning_summary_text.")
         existing = self._items.get(output_index)
         item = self._item(event, event_type)
-        if summary_text:
-            summary_index = self._event_index(event, "summary_index", "summaryIndex")
-            summary_key = (output_index, summary_index)
-            summary = self._summary.get(summary_key)
-            if summary is None:
-                summary = {"type": "summary_text", "text": ""}
-                if not done:
-                    self._summary[summary_key] = summary
-                    self._sync_item(output_index, item)
-            if done:
-                part = {**summary, "text": value}
-                candidate = self._item_candidate(
-                    item,
-                    output_index=output_index,
-                    summary_index=summary_index,
-                    summary=part,
-                )
-                if not self._replace_output(self._output_with_item(output_index, candidate)):
-                    if existing is None:
-                        self._items.pop(output_index, None)
-                    return False
-                self._summary[summary_key] = part
-                self._sync_item(output_index, item)
-            else:
-                _write_fragment(summary, "text", value)
-            return True
-        content_index = self._event_index(event, "content_index", "contentIndex")
-        content_key = (output_index, content_index)
-        part = self._content.get(content_key)
+        parts = self._parts[part_field]
+        part = parts.get(part_key)
         if part is None:
-            if refusal:
-                new_part: dict[str, Any] = {"type": "refusal", "refusal": ""}
-            else:
-                new_part = {
-                    "type": "reasoning_text"
-                    if event_type.startswith("response.reasoning_text.")
-                    else "output_text",
-                    "text": "",
-                    **(
-                        {"annotations": []}
-                        if event_type.startswith("response.output_text.")
-                        else {}
-                    ),
-                }
-            part = new_part
+            part = _new_text_part(event_type)
             if not done:
-                self._content[content_key] = part
+                parts[part_key] = part
                 self._sync_item(output_index, item)
         if done:
-            replacement = {**part, "refusal" if refusal else "text": value}
-            candidate = self._item_candidate(
-                item,
-                output_index=output_index,
-                content_index=content_index,
-                content=replacement,
-            )
+            part = {**part, text_key: value}
+            candidate = self._item_candidate(item, part_field, part_key, part)
             if not self._replace_output(self._output_with_item(output_index, candidate)):
                 if existing is None:
                     self._items.pop(output_index, None)
                 return False
-            self._content[content_key] = replacement
+            parts[part_key] = part
             self._sync_item(output_index, item)
-        elif refusal:
-            _write_fragment(part, "refusal", value)
         else:
-            _write_fragment(part, "text", value)
+            _write_fragment(part, text_key, value)
         return True
 
     def record(self, event: Any) -> None:
@@ -1614,21 +1422,70 @@ class _ResponsesStreamState:
         return fields
 
 
-class _InstrumentedResponsesStream:
+class _ResponsesStreamBase:
     def __init__(self, inner: Any, handle: telemetry_dev.SpanHandle, started_at: float) -> None:
         self._inner = inner
         self._handle = handle
         self._started_at = started_at
         self._saw_first = False
         self._state = _ResponsesStreamState()
-        # Bound to the state, not self, so the callback adds no reference cycle.
-        self._end_stream = _ending_stream(_end_once(handle), self._state.release)
         self._ended = False
         self._mask_output_when_incomplete = handle.capture_masked
-        self._consume: Iterator[Any] | None = None
+        self._consume: Any = None
         self._in_next = False
         _hook_response_close(inner, self._on_response_close)
 
+    def _fields(self) -> dict[str, Any]:
+        return self._state.fields(self._mask_output_when_incomplete)
+
+    def _failed_fields(self) -> dict[str, Any]:
+        return self._state.fields(self._mask_output_when_incomplete, failed=True)
+
+    def _finish(self) -> None:
+        self._end(**self._fields())
+
+    def _on_response_close(self) -> None:
+        if not self._in_next:
+            self._finish()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def _end(self, **fields: Any) -> None:
+        if self._ended:
+            return
+        # The span has ended and the stream budget no longer counts bytes, so later events are
+        # not kept.
+        self._ended = True
+        try:
+            self._handle.end(**_clean_fields(fields))
+        finally:
+            self._state.release()
+
+    def _record(self, event: Any, received_at: float) -> None:
+        if self._ended:
+            return
+        if _response_event_has_output(event):
+            self._handle.record_output_chunk(received_at * 1000)
+        if not self._saw_first:
+            self._saw_first = True
+            self._handle.update(
+                time_to_first_chunk_ms=(time.perf_counter() - self._started_at) * 1000
+            )
+        self._state.record(event)
+        event = _response_event(event)
+        event_type = _field(event, "type")
+        if event_type == "response.completed":
+            self._end(**self._fields())
+        elif event_type == "response.failed":
+            self._end(**self._fields(), error=_response_failed_error(_field(event, "response")))
+        elif event_type == "response.incomplete":
+            self._end(**self._fields())
+        elif event_type == "error":
+            self._end(**self._failed_fields(), error=_response_stream_error(event))
+
+
+class _InstrumentedResponsesStream(_ResponsesStreamBase):
     def _iterate(self) -> Iterator[Any]:
         try:
             while True:
@@ -1669,72 +1526,14 @@ class _InstrumentedResponsesStream:
             self._end(**self._failed_fields(), error=exc)
         self.close()
 
-    def _fields(self) -> dict[str, Any]:
-        return self._state.fields(self._mask_output_when_incomplete)
-
-    def _failed_fields(self) -> dict[str, Any]:
-        return self._state.fields(self._mask_output_when_incomplete, failed=True)
-
-    def _finish(self) -> None:
-        self._end(**self._fields())
-
-    def _on_response_close(self) -> None:
-        if not self._in_next:
-            self._finish()
-
     def close(self) -> None:
         self._finish()
         close = getattr(self._inner, "close", None)
         if close is not None:
             close()
 
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._inner, name)
 
-    def _end(self, **fields: Any) -> None:
-        # The span has ended and the stream budget no longer counts bytes, so later events are
-        # not kept.
-        self._ended = True
-        self._end_stream(**fields)
-
-    def _record(self, event: Any, received_at: float) -> None:
-        if self._ended:
-            return
-        if _response_event_has_output(event):
-            self._handle.record_output_chunk(received_at * 1000)
-        if not self._saw_first:
-            self._saw_first = True
-            self._handle.update(
-                time_to_first_chunk_ms=(time.perf_counter() - self._started_at) * 1000
-            )
-        self._state.record(event)
-        event = _response_event(event)
-        event_type = _field(event, "type")
-        if event_type == "response.completed":
-            self._end(**self._fields())
-        elif event_type == "response.failed":
-            self._end(**self._fields(), error=_response_failed_error(_field(event, "response")))
-        elif event_type == "response.incomplete":
-            self._end(**self._fields())
-        elif event_type == "error":
-            self._end(**self._failed_fields(), error=_response_stream_error(event))
-
-
-class _InstrumentedAsyncResponsesStream:
-    def __init__(self, inner: Any, handle: telemetry_dev.SpanHandle, started_at: float) -> None:
-        self._inner = inner
-        self._handle = handle
-        self._started_at = started_at
-        self._saw_first = False
-        self._state = _ResponsesStreamState()
-        # Bound to the state, not self, so the callback adds no reference cycle.
-        self._end_stream = _ending_stream(_end_once(handle), self._state.release)
-        self._ended = False
-        self._mask_output_when_incomplete = handle.capture_masked
-        self._consume: AsyncIterator[Any] | None = None
-        self._in_next = False
-        _hook_response_close(inner, self._on_response_close)
-
+class _InstrumentedAsyncResponsesStream(_ResponsesStreamBase):
     async def _aiterate(self) -> AsyncIterator[Any]:
         try:
             while True:
@@ -1778,63 +1577,19 @@ class _InstrumentedAsyncResponsesStream:
             self._end(**self._failed_fields(), error=exc)
         await self.close()
 
-    def _fields(self) -> dict[str, Any]:
-        return self._state.fields(self._mask_output_when_incomplete)
-
-    def _failed_fields(self) -> dict[str, Any]:
-        return self._state.fields(self._mask_output_when_incomplete, failed=True)
-
-    def _finish(self) -> None:
-        self._end(**self._fields())
-
-    def _on_response_close(self) -> None:
-        if not self._in_next:
-            self._finish()
-
     async def close(self) -> None:
         try:
             await _close_async_stream(self._inner)
         finally:
             self._finish()
 
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._inner, name)
-
-    def _end(self, **fields: Any) -> None:
-        # The span has ended and the stream budget no longer counts bytes, so later events are
-        # not kept.
-        self._ended = True
-        self._end_stream(**fields)
-
-    def _record(self, event: Any, received_at: float) -> None:
-        if self._ended:
-            return
-        if _response_event_has_output(event):
-            self._handle.record_output_chunk(received_at * 1000)
-        if not self._saw_first:
-            self._saw_first = True
-            self._handle.update(
-                time_to_first_chunk_ms=(time.perf_counter() - self._started_at) * 1000
-            )
-        self._state.record(event)
-        event = _response_event(event)
-        event_type = _field(event, "type")
-        if event_type == "response.completed":
-            self._end(**self._fields())
-        elif event_type == "response.failed":
-            self._end(**self._fields(), error=_response_failed_error(_field(event, "response")))
-        elif event_type == "response.incomplete":
-            self._end(**self._fields())
-        elif event_type == "error":
-            self._end(**self._failed_fields(), error=_response_stream_error(event))
-
 
 def _start_span(
     params: Mapping[str, Any], mapper: RequestMapper
-) -> tuple[telemetry_dev.SpanHandle, Callable[..., None], float]:
+) -> tuple[telemetry_dev.SpanHandle, float]:
     name, fields = mapper(params)
     handle = telemetry_dev.start_span(name, provider=_PROVIDER, **_clean_fields(fields))
-    return handle, _end_once(handle), time.perf_counter()
+    return handle, time.perf_counter()
 
 
 def _wrap_sync(
@@ -1846,17 +1601,17 @@ def _wrap_sync(
     @wraps(original)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
         streaming = kwargs.get("stream") is True
-        handle, end, started_at = _start_span(kwargs, request_mapper)
+        handle, started_at = _start_span(kwargs, request_mapper)
         try:
             result = original(*args, **kwargs)
         except BaseException as exc:
-            end(error=exc)
+            handle.end(error=exc)
             raise
         if streaming and operation == "chat":
             return _InstrumentedStream(result, handle, started_at)
         if streaming and operation == "responses":
             return _InstrumentedResponsesStream(result, handle, started_at)
-        end(**response_mapper(result))
+        handle.end(**_clean_fields(response_mapper(result)))
         return result
 
     setattr(wrapper, _WRAPPED_ATTR, True)
@@ -1873,17 +1628,17 @@ def _wrap_async(
     @wraps(original)
     async def wrapper(*args: Any, **kwargs: Any) -> Any:
         streaming = kwargs.get("stream") is True
-        handle, end, started_at = _start_span(kwargs, request_mapper)
+        handle, started_at = _start_span(kwargs, request_mapper)
         try:
             result = await original(*args, **kwargs)
         except BaseException as exc:
-            end(error=exc)
+            handle.end(error=exc)
             raise
         if streaming and operation == "chat":
             return _InstrumentedAsyncStream(result, handle, started_at)
         if streaming and operation == "responses":
             return _InstrumentedAsyncResponsesStream(result, handle, started_at)
-        end(**response_mapper(result))
+        handle.end(**_clean_fields(response_mapper(result)))
         return result
 
     setattr(wrapper, _WRAPPED_ATTR, True)
@@ -1905,10 +1660,7 @@ def _patch_instance(
     if getattr(current, _WRAPPED_ATTR, False):
         if method in vars(resource):
             return
-        original = getattr(current, _ORIGINAL_ATTR, None)
-        if original is None:
-            return
-        current = original.__get__(resource, type(resource))
+        current = getattr(current, _ORIGINAL_ATTR).__get__(resource, type(resource))
     setattr(resource, method, wrapper_factory(current, operation, request_mapper, response_mapper))
 
 
@@ -1929,57 +1681,35 @@ def _patch_class(
     setattr(cls, method, wrapper_factory(original, operation, request_mapper, response_mapper))
 
 
+_METHODS = (
+    ("chat", Chat, "send", _wrap_sync, _chat_request, _chat_response),
+    ("chat", Chat, "send_async", _wrap_async, _chat_request, _chat_response),
+    ("responses", Responses, "send", _wrap_sync, _responses_request, _responses_response),
+    ("responses", Responses, "send_async", _wrap_async, _responses_request, _responses_response),
+    ("embeddings", Embeddings, "generate", _wrap_sync, _embeddings_request, _embeddings_response),
+    (
+        "embeddings",
+        Embeddings,
+        "generate_async",
+        _wrap_async,
+        _embeddings_request,
+        _embeddings_response,
+    ),
+)
+
+
 def wrap_open_router(client: _T) -> _T:
     if getattr(client, _WRAPPED_ATTR, False):
         return client
-    _patch_instance(
-        cast(Any, client).chat,
-        "send",
-        _wrap_sync,
-        "chat",
-        _chat_request,
-        _chat_response,
-    )
-    _patch_instance(
-        cast(Any, client).chat,
-        "send_async",
-        _wrap_async,
-        "chat",
-        _chat_request,
-        _chat_response,
-    )
-    _patch_instance(
-        cast(Any, client).responses,
-        "send",
-        _wrap_sync,
-        "responses",
-        _responses_request,
-        _responses_response,
-    )
-    _patch_instance(
-        cast(Any, client).responses,
-        "send_async",
-        _wrap_async,
-        "responses",
-        _responses_request,
-        _responses_response,
-    )
-    _patch_instance(
-        cast(Any, client).embeddings,
-        "generate",
-        _wrap_sync,
-        "embeddings",
-        _embeddings_request,
-        _embeddings_response,
-    )
-    _patch_instance(
-        cast(Any, client).embeddings,
-        "generate_async",
-        _wrap_async,
-        "embeddings",
-        _embeddings_request,
-        _embeddings_response,
-    )
+    for operation, _, method, wrapper_factory, request_mapper, response_mapper in _METHODS:
+        _patch_instance(
+            getattr(client, operation),
+            method,
+            wrapper_factory,
+            operation,
+            request_mapper,
+            response_mapper,
+        )
     setattr(client, _WRAPPED_ATTR, True)
     return client
 
@@ -1989,35 +1719,8 @@ def instrument_openrouter() -> None:
     with _install_lock:
         if _installed:
             return
-        _patch_class(Chat, "send", _wrap_sync, "chat", _chat_request, _chat_response)
-        _patch_class(Chat, "send_async", _wrap_async, "chat", _chat_request, _chat_response)
-        _patch_class(
-            Responses, "send", _wrap_sync, "responses", _responses_request, _responses_response
-        )
-        _patch_class(
-            Responses,
-            "send_async",
-            _wrap_async,
-            "responses",
-            _responses_request,
-            _responses_response,
-        )
-        _patch_class(
-            Embeddings,
-            "generate",
-            _wrap_sync,
-            "embeddings",
-            _embeddings_request,
-            _embeddings_response,
-        )
-        _patch_class(
-            Embeddings,
-            "generate_async",
-            _wrap_async,
-            "embeddings",
-            _embeddings_request,
-            _embeddings_response,
-        )
+        for operation, cls, method, wrapper_factory, request_mapper, response_mapper in _METHODS:
+            _patch_class(cls, method, wrapper_factory, operation, request_mapper, response_mapper)
         _installed = True
 
 
