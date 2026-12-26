@@ -11,7 +11,6 @@ import sys
 import threading
 import time
 import tracemalloc
-import types
 from collections.abc import AsyncIterator, Callable, Coroutine, Iterator, Mapping, Sequence
 from io import StringIO
 from types import SimpleNamespace
@@ -32,7 +31,7 @@ from anthropic.types.beta import BetaMessageParam
 from conftest import STREAM_LIMIT
 from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.trace import StatusCode
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict
 
 # Tests that build a stream state without a client size the process-wide stream budget, which
 # only init() and the span processor set; the core's own tests use the same private name.
@@ -2498,53 +2497,6 @@ def test_many_small_tool_blocks_are_all_kept() -> None:
 
 
 @pytest.mark.parametrize(
-    "signatures", [["sig"], ["sig", "s" * 60_000]], ids=["fits", "rejected-later"]
-)
-def test_signature_after_stop_keeps_the_settled_tool_input_charge(signatures: list[str]) -> None:
-    implementation = cast(Any, telemetry_dev_anthropic)
-    # Control characters cost six bytes each once serialized, one in a structural measure.
-    state = _tool_stream([json.dumps({"x": "\x01" * 1000})])
-    for signature in signatures:
-        implementation._record_stream_event(
-            {
-                "type": "content_block_delta",
-                "index": 0,
-                "delta": {"type": "signature_delta", "signature": signature},
-            },
-            state,
-        )
-    charged = state.budget.bytes_used
-
-    output = implementation._stream_partial(state)["output"]
-
-    assert output is not None
-    assert charged >= len(json.dumps(output, ensure_ascii=False, separators=(",", ":")).encode())
-
-
-@pytest.mark.parametrize(
-    "signatures", [["sig"], ["sig", "s" * 60_000]], ids=["fits", "rejected-later"]
-)
-def test_tool_input_after_the_stop_stays_charged_through_signatures(
-    signatures: list[str],
-) -> None:
-    implementation = cast(Any, telemetry_dev_anthropic)
-    record = implementation._record_stream_event
-    state = _tool_stream(['{"x":1}'])
-    for _ in range(200):
-        deltas = [{"type": "input_json_delta", "partial_json": "\x01" * 1000}] + [
-            {"type": "signature_delta", "signature": signature} for signature in signatures
-        ]
-        for delta in deltas:
-            record({"type": "content_block_delta", "index": 0, "delta": delta}, state)
-        retained = sum(len(json.dumps(raw)) - 2 for raw in state.tool_json.values()) + sum(
-            len(json.dumps(block)) for block in state.blocks.values()
-        )
-        assert retained <= state.budget.bytes_used
-
-    assert state.budget.truncated is True
-
-
-@pytest.mark.parametrize(
     "signatures", [["sig"], ["sig", "s" * 60_000]], ids=["accepted", "rejected"]
 )
 def test_unsettled_tool_input_stays_charged_at_its_escaped_size_through_signatures(
@@ -2581,8 +2533,7 @@ def test_unsettled_tool_input_stays_charged_at_its_escaped_size_through_signatur
             state,
         )
 
-    # No content_block_stop, so the replacement re-measures the raw input through the core.
-    assert 0 not in state.settled_tool_blocks
+    # No content_block_stop, so the state still holds the raw input and must charge it.
     assert state.tool_json[0] == raw_input
     escaped_input = len(json.dumps(raw_input)) - 2
     assert escaped_input == 6_000
@@ -2592,49 +2543,6 @@ def test_unsettled_tool_input_stays_charged_at_its_escaped_size_through_signatur
         assert "signature" not in state.blocks[0]
     else:
         assert state.blocks[0]["signature"] == "sig"
-
-
-@pytest.mark.parametrize(
-    "replacement",
-    [
-        {
-            "type": "content_block_start",
-            "index": 0,
-            "content_block": {"type": "tool_use", "id": "t1", "name": "calc"},
-        },
-        {
-            "type": "content_block_start",
-            "index": 0,
-            "content_block": {"type": "compaction", "content": "summary"},
-        },
-        {
-            "type": "content_block_delta",
-            "index": 0,
-            "delta": {"type": "compaction_delta", "content": "c" * 60_000},
-        },
-    ],
-    ids=["new-start", "compaction-start", "dropped"],
-)
-def test_block_after_a_settled_tool_is_charged_like_a_fresh_one(
-    replacement: dict[str, Any],
-) -> None:
-    implementation = cast(Any, telemetry_dev_anthropic)
-    record = implementation._record_stream_event
-    after_settled = _tool_stream(['{"x":1}'])
-    fresh = implementation._StreamState()
-    for state in (after_settled, fresh):
-        record(replacement, state)
-        for delta in [
-            {"type": "input_json_delta", "partial_json": "a" * 1000},
-            {"type": "signature_delta", "signature": "sig"},
-        ]:
-            record({"type": "content_block_delta", "index": 0, "delta": delta}, state)
-
-    retained = sum(len(raw) for raw in after_settled.tool_json.values()) + sum(
-        len(json.dumps(block)) for block in after_settled.blocks.values()
-    )
-    assert retained <= after_settled.budget.bytes_used
-    assert after_settled.block_reservations[0] == fresh.block_reservations[0]
 
 
 def test_escape_heavy_text_is_charged_the_same_with_or_without_a_start_block() -> None:
@@ -3411,29 +3319,28 @@ def test_stream_capture_keeps_pydantic_extras_from_slot_storage() -> None:
     assert bounded == {"type": "text", "citations_extra": "kept"}
 
 
-def test_stream_capture_alias_inspection_is_bounded(
-    memory: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    implementation = cast(Any, telemetry_dev_anthropic)
-    stored = implementation._stored
+def test_stream_capture_alias_inspection_is_bounded(memory: SimpleNamespace) -> None:
     alias_reads = 0
 
-    def counted_stored(value: Any, name: str) -> Any:
-        nonlocal alias_reads
-        if name == "alias":
+    class CountedField:
+        def __init__(self, alias: str) -> None:
+            self._alias = alias
+
+        @property
+        def alias(self) -> str:
+            nonlocal alias_reads
             alias_reads += 1
-        return stored(value, name)
+            return self._alias
 
     class SparseModel:
         __pydantic_fields__ = {
-            f"unused_{index}": Field(alias=f"unused-{index}") for index in range(5_000)
-        } | {"from_": Field(alias="from")}
+            f"unused_{index}": CountedField(f"unused-{index}") for index in range(5_000)
+        } | {"from_": CountedField("from")}
 
         def __init__(self) -> None:
             self.type = "fallback"
             self.from_ = {"model": "claude-opus-5"}
 
-    monkeypatch.setattr(implementation, "_stored", counted_stored)
     events = [
         {"type": "content_block_start", "index": 0, "content_block": SparseModel()},
         {"type": "message_stop"},
@@ -3450,62 +3357,6 @@ def test_stream_capture_alias_inspection_is_bounded(
     output = json.loads(str(attrs(only_span(memory))["gen_ai.output.messages"]))
     assert output[0]["content"] == [{"type": "fallback", "from": {"model": "claude-opus-5"}}]
     assert alias_reads <= 1_000
-
-
-def _spoofed_and_aliased_storage(calls: list[str]) -> list[Any]:
-    class Payload:
-        def __get__(self, instance: Any, owner: Any) -> dict[str, Any]:
-            calls.append("payload")
-            return {"custom": {"input": "x"}, "text": "x"}
-
-    class Spoofed(Payload):
-        @property
-        def __class__(self) -> type:  # type: ignore[override]
-            calls.append("__class__")
-            return types.MemberDescriptorType
-
-        __name__ = "__pydantic_extra__"
-
-    class SpoofedModel:
-        __pydantic_extra__ = Spoofed()
-
-    class Meta(type):
-        __pydantic_extra__ = type.__dict__["__doc__"]
-        __dict__ = type.__dict__["__doc__"]  # type: ignore[assignment]
-
-    class Aliased(metaclass=Meta):
-        __doc__ = Payload()  # type: ignore[assignment]
-
-    return [SpoofedModel(), Aliased]
-
-
-def test_stream_capture_never_runs_storage_properties() -> None:
-    calls: list[str] = []
-
-    class Hostile:
-        @property
-        def __dict__(self) -> dict[str, Any]:  # type: ignore[override]
-            calls.append("__dict__")
-            return {"text": "x"}
-
-        @property
-        def __pydantic_extra__(self) -> dict[str, Any]:
-            calls.append("__pydantic_extra__")
-            return {"text": "x"}
-
-        @property
-        def model_fields_set(self) -> set[str]:
-            calls.append("model_fields_set")
-            return {"encrypted_content"}
-
-    implementation = cast(Any, telemetry_dev_anthropic)
-    implementation._bounded_native(Hostile(), STREAM_LIMIT)
-    implementation._field_present(Hostile(), "encrypted_content")
-    for hostile in _spoofed_and_aliased_storage(calls):
-        implementation._bounded_native(hostile, STREAM_LIMIT)
-        implementation._field_present(hostile, "text")
-
-    assert calls == []
 
 
 def test_stream_capture_bounds_underreported_mapping_traversal() -> None:

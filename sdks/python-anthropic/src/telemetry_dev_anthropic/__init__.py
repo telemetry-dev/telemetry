@@ -94,44 +94,14 @@ def _field(value: Any, name: str) -> Any:
     return getattr(value, name, None)
 
 
-_TYPE_MRO = type.__dict__["__mro__"]
-_TYPE_NAMESPACE = type.__dict__["__dict__"]
-
-
-def _is_storage_descriptor(descriptor: object, name: str) -> bool:
-    kind = type(descriptor)
-    allowed = kind is types.MemberDescriptorType or (
-        name == "__dict__" and kind is types.GetSetDescriptorType
-    )
-    return allowed and cast(Any, descriptor).__name__ == name
-
-
-def _stored(value: Any, name: str) -> Any:
-    # Read instance storage through C-level slot descriptors only, so a property on a
-    # hostile object never runs inside a bounded read.
-    cls = type(cast(object, value))
-    for klass in _TYPE_MRO.__get__(cls):
-        namespace = _TYPE_NAMESPACE.__get__(klass)
-        if name not in namespace:
-            continue
-        descriptor = namespace[name]
-        if not _is_storage_descriptor(descriptor, name):
-            return None
-        try:
-            return descriptor.__get__(value, cls)
-        except (AttributeError, TypeError):
-            return None
-    return None
-
-
 def _field_present(value: Any, name: str) -> bool:
     if isinstance(value, Mapping):
         return name in cast(Mapping[str, Any], value)
     for storage in ("__pydantic_fields_set__", "__fields_set__"):
-        fields_set: object = _stored(value, storage)
+        fields_set: object = getattr(value, storage, None)
         if type(fields_set) is set:
             return name in cast(set[str], fields_set)
-    namespace = _stored(value, "__dict__")
+    namespace = getattr(value, "__dict__", None)
     return type(namespace) is dict and name in cast(dict[str, Any], namespace)
 
 
@@ -288,7 +258,7 @@ def _offered_tools(tools: Any) -> dict[str, str] | None:
             if "input_schema" in fields:
                 definition["parameters"] = _native(fields["input_schema"])
         definitions.append(definition)
-    return {"gen_ai.tool.definitions": _tools_json(definitions)} if definitions else None
+    return {"gen_ai.tool.definitions": json_dumps(definitions)} if definitions else None
 
 
 def _add_prompt(fields: Mapping[str, Any], messages: object) -> dict[str, Any]:
@@ -500,11 +470,6 @@ def _add_container(fields: dict[str, Any], container_id: str | None) -> None:
         }
 
 
-def _is_anthropic_class(client: object | None, name: str) -> bool:
-    cls = getattr(anthropic, name, None)
-    return isinstance(cls, type) and isinstance(client, cls)
-
-
 _CLIENT_PROVIDERS = (
     ("AnthropicBedrock", "aws.bedrock"),
     ("AsyncAnthropicBedrock", "aws.bedrock"),
@@ -517,7 +482,8 @@ _CLIENT_PROVIDERS = (
 
 def _provider_for_client(client: object | None) -> str:
     for name, provider in _CLIENT_PROVIDERS:
-        if _is_anthropic_class(client, name):
+        cls = getattr(anthropic, name, None)
+        if isinstance(cls, type) and isinstance(client, cls):
             return provider
     return "anthropic"
 
@@ -646,7 +612,6 @@ class _StreamState:
         self.unresolved_replacements: set[int] = set()
         self.unresolved_encrypted_content: set[int] = set()
         self.envelope_charged = False
-        self.settled_tool_blocks: set[int] = set()
 
     @property
     def blocks(self) -> dict[int, dict[str, Any]]:
@@ -778,10 +743,10 @@ def _bounded_stream_native(
         )
     if isinstance(value, str):
         return _encodable(value)
-    namespace = _stored(value, "__dict__")
+    namespace = getattr(value, "__dict__", None)
     if type(namespace) is not dict:
         return value
-    extra = _stored(value, "__pydantic_extra__")
+    extra = getattr(value, "__pydantic_extra__", None)
     mappings = (
         (cast(Mapping[Any, Any], extra), cast(Mapping[Any, Any], namespace))
         if type(extra) is dict
@@ -799,13 +764,10 @@ def _bounded_stream_native(
 
 def _model_fields(value: Any) -> Mapping[str, Any]:
     # Pydantic keeps an aliased field under its Python name (`from_` for the wire key
-    # `from`). Read the class's field table directly, so that no property runs.
-    for klass in _TYPE_MRO.__get__(type(cast(object, value))):
-        namespace = _TYPE_NAMESPACE.__get__(klass)
-        fields = namespace.get("__pydantic_fields__", namespace.get("model_fields"))
-        if type(fields) is dict:
-            return cast(dict[str, Any], fields)
-    return {}
+    # `from`). The table of fields is `model_fields` before pydantic 2.10.
+    cls = type(cast(object, value))
+    fields = getattr(cls, "__pydantic_fields__", getattr(cls, "model_fields", None))
+    return cast(dict[str, Any], fields) if type(fields) is dict else {}
 
 
 def _bounded_stream_mappings(
@@ -828,7 +790,7 @@ def _bounded_stream_mappings(
                     raise _StreamCaptureLimit
                 remaining_items[0] -= 1
                 if fields:
-                    alias = _stored(fields.get(key), "alias")
+                    alias = getattr(fields.get(key), "alias", None)
                     if type(alias) is str:
                         key = alias
                 if key in seen_keys:
@@ -1018,22 +980,6 @@ def _append_tool_json(index: int, value: Any, state: _StreamState) -> None:
     parts.write(_string(value) or "")
 
 
-def _append_item(target: dict[str, Any], key: str, value: Any) -> None:
-    if value is None:
-        return
-    existing = target.get(key)
-    if isinstance(existing, list):
-        cast(list[Any], existing).append(_native(value))
-        return
-    items: list[Any] = (
-        list(cast(Sequence[Any], existing))
-        if isinstance(existing, Sequence) and not isinstance(existing, str)
-        else []
-    )
-    items.append(_native(value))
-    target[key] = items
-
-
 def _record_content_block_start(event: Any, state: _StreamState) -> None:
     if not state.capture_output:
         return
@@ -1060,7 +1006,6 @@ def _record_content_block_start(event: Any, state: _StreamState) -> None:
         else {"type": block_type}
     )
     if block_type == "compaction":
-        state.settled_tool_blocks.discard(block_index)
         if not _reserve_replacement(block_index, retained_block, state, recover_unseen=True):
             if _field_present(content_block, "encrypted_content"):
                 _mark_unresolved_encrypted_content(block_index, state)
@@ -1072,7 +1017,6 @@ def _record_content_block_start(event: Any, state: _StreamState) -> None:
         return
     if not _reserve(block_index, content_block, state):
         return
-    state.settled_tool_blocks.discard(block_index)
     if block_type == "text":
         state.blocks[block_index] = {
             "type": "text",
@@ -1153,27 +1097,16 @@ def _reserve_replacement(
     held_bytes, held_items = state.block_reservations.get(index, (0, 0))
     base_bytes = budget.bytes_used - held_bytes
     base_items = budget.items_used - held_items
-    if index in state.settled_tool_blocks:
-        cost = _settled_replacement_cost(index, block, state)
-        if (
-            cost is None
-            or base_bytes + cost[0] > budget.max_bytes
-            or base_items + cost[1] > budget.max_items
-        ):
-            _reject_replacement(index, state, recover_unseen=recover_unseen)
-            return False
-        measured_bytes, measured_items = cost
-    else:
-        raw_input = state.tool_json.get(index)
-        retained = block if raw_input is None else (block, raw_input)
-        candidate = telemetry_dev.CaptureBudget(budget.max_bytes, budget.max_items)
-        candidate.bytes_used = base_bytes
-        candidate.items_used = base_items
-        if not candidate.accept(retained):
-            _reject_replacement(index, state, recover_unseen=recover_unseen)
-            return False
-        measured_bytes = candidate.bytes_used - base_bytes
-        measured_items = candidate.items_used - base_items
+    raw_input = state.tool_json.get(index)
+    retained = block if raw_input is None else (block, raw_input)
+    candidate = telemetry_dev.CaptureBudget(budget.max_bytes, budget.max_items)
+    candidate.bytes_used = base_bytes
+    candidate.items_used = base_items
+    if not candidate.accept(retained):
+        _reject_replacement(index, state, recover_unseen=recover_unseen)
+        return False
+    measured_bytes = candidate.bytes_used - base_bytes
+    measured_items = candidate.items_used - base_items
     if not _reserve_bytes(budget, base_bytes + measured_bytes):
         _reject_replacement(index, state, recover_unseen=recover_unseen)
         return False
@@ -1228,22 +1161,13 @@ def _drop_stale_signature(index: int, state: _StreamState) -> None:
     base_bytes = state.budget.bytes_used - held_bytes
     base_items = state.budget.items_used - held_items
     measured: tuple[int, int] | None = None
-    if index in state.settled_tool_blocks:
-        cost = _settled_replacement_cost(index, stripped, state)
-        if (
-            cost is not None
-            and base_bytes + cost[0] <= state.budget.max_bytes
-            and base_items + cost[1] <= state.budget.max_items
-        ):
-            measured = cost
-    else:
-        raw_input = state.tool_json.get(index)
-        retained = stripped if raw_input is None else (stripped, raw_input)
-        candidate = telemetry_dev.CaptureBudget(state.budget.max_bytes, state.budget.max_items)
-        candidate.bytes_used = base_bytes
-        candidate.items_used = base_items
-        if candidate.accept(retained):
-            measured = (candidate.bytes_used - base_bytes, candidate.items_used - base_items)
+    raw_input = state.tool_json.get(index)
+    retained = stripped if raw_input is None else (stripped, raw_input)
+    candidate = telemetry_dev.CaptureBudget(state.budget.max_bytes, state.budget.max_items)
+    candidate.bytes_used = base_bytes
+    candidate.items_used = base_items
+    if candidate.accept(retained):
+        measured = (candidate.bytes_used - base_bytes, candidate.items_used - base_items)
     if measured is not None and _reserve_bytes(state.budget, base_bytes + measured[0]):
         state.budget.items_used = base_items + measured[1]
         state.block_reservations[index] = measured
@@ -1254,7 +1178,6 @@ def _drop_stale_signature(index: int, state: _StreamState) -> None:
 def _drop_stale_compaction(index: int, state: _StreamState) -> None:
     state.blocks.pop(index, None)
     state.tool_json.pop(index, None)
-    state.settled_tool_blocks.discard(index)
     _release(index, state)
 
 
@@ -1333,7 +1256,9 @@ def _record_content_block_delta(event: Any, state: _StreamState) -> None:
     elif delta_type == "text_delta":
         _append_string(block_index, block, "text", _field(delta, "text"), state)
     elif delta_type == "citations_delta":
-        _append_item(block, "citations", _field(delta, "citation"))
+        citation = _field(delta, "citation")
+        if citation is not None:
+            block.setdefault("citations", []).append(citation)
     elif delta_type == "thinking_delta":
         _append_string(block_index, block, "thinking", _field(delta, "thinking"), state)
 
@@ -1420,17 +1345,6 @@ def _settled_cost(
     return size, items
 
 
-def _settled_replacement_cost(
-    index: int, block: Mapping[str, Any], state: _StreamState
-) -> tuple[int, int] | None:
-    """Settled cost plus any raw input that arrived again, charged as it was while streaming."""
-    cost = _settled_cost(index, block, state)
-    raw_input = state.tool_json.get(index)
-    if cost is None or not raw_input:
-        return cost
-    return cost[0] + telemetry_dev.CaptureBudget.json_string_bytes(raw_input), cost[1]
-
-
 def _settle_tool_input(index: int, state: _StreamState) -> None:
     """Recharge a finished tool input at what the final bounded check will measure.
 
@@ -1471,7 +1385,6 @@ def _settle_tool_input(index: int, state: _StreamState) -> None:
     state.block_reservations[index] = (size, items)
     state.blocks[index] = finalized
     del state.tool_json[index]
-    state.settled_tool_blocks.add(index)
 
 
 def _stream_event_has_output(event: Any) -> bool:
@@ -1895,11 +1808,6 @@ def _wrap_stream_manager_async(
     return wrapper
 
 
-def _own_method(resource: object, name: str) -> bool:
-    namespace = getattr(resource, "__dict__", {})
-    return isinstance(namespace, Mapping) and name in namespace
-
-
 def _original_method(current: Any, resource: object) -> Any:
     function = getattr(current, "__func__", current)
     original = getattr(function, _ORIGINAL_ATTR, None)
@@ -1925,7 +1833,7 @@ def _patch_instance_method(
     current = getattr(resource, name, None)
     if current is None:
         return
-    if getattr(current, _WRAPPED_ATTR, False) and _own_method(resource, name):
+    if getattr(current, _WRAPPED_ATTR, False) and name in getattr(resource, "__dict__", {}):
         return
     original = _original_method(current, resource)
     setattr(resource, name, _wrap_method(original, name, async_resource, lambda _: provider_name))
@@ -1984,14 +1892,3 @@ def uninstrument_anthropic() -> None:
 
 
 __all__ = ["__version__", "instrument_anthropic", "uninstrument_anthropic", "wrap_anthropic"]
-
-
-def _tools_json(definitions: list[dict[str, Any]]) -> str:
-    """The definitions as JSON, or only their types and names when a schema cannot be
-    serialized, such as one holding a cycle: the wrapper maps the request outside any catch."""
-    try:
-        return json_dumps(definitions)
-    except (TypeError, ValueError):
-        return json_dumps(
-            [{key: tool[key] for key in ("type", "name") if key in tool} for tool in definitions]
-        )
