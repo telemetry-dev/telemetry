@@ -15,7 +15,7 @@ import {
 } from "@opentelemetry/sdk-trace-base";
 
 import { createCapturePolicy } from "./capture.ts";
-import { DORMANT_INTERVAL_MS, DURATION_BUCKETS, TOKEN_BUCKETS } from "./metrics.ts";
+import { createClientHistograms, DORMANT_INTERVAL_MS } from "./metrics.ts";
 import { sessionSampler } from "./session.ts";
 import {
   createMetricExporter,
@@ -188,17 +188,7 @@ function buildCore(config: GenerationEmitterConfig): EmitterCore {
     const meterProvider = new MeterProvider({ resource, readers: [reader] });
     const meter = meterProvider.getMeter(sdkName, SCOPE_VERSION);
 
-    const durationHistogram = meter.createHistogram("gen_ai.client.operation.duration", {
-      unit: "s",
-      advice: { explicitBucketBoundaries: DURATION_BUCKETS },
-    });
-
-    const tokenHistogram = meter.createHistogram("gen_ai.client.token.usage", {
-      unit: "{token}",
-      advice: { explicitBucketBoundaries: TOKEN_BUCKETS },
-    });
-
-    return { durationHistogram, tokenHistogram, shutdown: () => meterProvider.shutdown() };
+    return { ...createClientHistograms(meter), shutdown: () => meterProvider.shutdown() };
   };
 
   return { tracer, sendSpans, buildMetrics };

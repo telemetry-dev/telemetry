@@ -15,7 +15,7 @@ import type { ReadableSpan, SpanExporter } from "@opentelemetry/sdk-trace-base";
 
 import { TRUNCATION_MARKER, truncate } from "./attrs.ts";
 import { CAPTURE_PROBE_HEADER, type CapturePolicy, withoutContent } from "./capture.ts";
-import { DEFAULT_BATCH } from "./config.ts";
+import { DEFAULT_BATCH, MAX_TIMER_DELAY_MS } from "./config.ts";
 import { reportError } from "./debug.ts";
 import { MAX_RECORD_BYTES } from "./queue.ts";
 
@@ -130,8 +130,6 @@ function exportFailureLine(error: Error): string | undefined {
   return `telemetry.dev export failed: ${error.message}${cause}. ${advice}.`;
 }
 
-const EXPORT_TIMEOUT = "TimeoutError";
-
 /** The rejections of fetch itself, as opposed to a bug elsewhere in an export. */
 const unreached = new WeakSet<object>();
 
@@ -148,119 +146,43 @@ export interface OtlpTarget {
 
 const RETRY_DELAYS_MS = [100, 500] as const;
 const MAX_RETRY_AFTER_MS = 2_000;
-const MAX_TIMER_DELAY_MS = 2_147_483_647;
 
 const RETRYABLE_STATUSES = new Set([429, 502, 503, 504]);
 
-const isRetryableStatus = (status: number) => RETRYABLE_STATUSES.has(status);
-
-const HTTP_MONTHS = [
-  "Jan",
-  "Feb",
-  "Mar",
-  "Apr",
-  "May",
-  "Jun",
-  "Jul",
-  "Aug",
-  "Sep",
-  "Oct",
-  "Nov",
-  "Dec",
-];
-
-const HTTP_WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-
-const HTTP_WEEKDAYS_LONG = [
-  "Sunday",
-  "Monday",
-  "Tuesday",
-  "Wednesday",
-  "Thursday",
-  "Friday",
-  "Saturday",
-];
-
-const httpDateTimestamp = (
-  weekday: string,
-  dayText: string,
-  monthText: string,
-  yearText: string,
-  hourText: string,
-  minuteText: string,
-  secondText: string,
-  weekdays: string[],
-): number | undefined => {
-  const day = Number(dayText);
-  const month = HTTP_MONTHS.indexOf(monthText);
-  const year = Number(yearText);
-  const hour = Number(hourText);
-  const minute = Number(minuteText);
-  const second = Number(secondText);
-
-  if (hour > 23 || minute > 59 || second > 59) return undefined;
-  const date = new Date(0);
-  date.setUTCFullYear(year, month, day);
-  date.setUTCHours(hour, minute, second, 0);
-
-  if (
-    date.getUTCFullYear() !== year ||
-    date.getUTCMonth() !== month ||
-    date.getUTCDate() !== day ||
-    weekdays[date.getUTCDay()] !== weekday
-  ) {
-    return undefined;
-  }
-
-  return date.getTime();
-};
-
-const parseHttpDate = (value: string): number | undefined => {
-  const imf =
-    /^(Mon|Tue|Wed|Thu|Fri|Sat|Sun), (\d{2}) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d{4}) (\d{2}):(\d{2}):(\d{2}) GMT$/.exec(
-      value,
-    );
-
-  if (imf)
-    return httpDateTimestamp(
-      ...(imf.slice(1) as [string, string, string, string, string, string, string]),
-      HTTP_WEEKDAYS,
-    );
-
+/** Writes the two obsolete HTTP date forms, RFC 850 and asctime, in the current form. */
+const toCurrentHttpDate = (value: string): string => {
   const rfc850 =
-    /^(Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), (\d{2})-(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-(\d{2}) (\d{2}):(\d{2}):(\d{2}) GMT$/.exec(
+    /^(Mon|Tues|Wednes|Thurs|Fri|Satur|Sun)day, (\d{2})-(\w{3})-(\d{2}) (\d{2}:\d{2}:\d{2}) GMT$/.exec(
       value,
     );
 
   if (rfc850) {
-    const fields = rfc850.slice(1) as [string, string, string, string, string, string, string];
+    const [, weekday, day, month, shortYear, time] = rfc850;
     const currentYear = new Date().getUTCFullYear();
-    let year = Math.floor(currentYear / 100) * 100 + Number(fields[3]);
+    let year = Math.floor(currentYear / 100) * 100 + Number(shortYear);
 
     if (year > currentYear + 50) year -= 100;
-    fields[3] = String(year);
 
-    return httpDateTimestamp(...fields, HTTP_WEEKDAYS_LONG);
+    return `${weekday!.slice(0, 3)}, ${day} ${month} ${year} ${time} GMT`;
   }
 
-  const asctime =
-    /^(Mon|Tue|Wed|Thu|Fri|Sat|Sun) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) ( [1-9]|[12]\d|3[01]) (\d{2}):(\d{2}):(\d{2}) (\d{4})$/.exec(
-      value,
-    );
+  const asctime = /^(\w{3}) (\w{3}) ( [1-9]|[1-3]\d) (\d{2}:\d{2}:\d{2}) (\d{4})$/.exec(value);
 
-  if (!asctime) return undefined;
-  const [, weekday, month, day, hour, minute, second, year] = asctime;
+  if (asctime) {
+    const [, weekday, month, day, time, year] = asctime;
 
-  return httpDateTimestamp(
-    weekday!,
-    day!.trim(),
-    month!,
-    year!,
-    hour!,
-    minute!,
-    second!,
-    HTTP_WEEKDAYS,
-  );
+    return `${weekday}, ${day!.replace(" ", "0")} ${month} ${year} ${time} GMT`;
+  }
+
+  return value;
+};
+
+const parseHttpDate = (value: string): number | undefined => {
+  const date = toCurrentHttpDate(value);
+  const at = Date.parse(date);
+
+  // Date.parse also reads other formats, and a day that does not exist as a later one.
+  return !Number.isNaN(at) && new Date(at).toUTCString() === date ? at : undefined;
 };
 
 const retryAfterMs = (res: Response): number | undefined => {
@@ -366,7 +288,7 @@ const postWithRetries = async (
 
       if (
         res.ok ||
-        !isRetryableStatus(res.status) ||
+        !RETRYABLE_STATUSES.has(res.status) ||
         attempt === RETRY_DELAYS_MS.length ||
         (retryAfter !== undefined && retryAfter > MAX_RETRY_AFTER_MS)
       ) {
@@ -661,7 +583,7 @@ const createExportLifecycle = (transport: Transport) => {
       timer = setTimeout(() => {
         controller.abort();
         const error = new Error(`telemetry.dev export timed out after ${limitMillis}ms`);
-        error.name = EXPORT_TIMEOUT;
+        error.name = "TimeoutError";
         timedOut.add(error);
         reject(error);
       }, limitMillis);
@@ -854,37 +776,25 @@ function createOtlpBatchSender<T extends ExportRecord>(
 }
 
 export function createTraceExporter(target: OtlpTarget, transport: Transport): SpanExporter {
-  const lifecycle = createExportLifecycle(transport);
-  const send = createOtlpBatchSender<ReadableSpan>(
-    ProtobufTraceSerializer,
-    target,
-    transport,
-    "trace",
-    lifecycle,
-  );
-
-  return {
-    export(spans, resultCallback) {
-      lifecycle.exportBatch(() => send(spans), resultCallback);
-    },
-    forceFlush: lifecycle.forceFlush,
-    shutdown: lifecycle.shutdown,
-  };
+  return createRecordExporter<ReadableSpan>(ProtobufTraceSerializer, target, transport, "trace");
 }
 
 export function createLogExporter(target: OtlpTarget, transport: Transport): LogRecordExporter {
+  return createRecordExporter<ReadableLogRecord>(ProtobufLogsSerializer, target, transport, "log");
+}
+
+function createRecordExporter<T extends ExportRecord>(
+  serializer: Serializer<T>,
+  target: OtlpTarget,
+  transport: Transport,
+  label: string,
+) {
   const lifecycle = createExportLifecycle(transport);
-  const send = createOtlpBatchSender<ReadableLogRecord>(
-    ProtobufLogsSerializer,
-    target,
-    transport,
-    "log",
-    lifecycle,
-  );
+  const send = createOtlpBatchSender(serializer, target, transport, label, lifecycle);
 
   return {
-    export(logs, resultCallback) {
-      lifecycle.exportBatch(() => send(logs), resultCallback);
+    export(records: T[], resultCallback: (result: ExportResult) => void) {
+      lifecycle.exportBatch(() => send(records), resultCallback);
     },
     forceFlush: lifecycle.forceFlush,
     shutdown: lifecycle.shutdown,
