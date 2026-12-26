@@ -54,14 +54,11 @@ export class CliError extends Error {
   readonly hint: string | undefined;
   readonly retryable: boolean;
 
-  constructor(message: string, details: number | ErrorDetails = {}) {
+  constructor(
+    message: string,
+    { exitCode = EXIT.failure, code, hint, retryable = false }: ErrorDetails = {},
+  ) {
     super(message);
-    const {
-      exitCode = EXIT.failure,
-      code,
-      hint,
-      retryable = false,
-    } = typeof details === "number" ? { exitCode: details } : details;
     this.exitCode = exitCode;
     this.code = code ?? (exitCode === EXIT.usage ? "invalid_arguments" : "failed");
     this.hint = hint;
@@ -133,6 +130,13 @@ export const notSignedIn = () =>
     hint: `${BIN} login`,
   });
 
+export const sessionExpired = () =>
+  new CliError(`Your sign-in has expired or was disconnected. Run ${BIN} login again.`, {
+    exitCode: EXIT.auth,
+    code: "sign_in_expired",
+    hint: `${BIN} login`,
+  });
+
 // Each is a refresh or authorization the server refused for good.
 type AuthErrors = readonly (abstract new (...args: never[]) => Error)[];
 
@@ -185,13 +189,7 @@ const proxyNote = () => {
 export const translateError = (error: unknown, authErrors: AuthErrors, server: string): never => {
   if (error instanceof CliError) throw error;
 
-  if (authErrors.some((type) => error instanceof type)) {
-    throw new CliError(`Your sign-in has expired or was disconnected. Run ${BIN} login again.`, {
-      exitCode: EXIT.auth,
-      code: "sign_in_expired",
-      hint: `${BIN} login`,
-    });
-  }
+  if (authErrors.some((type) => error instanceof type)) throw sessionExpired();
 
   // The network error sits at the bottom of a chain: the SDK wraps fetch's
   // "fetch failed", which wraps the socket error that has the code.

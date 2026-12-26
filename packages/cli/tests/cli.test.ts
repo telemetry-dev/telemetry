@@ -57,21 +57,22 @@ afterAll(async () => {
 
 const sessionPath = () => join(home, sessionFile(fixture.url));
 
+const writeSession = (session: object) =>
+  writeFile(
+    sessionPath(),
+    JSON.stringify({ server: fixture.url, client: { client_id: "fixture-client" }, ...session }),
+    { mode: 0o600 },
+  );
+
 const signIn = (
   project?: (typeof PROJECTS)[number],
   scope = "openid email offline_access telemetry:read telemetry:payloads",
 ) =>
-  writeFile(
-    sessionPath(),
-    JSON.stringify({
-      server: fixture.url,
-      client: { client_id: "fixture-client" },
-      tokens: { access_token: TOKEN, token_type: "Bearer", scope },
-      email: "ada@acme.dev",
-      ...(project ? { project: { id: project.id, name: "support-bot" } } : {}),
-    }),
-    { mode: 0o600 },
-  );
+  writeSession({
+    tokens: { access_token: TOKEN, token_type: "Bearer", scope },
+    email: "ada@acme.dev",
+    ...(project ? { project: { id: project.id, name: "support-bot" } } : {}),
+  });
 
 beforeEach(async () => {
   home = await mkdtemp(join(tmpdir(), "telemetry-cli-"));
@@ -201,16 +202,10 @@ test("commands exit 4 when signed out, and status reports it", async () => {
   expect(JSON.parse(status.stdout)).toMatchObject({ signed_in: false });
 
   // A saved sign-in the server no longer accepts, with no refresh token to renew it.
-  await writeFile(
-    sessionPath(),
-    JSON.stringify({
-      server: fixture.url,
-      client: { client_id: "fixture-client" },
-      tokens: { access_token: "revoked", token_type: "Bearer" },
-      email: EMAIL,
-    }),
-    { mode: 0o600 },
-  );
+  await writeSession({
+    tokens: { access_token: "revoked", token_type: "Bearer" },
+    email: EMAIL,
+  });
 
   const refused = await run("status");
   expect(refused.code).toBe(4);
@@ -238,16 +233,10 @@ test("commands exit 4 when signed out, and status reports it", async () => {
   ).toMatchObject({ signed_in: true, sign_in_verified: false });
 
   // A refresh the server can't answer, here an outage, isn't a refused sign-in either.
-  await writeFile(
-    sessionPath(),
-    JSON.stringify({
-      server: fixture.url,
-      client: { client_id: "fixture-client" },
-      tokens: { access_token: "expired", token_type: "Bearer", refresh_token: REFRESH_TOKEN },
-      email: EMAIL,
-    }),
-    { mode: 0o600 },
-  );
+  await writeSession({
+    tokens: { access_token: "expired", token_type: "Bearer", refresh_token: REFRESH_TOKEN },
+    email: EMAIL,
+  });
   beforeRefresh.run = async () => "unavailable";
   const outage = await run("status");
   expect(outage.code).toBe(0);
@@ -263,15 +252,14 @@ test("commands exit 4 when signed out, and status reports it", async () => {
 
   // Tokens another authorization server issued can't be renewed here, outage or not.
   const session = JSON.parse(await readFile(sessionPath(), "utf8")) as Session;
-  await writeFile(
-    sessionPath(),
-    JSON.stringify({ ...session, tokens: { ...session.tokens, issuer: "https://elsewhere.test" } }),
-    { mode: 0o600 },
-  );
+  await writeSession({
+    ...session,
+    tokens: { ...session.tokens, issuer: "https://elsewhere.test" },
+  });
   expect((await run("status")).code).toBe(4);
 
   delete beforeRefresh.run;
-  await writeFile(sessionPath(), JSON.stringify(session), { mode: 0o600 });
+  await writeSession(session);
   expect(JSON.parse((await run("status", "--json")).stdout)).toMatchObject({
     signed_in: true,
     sign_in_verified: true,
@@ -1005,16 +993,10 @@ test("a request that times out inside fetch is a retryable timeout, not a failed
 const savedSession = async () => JSON.parse(await readFile(sessionPath(), "utf8"));
 
 test("a shell without a terminal signs in with --no-browser, then --finish, keeping the old sign-in until then and revoking it after", async () => {
-  await writeFile(
-    sessionPath(),
-    JSON.stringify({
-      server: fixture.url,
-      client: { client_id: "fixture-client" },
-      tokens: { access_token: TOKEN, token_type: "Bearer", refresh_token: "previous-refresh" },
-      project: { id: PROJECTS[1].id, name: "eval-runner" },
-    }),
-    { mode: 0o600 },
-  );
+  await writeSession({
+    tokens: { access_token: TOKEN, token_type: "Bearer", refresh_token: "previous-refresh" },
+    project: { id: PROJECTS[1].id, name: "eval-runner" },
+  });
 
   const started = await run("login", "--no-browser");
   expect(started.code).toBe(0);
@@ -1594,55 +1576,25 @@ test("a sign-in that can't reach the server says so, like any other command", as
   expect(JSON.parse(result.stderr).error).toMatchObject({ code: "unreachable", retryable: true });
 });
 
-test("an expired access token is refreshed and the new one saved", async () => {
-  await writeFile(
-    sessionPath(),
-    JSON.stringify({
-      server: fixture.url,
-      client: { client_id: "fixture-client" },
-      tokens: { access_token: "expired", token_type: "Bearer", refresh_token: REFRESH_TOKEN },
-    }),
-    { mode: 0o600 },
-  );
-
-  const result = await run("projects", "--json");
-  expect(result.code).toBe(0);
-  expect(JSON.parse(result.stdout).projects).toHaveLength(2);
-  expect(calls.some((call) => call.tool === "oauth:refresh_token")).toBe(true);
-  expect(await savedSession()).toMatchObject({
-    tokens: { access_token: TOKEN, refresh_token: REFRESH_TOKEN },
-  });
-});
-
 test("a refresh that loses a race with another command uses that command's sign-in and keeps its changes", async () => {
-  await writeFile(
-    sessionPath(),
-    JSON.stringify({
-      server: fixture.url,
-      client: { client_id: "fixture-client" },
-      tokens: { access_token: "expired", token_type: "Bearer", refresh_token: "rotated-away" },
-    }),
-    { mode: 0o600 },
-  );
+  await writeSession({
+    tokens: { access_token: "expired", token_type: "Bearer", refresh_token: "rotated-away" },
+  });
 
   // Another command refreshes first and sets a default project, so the server has
   // already rotated this command's refresh token when it arrives.
   beforeRefresh.run = async (refreshToken) => {
     if (refreshToken !== "rotated-away") return;
 
-    await writeFile(
-      sessionPath(),
-      JSON.stringify({
-        server: fixture.url,
-        client: { client_id: "fixture-client" },
-        tokens: { access_token: "expired", token_type: "Bearer", refresh_token: REFRESH_TOKEN },
-        project: { id: PROJECTS[0]!.id, name: "support-bot" },
-      }),
-    );
+    await writeSession({
+      tokens: { access_token: "expired", token_type: "Bearer", refresh_token: REFRESH_TOKEN },
+      project: { id: PROJECTS[0]!.id, name: "support-bot" },
+    });
   };
 
   const result = await run("projects", "--json");
   expect(result.code).toBe(0);
+  expect(JSON.parse(result.stdout).projects).toHaveLength(2);
   expect(await savedSession()).toMatchObject({
     tokens: { access_token: TOKEN, refresh_token: REFRESH_TOKEN },
     project: { id: PROJECTS[0]!.id },
@@ -1650,15 +1602,9 @@ test("a refresh that loses a race with another command uses that command's sign-
 });
 
 test("when the server refuses one command's refresh before another's is saved, both keep the new sign-in", async () => {
-  await writeFile(
-    sessionPath(),
-    JSON.stringify({
-      server: fixture.url,
-      client: { client_id: "fixture-client" },
-      tokens: { access_token: "expired", token_type: "Bearer", refresh_token: "rotating" },
-    }),
-    { mode: 0o600 },
-  );
+  await writeSession({
+    tokens: { access_token: "expired", token_type: "Bearer", refresh_token: "rotating" },
+  });
 
   // The server rotates "rotating" for the first command but answers slowly, and refuses
   // the second command's refresh with the same token at once.
@@ -1668,13 +1614,13 @@ test("when the server refuses one command's refresh before another's is saved, b
 
     if (!first) return "refuse";
     first = false;
-    await new Promise((resolve) => setTimeout(resolve, 1500));
+    await sleep(1500);
 
     return "accept";
   };
 
   const winner = run("projects", "--json");
-  await new Promise((resolve) => setTimeout(resolve, 500));
+  await sleep(500);
   const loser = run("projects", "--json");
 
   expect((await winner).code).toBe(0);
@@ -1692,15 +1638,9 @@ test("logout revokes the refresh token and keeps the client registration and oth
     tokens: { access_token: "x" },
   });
   await writeFile(join(home, "session.json"), production);
-  await writeFile(
-    sessionPath(),
-    JSON.stringify({
-      server: fixture.url,
-      client: { client_id: "fixture-client" },
-      tokens: { access_token: TOKEN, token_type: "Bearer", refresh_token: REFRESH_TOKEN },
-    }),
-    { mode: 0o600 },
-  );
+  await writeSession({
+    tokens: { access_token: TOKEN, token_type: "Bearer", refresh_token: REFRESH_TOKEN },
+  });
 
   const result = await run("logout");
   expect(result.code).toBe(0);
@@ -1741,14 +1681,12 @@ const recorded = async () =>
 
 // updateSession reads the config directory from the environment on each call.
 const inConfigDir = async (run: () => Promise<void>) => {
-  const configured = process.env.TELEMETRY_DEV_CONFIG_DIR;
-  process.env.TELEMETRY_DEV_CONFIG_DIR = home;
+  vi.stubEnv("TELEMETRY_DEV_CONFIG_DIR", home);
 
   try {
     await run();
   } finally {
-    if (configured === undefined) delete process.env.TELEMETRY_DEV_CONFIG_DIR;
-    else process.env.TELEMETRY_DEV_CONFIG_DIR = configured;
+    vi.unstubAllEnvs();
   }
 };
 

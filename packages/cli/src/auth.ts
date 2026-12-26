@@ -12,7 +12,7 @@ import type {
   StoredOAuthTokens,
 } from "@modelcontextprotocol/client";
 
-import { CliError, EXIT, translateError } from "./errors.ts";
+import { CliError, EXIT, sessionExpired, translateError, usageError } from "./errors.ts";
 import { BIN } from "./invocation.ts";
 import { loadSession, mcpUrl, type Session, updateSession } from "./session.ts";
 import { ADDRESS, oneLine } from "./terminal.ts";
@@ -32,11 +32,6 @@ const CALLBACK_PATH = "/callback";
 const LOGIN_TIMEOUT_MS = 10 * 60 * 1000;
 const OAUTH_TIMEOUT_MS = 15_000;
 
-/**
- * For OAuth requests the CLI makes, so a stalled server can't hold `login` or `logout`
- * open. The SDK follows only same-origin redirects with it; the CLI's own requests carry
- * a token and follow none.
- */
 /**
  * The URL of the CLI's client ID metadata document when `server` publishes one. A
  * server that accepts these documents then uses the URL as the CLI's client_id, and its
@@ -64,6 +59,11 @@ const publishedClientDocument = async (server: string) => {
   }
 };
 
+/**
+ * For OAuth requests the CLI makes, so a stalled server can't hold `login` or `logout`
+ * open. The SDK follows only same-origin redirects with it; the CLI's own requests carry
+ * a token and follow none.
+ */
 const oauthFetch = (url: string | URL, init?: RequestInit) =>
   fetch(url, { ...init, signal: init?.signal ?? AbortSignal.timeout(OAUTH_TIMEOUT_MS) });
 
@@ -142,7 +142,6 @@ export class SessionAuthProvider implements OAuthClientProvider {
     await this.#save((saved) => ({ ...saved, client }));
   }
 
-  /** Tokens saved by another command since this one loaded the session, if any. */
   /**
    * Takes up tokens another command saved since this one loaded the session, with the
    * client they were issued to. Returns whether there were any.
@@ -288,12 +287,8 @@ export class SessionAuthProvider implements OAuthClientProvider {
   }
 }
 
-const sessionExpired = () =>
-  new CliError(`Your sign-in has expired or was disconnected. Run ${BIN} login again.`, {
-    exitCode: EXIT.auth,
-    code: "sign_in_expired",
-    hint: `${BIN} login`,
-  });
+const signInFailed = (message: string) =>
+  new CliError(message, { exitCode: EXIT.auth, code: "sign_in_failed", hint: `${BIN} login` });
 
 export const grantedScopes = (session: Session) =>
   new Set((session.tokens?.scope ?? "").split(" ").filter(Boolean));
@@ -329,8 +324,6 @@ const fetchEmail = async (session: Session) => {
   }
 };
 
-type Callback = { readonly params: URLSearchParams };
-
 const CALLBACK_PAGE = (title: string, detail: string) => `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${title} · telemetry.dev</title>
@@ -345,8 +338,8 @@ svg{width:40px;height:40px}h1{font-size:20px;font-weight:600;margin:8px 0 0}p{ma
 
 /** Listens on a random loopback port for the browser's redirect back from consent. */
 const listenForCallback = async (state: string) => {
-  let deliver: (callback: Callback) => void = () => {};
-  const received = new Promise<Callback>((resolve) => {
+  let deliver: (params: URLSearchParams) => void = () => {};
+  const received = new Promise<URLSearchParams>((resolve) => {
     deliver = resolve;
   });
 
@@ -374,7 +367,7 @@ const listenForCallback = async (state: string) => {
             ),
       );
 
-    deliver({ params: url.searchParams });
+    deliver(url.searchParams);
   });
 
   await new Promise<void>((resolve, reject) => {
@@ -420,7 +413,7 @@ const openBrowser = (url: URL) => {
 };
 
 /** Reads the address the browser ended on, for a browser on another machine. */
-const readPastedCallback = async (state: string, signal: AbortSignal): Promise<Callback> => {
+const readPastedCallback = async (state: string, signal: AbortSignal): Promise<URLSearchParams> => {
   const prompt = createInterface({ input: process.stdin, output: process.stderr });
   // Readline swallows Ctrl-C unless something listens; hand it to the process handler.
   prompt.on("SIGINT", () => process.kill(process.pid, "SIGINT"));
@@ -441,18 +434,14 @@ const readPastedCallback = async (state: string, signal: AbortSignal): Promise<C
         await Promise.race([question, ended]).catch((error: unknown) => {
           if (signal.aborted) throw error;
 
-          throw new CliError("Sign-in was cancelled.", {
-            exitCode: EXIT.auth,
-            code: "sign_in_failed",
-            hint: `${BIN} login`,
-          });
+          throw signInFailed("Sign-in was cancelled.");
         })
       ).trim();
 
       if (URL.canParse(answer)) {
         const params = new URL(answer).searchParams;
 
-        if (params.get("state") === state) return { params };
+        if (params.get("state") === state) return params;
       }
 
       process.stderr.write(
@@ -520,28 +509,22 @@ const authorize = async (
     if (error instanceof CliError) throw error;
 
     if (error instanceof OAuthError) {
-      throw new CliError(
+      throw signInFailed(
         error.code === "invalid_grant"
           ? `That sign-in link was already used or has expired. Run ${BIN} login again.`
           : `Sign-in failed: ${oneLine(error.message).slice(0, 300)}`,
-        { exitCode: EXIT.auth, code: "sign_in_failed", hint: `${BIN} login` },
       );
     }
 
     if (error instanceof IssuerMismatchError || error instanceof AuthorizationServerMismatchError) {
-      throw new CliError(
+      throw signInFailed(
         `The sign-in answer came from a different authorization server than this sign-in started with. Run ${BIN} login again.`,
-        { exitCode: EXIT.auth, code: "sign_in_failed", hint: `${BIN} login` },
       );
     }
 
     // Such as a refused client registration or a token endpoint that isn't https.
     if (error instanceof OAuthClientFlowError) {
-      throw new CliError(`Sign-in failed: ${oneLine(error.message).slice(0, 300)}`, {
-        exitCode: EXIT.auth,
-        code: "sign_in_failed",
-        hint: `${BIN} login`,
-      });
+      throw signInFailed(`Sign-in failed: ${oneLine(error.message).slice(0, 300)}`);
     }
 
     return translateError(error, [], provider.session.server);
@@ -553,20 +536,18 @@ const redeem = async (provider: SessionAuthProvider, params: URLSearchParams) =>
   const error = params.get("error");
 
   if (error) {
-    throw new CliError(
+    throw signInFailed(
       error === "access_denied"
         ? "Sign-in was cancelled in the browser."
         : `Sign-in failed: ${oneLine(params.get("error_description") ?? error)}.`,
-      { exitCode: EXIT.auth, code: "sign_in_failed", hint: `${BIN} login` },
     );
   }
 
   const code = params.get("code");
 
   if (!code) {
-    throw new CliError(
+    throw signInFailed(
       `The browser returned without an authorization code. Run ${BIN} login again.`,
-      { exitCode: EXIT.auth, code: "sign_in_failed", hint: `${BIN} login` },
     );
   }
 
@@ -637,10 +618,7 @@ export const login = async ({
     const { pending } = session;
 
     if (finish.trim() === "") {
-      throw new CliError(
-        `Pass the address the browser ended on: ${BIN} login --finish ${ADDRESS}`,
-        EXIT.usage,
-      );
+      throw usageError(`Pass the address the browser ended on: ${BIN} login --finish ${ADDRESS}`);
     }
 
     if (!pending) {
@@ -713,16 +691,12 @@ export const login = async ({
     onWaiting();
 
     const waits: Promise<URLSearchParams>[] = [
-      callback.received.then(({ params }) => params),
+      callback.received,
       new Promise<never>((_, reject) => {
         timeout = setTimeout(
           () =>
             reject(
-              new CliError(`Sign-in timed out after 10 minutes. Run ${BIN} login to try again.`, {
-                exitCode: EXIT.auth,
-                code: "sign_in_failed",
-                hint: `${BIN} login`,
-              }),
+              signInFailed(`Sign-in timed out after 10 minutes. Run ${BIN} login to try again.`),
             ),
           LOGIN_TIMEOUT_MS,
         );
@@ -732,7 +706,7 @@ export const login = async ({
     // Also with a browser: one that never opened, such as xdg-open missing or failing,
     // or a person who signed in on another device, leaves only the pasted address.
     if (process.stdin.isTTY) {
-      const pasted = readPastedCallback(state, abort.signal).then(({ params }) => params);
+      const pasted = readPastedCallback(state, abort.signal);
       // The prompt rejects when it is aborted after the browser answered first.
       pasted.catch(() => {});
       // A prompt closed with Ctrl-D only stops asking while a browser can still answer.
