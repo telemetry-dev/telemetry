@@ -126,7 +126,7 @@ def sampling_fields(model: str | None, body: Any) -> dict[str, Any]:
             {
                 "temperature": cfg.get("temperature"),
                 "top_p": cfg.get("topP") or cfg.get("top_p"),
-                "top_k": cfg.get("topK") or cfg.get("top_k"),
+                "top_k": cfg.get("topK", cfg.get("top_k")),
                 "max_tokens": cfg.get("maxTokens") or cfg.get("max_new_tokens"),
                 "stop_sequences": cfg.get("stopSequences"),
             }

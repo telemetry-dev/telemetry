@@ -1810,47 +1810,51 @@ def test_invoke_model_body_capture_ignores_a_small_configured_cap(
         assert exported.endswith("...[truncated]")
 
 
+@pytest.mark.parametrize(
+    ("sampling", "top_k"),
+    [
+        ({"topP": 0.9, "topK": 20, "maxTokens": 500}, 20),
+        ({"topP": 0.9, "topK": 0, "maxTokens": 500}, 0),
+        ({"top_p": 0.9, "top_k": 20, "max_new_tokens": 500}, 20),
+    ],
+)
 def test_invoke_model_nova_sampling_fields(
-    memory: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+    memory: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    sampling: dict[str, Any],
+    top_k: int,
 ) -> None:
     client = _client("bedrock-runtime")
     raw = _body({"output": {"message": {}}})
-    samplings = [
-        {"topP": 0.9, "topK": 20, "maxTokens": 500},
-        {"top_p": 0.9, "top_k": 20, "max_new_tokens": 500},
-    ]
     _stub_api_call(
         client,
-        [{"body": StreamingBody(io.BytesIO(raw), len(raw))} for _ in samplings],
+        [{"body": StreamingBody(io.BytesIO(raw), len(raw))}],
         monkeypatch,
     )
     wrap_bedrock(client)
 
-    for sampling in samplings:
-        response = client.invoke_model(  # type: ignore[attr-defined]
-            modelId="amazon.nova-pro-v1:0",
-            contentType="application/json",
-            body=_body(
-                {
-                    "messages": [],
-                    "inferenceConfig": {
-                        "temperature": 0.4,
-                        "stopSequences": ["stop"],
-                        **sampling,
-                    },
-                }
-            ),
-        )
-        response["body"].read()
+    response = client.invoke_model(  # type: ignore[attr-defined]
+        modelId="amazon.nova-pro-v1:0",
+        contentType="application/json",
+        body=_body(
+            {
+                "messages": [],
+                "inferenceConfig": {
+                    "temperature": 0.4,
+                    "stopSequences": ["stop"],
+                    **sampling,
+                },
+            }
+        ),
+    )
+    response["body"].read()
 
-    spans = memory.span_exporter.get_finished_spans()
-    assert len(spans) == 2
-    for span in spans:
-        assert span.attributes["gen_ai.request.temperature"] == 0.4
-        assert span.attributes["gen_ai.request.top_p"] == 0.9
-        assert span.attributes["gen_ai.request.top_k"] == 20
-        assert span.attributes["gen_ai.request.max_tokens"] == 500
-        assert span.attributes["gen_ai.request.stop_sequences"] == ("stop",)
+    span = memory.span_exporter.get_finished_spans()[0]
+    assert span.attributes["gen_ai.request.temperature"] == 0.4
+    assert span.attributes["gen_ai.request.top_p"] == 0.9
+    assert span.attributes["gen_ai.request.top_k"] == top_k
+    assert span.attributes["gen_ai.request.max_tokens"] == 500
+    assert span.attributes["gen_ai.request.stop_sequences"] == ("stop",)
 
 
 def test_invoke_model_stream_titan_counts_finish_and_unrewindable_body(
@@ -2045,6 +2049,24 @@ def test_embeddings_apply_guardrail_and_error(
     assert failed.attributes["gen_ai.response.id"] == "err-1"
     assert failed.attributes["aws.http.status_code"] == 429
     assert failed.attributes["aws.request.total_retry_delay_ms"] == 25
+
+
+def test_apply_guardrail_records_content_sent_as_a_tuple(
+    memory: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = _client("bedrock-runtime")
+    _stub_api_call(client, [{"action": "NONE"}], monkeypatch)
+    wrap_bedrock(client)
+
+    client.apply_guardrail(  # type: ignore[attr-defined]
+        guardrailIdentifier="gr-1",
+        guardrailVersion="1",
+        source="INPUT",
+        content=({"text": {"text": "ok"}},),
+    )
+
+    [span] = memory.span_exporter.get_finished_spans()
+    assert _json_attr(span, "gen_ai.input.messages")["content"] == [{"text": {"text": "ok"}}]
 
 
 def test_agent_stream_keeps_return_control_after_budget_exhaustion(

@@ -164,7 +164,7 @@ def _invoke_response(params: dict[str, Any], response: dict[str, Any]) -> dict[s
 
 def _guardrail_content(content: Any) -> list[Any] | None:
     """``ApplyGuardrail`` content as sent, but with each image as a part without its bytes."""
-    if not isinstance(content, list):
+    if not isinstance(content, list | tuple):
         return None
     parts: list[Any] = []
     for block in content:
