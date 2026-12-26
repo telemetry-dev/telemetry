@@ -1,6 +1,6 @@
 import { Api, VERSION } from "./api.ts";
 import { grantedScopes, login, logout, PAYLOADS_SCOPE } from "./auth.ts";
-import { CliError, EXIT, notSignedIn, payloadsNotAllowed, usageError } from "./errors.ts";
+import { CliError, EXIT, payloadsNotAllowed, usageError } from "./errors.ts";
 import { BIN, INSTALL } from "./invocation.ts";
 import { printMark } from "./mark.ts";
 import {
@@ -64,6 +64,7 @@ export const TAGLINE = "Traces, sessions, logs, and AI usage from your terminal.
 
 const out = (text = "") => process.stdout.write(`${text}\n`);
 const note = (text = "") => process.stderr.write(`${text}\n`);
+const dimNote = (text: string) => note(style.dim(text, process.stderr));
 
 /**
  * JSON for scripts and agents. JSON.stringify escapes C0 controls but not C1 controls
@@ -86,17 +87,9 @@ const string = (context: Context, name: string) => {
   return typeof value === "string" && value !== "" ? value : undefined;
 };
 
-const signedInSession = async () => {
-  const session = await loadSession(serverUrl());
-
-  if (!session.tokens) throw notSignedIn();
-
-  return session;
-};
-
 /** Runs `work` with an API client and closes it afterwards. */
 const withApi = async <A>(work: (api: Api, session: Session) => Promise<A>) => {
-  const session = await signedInSession();
+  const session = await loadSession(serverUrl());
   const api = new Api(session);
 
   try {
@@ -378,11 +371,8 @@ const noteCapped = (context: Context, window: Window | undefined) => {
   if (json(context) || string(context, "since") === undefined || !window?.capped_by_retention)
     return;
 
-  note(
-    style.dim(
-      `\nThis project keeps data from ${formatTimestamp(window.since)} on, so the window starts there.`,
-      process.stderr,
-    ),
+  dimNote(
+    `\nThis project keeps data from ${formatTimestamp(window.since)} on, so the window starts there.`,
   );
 };
 
@@ -427,7 +417,7 @@ const suggest = (context: Context, ...lines: (string | undefined)[]) => {
 
   if (json(context) || shown.length === 0) return;
 
-  note(style.dim(`\n${shown.join("\n")}`, process.stderr));
+  dimNote(`\n${shown.join("\n")}`);
 };
 
 /** The same command with the next page's cursor. */
@@ -465,8 +455,6 @@ const tokens = (input: number | null, output: number | null) =>
   input === null && output === null ? null : (input ?? 0) + (output ?? 0);
 
 const dim: Paint = style.dim;
-
-const nothing = (what: string) => note(style.dim(what, process.stderr));
 
 export async function home() {
   const session = await loadSession(serverUrl());
@@ -553,7 +541,7 @@ export async function loginCommand(context: Context) {
     },
     onWaiting: () => {
       reportStatus("blocked", "auth");
-      note(style.dim("Waiting for you to choose a workspace and select Allow…", stream));
+      dimNote("Waiting for you to choose a workspace and select Allow…");
     },
   }).catch((error: unknown) => {
     if (!asJson) reportStatus("error");
@@ -624,17 +612,14 @@ export async function loginCommand(context: Context) {
   );
 
   if (!grantedScopes(signedIn).has(PAYLOADS_SCOPE)) {
-    note(
-      style.dim(
-        `  Captured prompts and outputs stay hidden. Sign in again and allow them to use ${BIN} payload.`,
-        stream,
-      ),
+    dimNote(
+      `  Captured prompts and outputs stay hidden. Sign in again and allow them to use ${BIN} payload.`,
     );
   }
 
   if (lookupFailure) {
-    note(style.dim(`  Couldn't load your projects: ${oneLine(lookupFailure.message)}`, stream));
-    note(style.dim(`  Run ${BIN} projects to list them.`, stream));
+    dimNote(`  Couldn't load your projects: ${oneLine(lookupFailure.message)}`);
+    dimNote(`  Run ${BIN} projects to list them.`);
   } else if (signedIn.project) {
     note(`  Project ${style.bold(signedIn.project.name, stream)}`);
     note();
@@ -649,7 +634,7 @@ export async function loginCommand(context: Context) {
     note(`  This workspace has no projects yet. Create one at ${signedIn.server}`);
   }
 
-  if (INSTALL) note(style.dim(`To run it as telemetry, install it: ${INSTALL}`, stream));
+  if (INSTALL) dimNote(`To run it as telemetry, install it: ${INSTALL}`);
 }
 
 export async function logoutCommand(context: Context) {
@@ -680,11 +665,8 @@ export async function logoutCommand(context: Context) {
   );
 
   if (!revoked)
-    note(
-      style.dim(
-        `The server didn't confirm the sign-out, so the sign-in may still work elsewhere. To end it, disconnect the CLI in account settings at ${session.server}.`,
-        process.stderr,
-      ),
+    dimNote(
+      `The server didn't confirm the sign-out, so the sign-in may still work elsewhere. To end it, disconnect the CLI in account settings at ${session.server}.`,
     );
 }
 
@@ -751,7 +733,7 @@ export async function statusCommand(context: Context) {
     if (server !== DEFAULT_SERVER) out(`  Server    ${server}`);
 
     if (unchecked) {
-      note(style.dim(`Couldn't check the sign-in: ${oneLine(unchecked.message)}`, process.stderr));
+      dimNote(`Couldn't check the sign-in: ${oneLine(unchecked.message)}`);
     }
   } else {
     out(`Not signed in. Run ${style.bold(`${BIN} login`)}.`);
@@ -766,7 +748,7 @@ export async function projectsCommand(context: Context) {
 
     if (json(context)) return printJson(result);
 
-    if (result.projects.length === 0) return nothing("This workspace has no projects yet.");
+    if (result.projects.length === 0) return dimNote("This workspace has no projects yet.");
 
     out(
       table(
@@ -868,7 +850,7 @@ export async function tracesCommand(context: Context) {
       // Right after sign-in, the first traces command often finds a project with no
       // traces sent yet, and the next step is setting up the SDK, not a wider search.
       // Without --env, telemetry.dev leaves out experiment runs, which may be all there is.
-      nothing(
+      dimNote(
         !narrowed
           ? `No traces in ${project.name} outside experiments, which --env experiment lists. To send some, see ${QUICKSTART_URL}`
           : window.flags.length > 0 && page.window
@@ -958,7 +940,7 @@ export async function sessionsCommand(context: Context) {
     if (json(context)) return printJson(page);
 
     if (page.sessions.length === 0) {
-      nothing(
+      dimNote(
         window.flags.length > 0 && page.window
           ? `No sessions match ${windowText(page.window)}.`
           : `No sessions match.${widerRanges(string(context, "range"))}`,
@@ -1330,9 +1312,6 @@ const traceSummary = (spans: readonly Span[], total: number, partialOf: number |
 
   for (const span of spans) {
     const start = Date.parse(span.started_at);
-
-    if (!Number.isFinite(start)) continue;
-
     const label = spanLabel(span);
     const intervals = groups.get(label) ?? [];
 
@@ -1417,7 +1396,7 @@ function renderTrace(page: TraceDetailPage, spans: readonly Span[], logs: TraceD
   out();
 
   if (spans.length === 0) {
-    nothing("This trace has no spans yet.");
+    dimNote("This trace has no spans yet.");
 
     return;
   }
@@ -1548,7 +1527,7 @@ export async function logsCommand(context: Context) {
     );
 
     if (result.logs.length === 0) {
-      nothing("No logs match.");
+      dimNote("No logs match.");
 
       return noteCapped(context, result.window);
     }
@@ -1577,12 +1556,7 @@ export async function logsCommand(context: Context) {
 
     // A server from before log pages has more logs than it can return.
     if (result.has_more && !result.next_cursor)
-      note(
-        style.dim(
-          "\nShowing the newest logs. Raise --limit (up to 50) or narrow with --level.",
-          process.stderr,
-        ),
-      );
+      dimNote("\nShowing the newest logs. Raise --limit (up to 50) or narrow with --level.");
 
     suggest(context, nextPage(context, result.next_cursor ?? null));
   });
@@ -1709,7 +1683,7 @@ export async function findingsCommand(context: Context) {
     );
 
     if (result.findings.length === 0) {
-      nothing("Nothing found wrong in this window.");
+      dimNote("Nothing found wrong in this window.");
 
       return noteCapped(context, result.window);
     }
@@ -1923,9 +1897,7 @@ export async function usageCommand(context: Context) {
     );
 
     if (summary.breakdown.length >= summary.breakdown_limit) {
-      note(
-        style.dim(`\nThe ${summary.breakdown_limit} busiest groups by requests.`, process.stderr),
-      );
+      dimNote(`\nThe ${summary.breakdown_limit} busiest groups by requests.`);
     }
   });
 }
@@ -2021,7 +1993,7 @@ export async function payloadCommand(context: Context) {
 
       const warning = payloadWarning(payload!);
 
-      if (warning) note(style.dim(warning, process.stderr));
+      if (warning) dimNote(warning);
 
       return;
     }
