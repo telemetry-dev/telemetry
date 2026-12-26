@@ -785,6 +785,35 @@ test("chat telemetry reaches the configured ingest through the configured fetch"
   expect(errors).toEqual([]);
 });
 
+test("an empty base URL counts as unset", async () => {
+  vi.stubEnv("TELEMETRY_DEV_BASE_URL", "");
+
+  try {
+    const urls: string[] = [];
+
+    const mw = telemetryDev({
+      apiKey: "td_live_empty_base_url",
+      baseUrl: "",
+      environment: "test",
+      serviceName: "svc",
+      fetch: async (url: string | Request | URL) => {
+        urls.push(url instanceof Request ? url.url : url.toString());
+
+        return new Response(null, { status: 200 });
+      },
+    });
+
+    const ctx = makeCtx();
+
+    await mw.onStart?.(ctx);
+    await mw.onFinish?.(ctx, { finishReason: "stop", duration: 5, content: "ok" } as never);
+
+    expect(urls).toContain("https://api.telemetry.dev/v1/traces");
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
 test("Ollama-style nested sampling options populate gen_ai.request attrs", async () => {
   const { spanBatches, overrides } = makeCapture();
   const mw = middleware(overrides);

@@ -616,7 +616,7 @@ async function fetchPrompt(
 
     return response;
   } catch (error) {
-    // The timeout can also cut the body of an error response, which then fails with its status.
+    // The timeout can also cut the body of an error response, which then threw its status above.
     if (controller.signal.aborted) {
       throw new PromptError("timeout", `Fetching the prompt took more than ${FETCH_TIMEOUT_MS} ms`);
     }

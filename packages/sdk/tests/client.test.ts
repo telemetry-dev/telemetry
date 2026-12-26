@@ -587,26 +587,6 @@ test("resource carries service name and environment", async () => {
   expect(span.instrumentationScope.name).toBe("@telemetry-dev/sdk");
 });
 
-test("OTLP requests identify the calling SDK package", async () => {
-  const requests: Request[] = [];
-  init({
-    apiKey: "td_live_test",
-    baseUrl: "https://ingest.test",
-    exportMode: "immediate",
-    sdkName: "@telemetry-dev/cursor",
-    fetch: async (input, init) => {
-      requests.push(new Request(input, init));
-
-      return new Response(null, { status: 200 });
-    },
-  });
-
-  startSpan("identified").end();
-  await flush();
-
-  expect(requests[0]?.headers.get("x-telemetry-dev-sdk")).toBe("@telemetry-dev/cursor");
-});
-
 test("an empty base URL counts as unset", async () => {
   vi.stubEnv("TELEMETRY_DEV_BASE_URL", "");
   const urls: string[] = [];
@@ -625,6 +605,26 @@ test("an empty base URL counts as unset", async () => {
   await flush();
 
   expect(urls.at(-1)).toBe("https://api.telemetry.dev/v1/traces");
+});
+
+test("OTLP requests identify the calling SDK package", async () => {
+  const requests: Request[] = [];
+  init({
+    apiKey: "td_live_test",
+    baseUrl: "https://ingest.test",
+    exportMode: "immediate",
+    sdkName: "@telemetry-dev/cursor",
+    fetch: async (input, init) => {
+      requests.push(new Request(input, init));
+
+      return new Response(null, { status: 200 });
+    },
+  });
+
+  startSpan("identified").end();
+  await flush();
+
+  expect(requests[0]?.headers.get("x-telemetry-dev-sdk")).toBe("@telemetry-dev/cursor");
 });
 
 test("an ingest outage reaches onError once until an export gets through again", async () => {
