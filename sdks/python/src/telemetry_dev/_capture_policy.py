@@ -108,17 +108,15 @@ class CapturePolicy:
         with self._lock():
             return next(self._sent)
 
-    def observe(self, response: requests.Response, sent: int, probe: bool = False) -> None:
+    def observe(self, response: requests.Response, sent: int) -> None:
         """Reads the answer of an OTLP response to the request of order ``sent``. An answer to a
         request sent before the one whose answer applies is stale and is ignored. A success
         without the header comes from an ingest that does not send it and applies capture itself,
-        so content may go. So does the empty payload 400 that such an ingest gives the probe; any
-        other 400 to the probe, such as one for a body it cannot decode, leaves the answer
-        unknown."""
+        so content may go. A failure without the header leaves the answer unknown."""
         header = response.headers.get(CAPTURE_HEADER, "").strip().lower()
         if header in ("on", "off"):
             answer = header == "on"
-        elif response.ok or (probe and _is_empty_payload_400(response)):
+        elif response.ok:
             answer = True
         else:
             return
@@ -152,16 +150,6 @@ class CapturePolicy:
         else:
             done.wait(PROBE_TIMEOUT_S)
         return bool(self._capture)
-
-
-def _is_empty_payload_400(response: requests.Response) -> bool:
-    if response.status_code != 400:
-        return False
-    try:
-        message = cast("dict[str, Any]", response.json()).get("message")
-    except Exception:
-        return False
-    return isinstance(message, str) and message.startswith("Request contains no ")
 
 
 def capture_probe(
@@ -205,7 +193,7 @@ def capture_probe(
             },
             timeout=min(timeout, PROBE_TIMEOUT_S),
         )
-        capture.observe(response, sent, probe=True)
+        capture.observe(response, sent)
 
     return probe
 

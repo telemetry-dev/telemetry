@@ -602,11 +602,7 @@ async function probeCapture(
     body: JSON.stringify({ [field]: [{ resource: { attributes } }] }),
     signal,
   });
-  // An ingest without the probe answers it with the 400 of an empty payload. A 400 for anything
-  // else, such as a body it cannot decode, says nothing about capture.
-  const olderIngest =
-    res.status === 400 && ((await statusMessage(res)) ?? "").startsWith("Request contains no ");
-  capture.observe(res, sent, olderIngest);
+  capture.observe(res, sent);
   await cancelBody(res);
 }
 

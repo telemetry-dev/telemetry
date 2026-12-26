@@ -939,9 +939,7 @@ describe("the project's capture answer", () => {
   const PROBE_HEADER = "x-telemetry-dev-capture-probe";
 
   /** Answers the probe and each export with the next status and capture answer of `answers`. */
-  function ingest(
-    answers: { status?: number; capture?: string; reject?: boolean; message?: string }[],
-  ) {
+  function ingest(answers: { status?: number; capture?: string; reject?: boolean }[]) {
     const requests: { probe: boolean; contentType: string; text: string }[] = [];
 
     const fetchImpl: typeof fetch = async (_input, init) => {
@@ -958,16 +956,10 @@ describe("the project's capture answer", () => {
 
       if (answer.reject) throw new TypeError("fetch failed");
 
-      return new Response(
-        answer.message === undefined ? null : JSON.stringify({ message: answer.message }),
-        {
-          status: answer.status ?? 200,
-          headers: {
-            "content-type": "application/json",
-            ...(answer.capture === undefined ? {} : { "x-telemetry-dev-capture": answer.capture }),
-          },
-        },
-      );
+      return new Response(null, {
+        status: answer.status ?? 200,
+        headers: answer.capture === undefined ? {} : { "x-telemetry-dev-capture": answer.capture },
+      });
     };
 
     return { requests, fetchImpl };
@@ -1115,27 +1107,12 @@ describe("the project's capture answer", () => {
     expect(requests[2]!.text).not.toContain("secret-prompt");
   });
 
-  test.each([
-    { name: "the empty payload 400", status: 400, message: "Request contains no spans" },
-    { name: "a success without the header", status: 200, message: undefined },
-  ])("an ingest that answers the probe with $name gets content", async ({ status, message }) => {
-    const { requests, fetchImpl } = ingest([{ status, message }, { status: 200 }]);
+  test("an ingest that answers the probe without the header gets content", async () => {
+    const { requests, fetchImpl } = ingest([{ status: 200 }]);
     const exporter = createTraceExporter(target, { fetchImpl, capture: createCapturePolicy() });
 
     expect(await exportSpans(exporter, [chatSpan()])).toBe(ExportResultCode.SUCCESS);
     expect(requests[1]!.text).toContain("secret-prompt");
-  });
-
-  test("a probe 400 that is not the empty payload's leaves content out", async () => {
-    const { requests, fetchImpl } = ingest([
-      { status: 400, message: "Failed to decompress gzip body" },
-      { status: 200 },
-    ]);
-    const exporter = createTraceExporter(target, { fetchImpl, capture: createCapturePolicy() });
-
-    await exportSpans(exporter, [chatSpan()]);
-
-    expect(requests[1]!.text).not.toContain("secret-prompt");
   });
 
   test("a refused probe leaves content out", async () => {
@@ -1145,21 +1122,6 @@ describe("the project's capture answer", () => {
     await exportSpans(exporter, [chatSpan()]);
 
     expect(requests[1]!.text).not.toContain("secret-prompt");
-  });
-
-  test("only the probe's 400 reads as an older ingest, not an export's", async () => {
-    const { requests, fetchImpl } = ingest([
-      { reject: true },
-      { status: 400, message: "Request contains no spans" },
-      { status: 200 },
-    ]);
-    const exporter = createTraceExporter(target, { fetchImpl, capture: createCapturePolicy() });
-
-    await exportSpans(exporter, [chatSpan()]);
-    await exportSpans(exporter, [chatSpan()]);
-
-    expect(requests.map((request) => request.probe)).toEqual([true, false, false]);
-    expect(requests[2]!.text).not.toContain("secret-prompt");
   });
 
   test("a late answer to an earlier request does not overwrite a newer one", async () => {
