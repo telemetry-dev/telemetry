@@ -115,28 +115,6 @@ function readNumber<T>(value: T): number | undefined {
   return Number(value) === value ? Number(value) : undefined;
 }
 
-function readOwn(
-  record: JsonRecord,
-  key: string,
-  budget?: ChatCaptureBudget,
-  failure?: { value: boolean },
-  reportError?: (cause: unknown) => void,
-): unknown {
-  try {
-    if (!Object.hasOwn(record, key)) return undefined;
-    const descriptor = Object.getOwnPropertyDescriptor(record, key);
-
-    return descriptor?.get ? descriptor.get.call(record) : descriptor?.value;
-  } catch (error) {
-    if (budget) budget.truncated = true;
-
-    if (failure) failure.value = true;
-    reportError?.(error);
-
-    return undefined;
-  }
-}
-
 function sanitizeResponsesCapture(value: unknown, maxBytes = MAX_RECORD_BYTES) {
   return boundedCaptureDetails(value, {
     maxBytes,
@@ -901,7 +879,6 @@ interface ChatToolCallDelta {
   functionArguments?: string;
   customName?: string;
   customInput?: string;
-  readFailed: boolean;
 }
 
 function reserveChatStructure(budget: ChatCaptureBudget, bytes: number): boolean {
@@ -920,10 +897,10 @@ function captureChatString(
   value: string,
   budget: ChatCaptureBudget,
   structureBytes: number,
-  includeQuotes: boolean,
   recoverable = false,
 ): string | undefined {
-  const quoteRefund = includeQuotes ? 0 : 2;
+  // Text without structure bytes extends a string whose quotes the budget already counts.
+  const quoteRefund = structureBytes > 0 ? 0 : 2;
   const availableBytes = budget.remainingBytes - structureBytes + quoteRefund;
 
   if (budget.truncated || availableBytes < 0) {
@@ -951,25 +928,12 @@ function releaseCapturedChatString(
   value: string,
   budget: ChatCaptureBudget,
   structureBytes: number,
-  includeQuotes: boolean,
 ): void {
-  const capture = boundedCaptureDetails(value);
-  budget.remainingBytes += capture.bytes - (includeQuotes ? 0 : 2) + structureBytes;
-}
-
-function releaseCapturedChatField(
-  key: string,
-  value: string,
-  budget: ChatCaptureBudget,
-  hasSibling: boolean,
-): void {
-  const retained = boundedCaptureDetails({ [key]: value });
-  const empty = boundedCaptureDetails({});
-  budget.remainingBytes += retained.bytes - empty.bytes + (hasSibling ? 1 : 0);
+  budget.remainingBytes += boundedCaptureDetails(value).bytes + structureBytes;
 }
 
 function replaceChatString(
-  current: string,
+  current: string | null,
   value: string,
   budget: ChatCaptureBudget,
 ): string | undefined {
@@ -984,20 +948,36 @@ function replaceChatString(
   return captured;
 }
 
-function replaceChatNullWithString(value: string, budget: ChatCaptureBudget): string | undefined {
-  const held = boundedCaptureDetails(null);
-  const capture = boundedCaptureDetails(value, { maxBytes: budget.remainingBytes + held.bytes });
-  const captured = readString(capture.value);
+/**
+ * Sets a string field, replacing the string it holds. If the new value does not fit, drops the
+ * field, gives its bytes back to the budget, and returns false.
+ */
+function captureChatScalar(
+  target: JsonRecord,
+  key: "id" | "type" | "name",
+  value: string,
+  budget: ChatCaptureBudget,
+): boolean {
+  const structureBytes = JSON.stringify(key).length + 2;
+  const current = readString(target[key]);
 
-  if (capture.truncated || captured === undefined) {
-    budget.truncated = true;
+  const captured =
+    current === undefined
+      ? captureChatString(value, budget, structureBytes, true)
+      : replaceChatString(current, value, budget);
 
-    return undefined;
+  if (captured !== undefined) {
+    target[key] = captured;
+
+    return true;
   }
 
-  budget.remainingBytes += held.bytes - capture.bytes;
+  if (current !== undefined) {
+    releaseCapturedChatString(current, budget, structureBytes);
+    delete target[key];
+  }
 
-  return captured;
+  return false;
 }
 
 function replaceFinishReason(
@@ -1036,32 +1016,18 @@ function replaceFinishReason(
   rejected.delete(capturedIndex);
 }
 
-function readChatToolCallDelta(
-  delta: JsonRecord,
-  budget: ChatCaptureBudget | undefined,
-  reportError: (cause: unknown) => void,
-): ChatToolCallDelta {
-  const failure = { value: false };
-  const incomingFunction = asRecord(readOwn(delta, "function", budget, failure, reportError));
-  const incomingCustom = asRecord(readOwn(delta, "custom", budget, failure, reportError));
+function readChatToolCallDelta(delta: JsonRecord): ChatToolCallDelta {
+  const incomingFunction = asRecord(delta.function);
+  const incomingCustom = asRecord(delta.custom);
 
   return {
-    index: readNumber(readOwn(delta, "index", budget, failure, reportError)),
-    id: readString(readOwn(delta, "id", budget, failure, reportError)),
-    type: readString(readOwn(delta, "type", budget, failure, reportError)),
-    functionName: incomingFunction
-      ? readString(readOwn(incomingFunction, "name", budget, failure, reportError))
-      : undefined,
-    functionArguments: incomingFunction
-      ? readString(readOwn(incomingFunction, "arguments", budget, failure, reportError))
-      : undefined,
-    customName: incomingCustom
-      ? readString(readOwn(incomingCustom, "name", budget, failure, reportError))
-      : undefined,
-    customInput: incomingCustom
-      ? readString(readOwn(incomingCustom, "input", budget, failure, reportError))
-      : undefined,
-    readFailed: failure.value,
+    index: readNumber(delta.index),
+    id: readString(delta.id),
+    type: readString(delta.type),
+    functionName: readString(incomingFunction?.name),
+    functionArguments: readString(incomingFunction?.arguments),
+    customName: readString(incomingCustom?.name),
+    customInput: readString(incomingCustom?.input),
   };
 }
 
@@ -1073,41 +1039,19 @@ function captureToolCallPayload(
   valueText: string | undefined,
   unresolved: Set<"id" | "type" | "function.name" | "custom.name">,
   budget: ChatCaptureBudget,
-): boolean {
-  if (name === undefined && valueText === undefined) return false;
+): void {
+  if (name === undefined && valueText === undefined) return;
 
-  let changed = false;
-  const unresolvedName = `${payloadKey}.name` as "function.name" | "custom.name";
-  const hadPayload = asRecord(current[payloadKey]) !== undefined;
-  const payload = { ...asRecord(current[payloadKey]) };
+  const captured = asRecord(current[payloadKey]);
 
-  if (!hadPayload) {
-    if (!reserveChatStructure(budget, JSON.stringify(payloadKey).length + 4)) return false;
-    current[payloadKey] = payload;
-    changed = true;
-  }
+  if (!captured && !reserveChatStructure(budget, JSON.stringify(payloadKey).length + 4)) return;
+  const payload = { ...captured };
 
   if (name !== undefined) {
-    const currentName = readString(payload.name);
+    const unresolvedName = `${payloadKey}.name` as "function.name" | "custom.name";
 
-    const capturedName =
-      currentName === undefined
-        ? captureChatString(name, budget, JSON.stringify("name").length + 2, true, true)
-        : replaceChatString(currentName, name, budget);
-
-    if (capturedName !== undefined) {
-      payload.name = capturedName;
-      unresolved.delete(unresolvedName);
-      changed = true;
-    } else {
-      if (currentName !== undefined) {
-        releaseCapturedChatString(currentName, budget, JSON.stringify("name").length + 2, true);
-        delete payload.name;
-        changed = true;
-      }
-
-      unresolved.add(unresolvedName);
-    }
+    if (captureChatScalar(payload, "name", name, budget)) unresolved.delete(unresolvedName);
+    else unresolved.add(unresolvedName);
   }
 
   if (!budget.truncated && valueText !== undefined) {
@@ -1117,18 +1061,12 @@ function captureToolCallPayload(
       valueText,
       budget,
       existingValue === undefined ? JSON.stringify(valueKey).length + 2 : 0,
-      existingValue === undefined,
     );
 
-    if (capturedValue !== undefined) {
-      payload[valueKey] = `${existingValue ?? ""}${capturedValue}`;
-      changed = true;
-    }
+    if (capturedValue !== undefined) payload[valueKey] = `${existingValue ?? ""}${capturedValue}`;
   }
 
   current[payloadKey] = payload;
-
-  return changed;
 }
 
 function captureToolCallDelta(
@@ -1137,18 +1075,9 @@ function captureToolCallDelta(
   budget: ChatCaptureBudget,
 ): void {
   const index = delta.index ?? state.toolCalls.size;
-  const hadToolCall = state.toolCalls.has(index);
   const current = { ...state.toolCalls.get(index) };
   const unresolved = new Set(state.unresolvedToolScalars.get(index));
   const { id, type, functionName, functionArguments, customName, customInput } = delta;
-  let changed = false;
-
-  const save = () => {
-    if (changed || unresolved.size > 0 || !hadToolCall) state.toolCalls.set(index, current);
-
-    if (unresolved.size > 0) state.unresolvedToolScalars.set(index, unresolved);
-    else state.unresolvedToolScalars.delete(index);
-  };
 
   if (
     id === undefined &&
@@ -1178,74 +1107,30 @@ function captureToolCallDelta(
   }
 
   if (id !== undefined) {
-    const currentId = readString(current.id);
-
-    const capturedId =
-      currentId === undefined
-        ? captureChatString(id, budget, JSON.stringify("id").length + 2, true, true)
-        : replaceChatString(currentId, id, budget);
-
-    if (capturedId !== undefined) {
-      current.id = capturedId;
-      unresolved.delete("id");
-      changed = true;
-    } else {
-      if (currentId !== undefined) {
-        releaseCapturedChatString(currentId, budget, JSON.stringify("id").length + 2, true);
-        delete current.id;
-        changed = true;
-      }
-
-      unresolved.add("id");
-    }
+    if (captureChatScalar(current, "id", id, budget)) unresolved.delete("id");
+    else unresolved.add("id");
   }
 
   if (type !== undefined) {
-    const currentType = readString(current.type);
-
-    const capturedType =
-      currentType === undefined
-        ? captureChatString(type, budget, JSON.stringify("type").length + 2, true, true)
-        : replaceChatString(currentType, type, budget);
-
-    if (capturedType !== undefined) {
-      current.type = capturedType;
-      unresolved.delete("type");
-      changed = true;
-    } else {
-      if (currentType !== undefined) {
-        releaseCapturedChatString(currentType, budget, JSON.stringify("type").length + 2, true);
-        delete current.type;
-        changed = true;
-      }
-
-      unresolved.add("type");
-    }
+    if (captureChatScalar(current, "type", type, budget)) unresolved.delete("type");
+    else unresolved.add("type");
   }
 
-  changed =
-    captureToolCallPayload(
-      current,
-      "function",
-      functionName,
-      "arguments",
-      functionArguments,
-      unresolved,
-      budget,
-    ) || changed;
+  captureToolCallPayload(
+    current,
+    "function",
+    functionName,
+    "arguments",
+    functionArguments,
+    unresolved,
+    budget,
+  );
+  captureToolCallPayload(current, "custom", customName, "input", customInput, unresolved, budget);
 
-  changed =
-    captureToolCallPayload(
-      current,
-      "custom",
-      customName,
-      "input",
-      customInput,
-      unresolved,
-      budget,
-    ) || changed;
+  state.toolCalls.set(index, current);
 
-  save();
+  if (unresolved.size > 0) state.unresolvedToolScalars.set(index, unresolved);
+  else state.unresolvedToolScalars.delete(index);
 }
 
 function captureFunctionCallDelta(
@@ -1275,24 +1160,9 @@ function captureFunctionCallDelta(
   }
 
   if (name !== undefined) {
-    const currentName = readString(current.name);
-
-    const capturedName =
-      currentName === undefined
-        ? captureChatString(name, budget, JSON.stringify("name").length + 2, true, true)
-        : replaceChatString(currentName, name, budget);
-
-    if (capturedName !== undefined) {
-      current.name = capturedName;
+    if (captureChatScalar(current, "name", name, budget))
       state.unresolvedFunctionScalars.delete("name");
-    } else {
-      if (currentName !== undefined) {
-        releaseCapturedChatString(currentName, budget, JSON.stringify("name").length + 2, true);
-        delete current.name;
-      }
-
-      state.unresolvedFunctionScalars.add("name");
-    }
+    else state.unresolvedFunctionScalars.add("name");
   }
 
   if (!budget.truncated && argumentsText !== undefined) {
@@ -1302,7 +1172,6 @@ function captureFunctionCallDelta(
       argumentsText,
       budget,
       existingArguments === undefined ? JSON.stringify("arguments").length + 2 : 0,
-      existingArguments === undefined,
     );
 
     if (capturedArguments !== undefined)
@@ -1322,38 +1191,12 @@ function chatMessage(state: ChatChoiceState) {
 
   if (state.refusal.length > 0) fields.refusal = state.refusal;
 
-  if (state.functionCall) {
-    const functionCall = { ...state.functionCall };
-
-    if (state.unresolvedFunctionScalars.has("name")) delete functionCall.name;
-    fields.function_call = functionCall;
-  }
+  if (state.functionCall) fields.function_call = state.functionCall;
 
   if (state.toolCalls.size > 0) {
     fields.tool_calls = [...state.toolCalls.entries()]
       .sort(([left], [right]) => left - right)
-      .map(([index, toolCall]) => {
-        const captured = { ...toolCall };
-        const unresolved = state.unresolvedToolScalars.get(index);
-
-        if (unresolved?.has("id")) delete captured.id;
-
-        if (unresolved?.has("type")) delete captured.type;
-
-        if (unresolved?.has("function.name")) {
-          const fn = { ...asRecord(captured.function) };
-          delete fn.name;
-          captured.function = fn;
-        }
-
-        if (unresolved?.has("custom.name")) {
-          const custom = { ...asRecord(captured.custom) };
-          delete custom.name;
-          captured.custom = custom;
-        }
-
-        return captured;
-      });
+      .map(([, toolCall]) => toolCall);
   }
 
   return fields;
@@ -1414,54 +1257,23 @@ function recordChatChunk<T>(
   outputBudget: ChatCaptureBudget,
   finishReasonBudget: ChatCaptureBudget,
   captureOutput: boolean,
-  reportError: (cause: unknown) => void,
 ) {
   const c = asRecord(chunk) ?? {};
-  const fieldReadFailed = { value: false };
   let hasOutput = false;
   let remainingToolCalls = CHAT_STREAM_CAPTURE_MAX_ITEMS;
-  const choices = asArray(readOwn(c, "choices", outputBudget, fieldReadFailed, reportError)) ?? [];
+  const choices = asArray(c.choices) ?? [];
 
   for (const choice of choices.slice(0, CHAT_STREAM_CAPTURE_MAX_ITEMS)) {
     const choiceRecord = asRecord(choice) ?? {};
-    const captureBudget = captureOutput ? outputBudget : undefined;
-
-    const choiceIndex =
-      readNumber(readOwn(choiceRecord, "index", captureBudget, fieldReadFailed, reportError)) ?? 0;
-
-    const delta =
-      asRecord(readOwn(choiceRecord, "delta", captureBudget, fieldReadFailed, reportError)) ?? {};
-
-    const content = readString(
-      readOwn(delta, "content", captureBudget, fieldReadFailed, reportError),
-    );
-
-    const refusal = readString(
-      readOwn(delta, "refusal", captureBudget, fieldReadFailed, reportError),
-    );
-
-    const audio = asRecord(readOwn(delta, "audio", undefined, fieldReadFailed, reportError));
-
-    const audioData = audio
-      ? readString(readOwn(audio, "data", undefined, fieldReadFailed, reportError))
-      : undefined;
-
-    const legacyFunction = asRecord(
-      readOwn(delta, "function_call", captureBudget, fieldReadFailed, reportError),
-    );
-
-    const legacyName = legacyFunction
-      ? readString(readOwn(legacyFunction, "name", captureBudget, fieldReadFailed, reportError))
-      : undefined;
-
-    const legacyArguments = legacyFunction
-      ? readString(
-          readOwn(legacyFunction, "arguments", captureBudget, fieldReadFailed, reportError),
-        )
-      : undefined;
-
-    const toolCallDeltas =
-      asArray(readOwn(delta, "tool_calls", captureBudget, fieldReadFailed, reportError)) ?? [];
+    const choiceIndex = readNumber(choiceRecord.index) ?? 0;
+    const delta = asRecord(choiceRecord.delta) ?? {};
+    const content = readString(delta.content);
+    const refusal = readString(delta.refusal);
+    const audioData = readString(asRecord(delta.audio)?.data);
+    const legacyFunction = asRecord(delta.function_call);
+    const legacyName = readString(legacyFunction?.name);
+    const legacyArguments = readString(legacyFunction?.arguments);
+    const toolCallDeltas = asArray(delta.tool_calls) ?? [];
 
     if (
       (content !== undefined && content.length > 0) ||
@@ -1472,9 +1284,7 @@ function recordChatChunk<T>(
       hasOutput = true;
     }
 
-    const finishReason = readString(
-      readOwn(choiceRecord, "finish_reason", finishReasonBudget, fieldReadFailed, reportError),
-    )?.slice(0, FINISH_REASON_MAX_LENGTH);
+    const finishReason = readString(choiceRecord.finish_reason)?.slice(0, FINISH_REASON_MAX_LENGTH);
 
     if (finishReason !== undefined) {
       unterminatedChoices.delete(choiceIndex);
@@ -1497,7 +1307,6 @@ function recordChatChunk<T>(
       }
     }
 
-    const hadState = states.has(choiceIndex);
     const retainedState = captureOutput ? states.get(choiceIndex) : undefined;
 
     if (retainedState && finishReason !== undefined) retainedState.terminal = true;
@@ -1529,33 +1338,23 @@ function recordChatChunk<T>(
       }
     }
 
-    const role = state
-      ? readString(readOwn(delta, "role", outputBudget, fieldReadFailed, reportError))
-      : undefined;
+    const role = state ? readString(delta.role) : undefined;
 
     if (
       state &&
       role !== undefined &&
       (!state.roleResolved || role !== (state.role ?? "assistant"))
     ) {
+      const structureBytes =
+        JSON.stringify("role").length + (chatStateHasFieldBesidesRole(state) ? 2 : 1);
+
       const capturedRole = state.roleResolved
         ? replaceChatString(state.role ?? "assistant", role, outputBudget)
-        : captureChatString(
-            role,
-            outputBudget,
-            JSON.stringify("role").length + (chatStateHasFieldBesidesRole(state) ? 2 : 1),
-            true,
-            true,
-          );
+        : captureChatString(role, outputBudget, structureBytes, true);
 
       if (capturedRole === undefined) {
         if (state.roleResolved)
-          releaseCapturedChatField(
-            "role",
-            state.role ?? "assistant",
-            outputBudget,
-            chatStateHasFieldBesidesRole(state),
-          );
+          releaseCapturedChatString(state.role ?? "assistant", outputBudget, structureBytes);
         state.role = undefined;
         state.roleResolved = false;
       } else {
@@ -1569,15 +1368,15 @@ function recordChatChunk<T>(
 
       const capturedContent =
         !hasContent && (state.functionCall !== undefined || state.toolCalls.size > 0)
-          ? replaceChatNullWithString(content, outputBudget)
+          ? replaceChatString(null, content, outputBudget)
           : captureChatString(
               content,
               outputBudget,
               hasContent ? 0 : JSON.stringify("content").length + 2,
-              !hasContent,
             );
 
       if (capturedContent !== undefined) state.content += capturedContent;
+      else outputBudget.truncated = true;
     }
 
     if (state && !outputBudget.truncated && refusal) {
@@ -1587,7 +1386,6 @@ function recordChatChunk<T>(
         refusal,
         outputBudget,
         hasRefusal ? 0 : JSON.stringify("refusal").length + 2,
-        !hasRefusal,
       );
 
       if (capturedRefusal !== undefined) state.refusal += capturedRefusal;
@@ -1607,25 +1405,7 @@ function recordChatChunk<T>(
     for (const rawToolCall of retainedToolCallDeltas) {
       if (hasOutput && !state) break;
 
-      const toolCall = readChatToolCallDelta(
-        asRecord(rawToolCall) ?? {},
-        captureBudget,
-        reportError,
-      );
-
-      if (toolCall.readFailed) {
-        if (
-          !hadState &&
-          state &&
-          state.role === undefined &&
-          state.content.length === 0 &&
-          state.refusal.length === 0 &&
-          state.functionCall === undefined &&
-          state.toolCalls.size === 0
-        )
-          states.delete(choiceIndex);
-        break;
-      }
+      const toolCall = readChatToolCallDelta(asRecord(rawToolCall) ?? {});
 
       if (toolCall.functionArguments || toolCall.customInput) hasOutput = true;
 
@@ -1640,19 +1420,10 @@ function recordChatChunk<T>(
     finishReasonBudget.truncated = true;
   }
 
-  const responseId = readString(readOwn(c, "id", undefined, fieldReadFailed, reportError));
-  const responseModel = readString(readOwn(c, "model", undefined, fieldReadFailed, reportError));
-  const usage = chatUsage(readOwn(c, "usage", undefined, fieldReadFailed, reportError));
-
-  if (fieldReadFailed.value) {
-    outputBudget.truncated = true;
-    finishReasonBudget.truncated = true;
-  }
-
   return {
-    responseId,
-    responseModel,
-    usage,
+    responseId: readString(c.id),
+    responseModel: readString(c.model),
+    usage: chatUsage(c.usage),
     hasOutput,
   };
 }
@@ -1788,7 +1559,6 @@ function observeChatStream(
             outputBudget,
             finishReasonBudget,
             captureOutput,
-            reportError,
           );
         } catch (cause) {
           outputBudget.truncated = true;
