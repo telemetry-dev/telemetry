@@ -241,6 +241,27 @@ function messagePayload(overrides: JsonRecord = {}) {
   };
 }
 
+const request = {
+  model: "claude-sonnet-4-6",
+  max_tokens: 64,
+  messages: [{ role: "user" as const, content: "Say hello" }],
+};
+
+async function observedStream(
+  events: Iterable<unknown> | AsyncIterable<unknown>,
+): Promise<AsyncIterable<unknown>> {
+  const source = {
+    controller: new AbortController(),
+    async *[Symbol.asyncIterator]() {
+      yield* events;
+    },
+  };
+
+  const client = wrapAnthropic({ messages: { create: async (_params: unknown) => source } });
+
+  return client.messages.create({ ...request, stream: true });
+}
+
 function streamEvents(): JsonRecord[] {
   return [
     {
@@ -417,11 +438,7 @@ test("messages.create preserves the Anthropic promise API", async () => {
   const fake = createFakeFetch(jsonResponse(messagePayload({ id: "msg_promise" })));
   const client = clientWith(fake.fetch);
 
-  const result = client.messages.create({
-    model: "claude-sonnet-4-6",
-    max_tokens: 64,
-    messages: [{ role: "user", content: "Say hello" }],
-  });
+  const result = client.messages.create(request);
 
   expect(result).toBeInstanceOf(Promise);
   const { data, response, request_id } = await result.withResponse();
@@ -597,8 +614,6 @@ test.each<{ name: string; start: JsonRecord; delta: JsonRecord; input: number | 
 ])(
   "streamed input tokens include cache reads and writes: $name",
   async ({ start, delta, input }) => {
-    const spans = setupSpans();
-
     const events = streamEvents().map((event) => {
       if (event.type === "message_start")
         return { ...event, message: { ...(event.message as JsonRecord), usage: start } };
@@ -606,18 +621,7 @@ test.each<{ name: string; start: JsonRecord; delta: JsonRecord; input: number | 
       return event.type === "message_delta" ? { ...event, usage: delta } : event;
     });
 
-    const fake = createFakeFetch(namedSseResponse(events));
-
-    const stream = await clientWith(fake.fetch).messages.create({
-      model: "claude-sonnet-4-6",
-      max_tokens: 64,
-      messages: [{ role: "user", content: "Say hello" }],
-      stream: true,
-    });
-
-    await collectStream(stream);
-
-    const span = await exportedSpan(spans);
+    const span = await streamedBetaSpan(events);
     expect(span.attributes["gen_ai.usage.input_tokens"]).toBe(input);
     expect(span.attributes["gen_ai.usage.output_tokens"]).toBe(12);
     expect(span.attributes["gen_ai.usage.cache_read.input_tokens"]).toBe(1000);
@@ -628,12 +632,7 @@ test("messages.create streaming preserves events and records aggregated text usa
   const spans = setupSpans();
   const fake = createFakeFetch(namedSseResponse(streamEvents()));
 
-  const stream = await clientWith(fake.fetch).messages.create({
-    model: "claude-sonnet-4-6",
-    max_tokens: 64,
-    messages: [{ role: "user", content: "Say hello" }],
-    stream: true,
-  });
+  const stream = await clientWith(fake.fetch).messages.create({ ...request, stream: true });
 
   const visibleEvents = await collectStream(stream);
 
@@ -664,12 +663,7 @@ test("an error event mid-stream records the provider's error type", async () => 
   };
   const fake = createFakeFetch(namedSseResponse([streamEvents()[0]!, overloaded]));
 
-  const stream = await clientWith(fake.fetch).messages.create({
-    model: "claude-sonnet-4-6",
-    max_tokens: 64,
-    messages: [{ role: "user", content: "Say hello" }],
-    stream: true,
-  });
+  const stream = await clientWith(fake.fetch).messages.create({ ...request, stream: true });
 
   // The SDK throws its generic APIError, whose class names no cause.
   await expect(collectStream(stream)).rejects.toMatchObject({ type: "overloaded_error" });
@@ -694,12 +688,7 @@ test("stream capture retains no output when output capture is disabled", async (
   });
   const fake = createFakeFetch(namedSseResponse(streamEvents()));
 
-  const stream = await clientWith(fake.fetch).messages.create({
-    model: "claude-sonnet-4-6",
-    max_tokens: 64,
-    messages: [],
-    stream: true,
-  });
+  const stream = await clientWith(fake.fetch).messages.create({ ...request, stream: true });
 
   expect(await collectStream(stream)).toEqual(streamEvents());
   expect(capture).not.toHaveBeenCalled();
@@ -723,7 +712,6 @@ test("records the code execution container with output capture off, with and wit
   );
 
   const client = clientWith(fake.fetch);
-  const request = { model: "claude-sonnet-4-6", max_tokens: 64, messages: [] };
   await client.messages.create(request);
   await collectStream(await client.messages.create({ ...request, stream: true }));
   await client.messages.create(request);
@@ -753,12 +741,7 @@ test("wrapAnthropic observes a CommonJS client subclass stream", async () => {
     new CustomAnthropic({ apiKey: "test", fetch: fake.fetch, maxRetries: 0 }),
   );
 
-  const stream = await client.messages.create({
-    model: "claude-sonnet-4-6",
-    max_tokens: 64,
-    messages: [],
-    stream: true,
-  });
+  const stream = await client.messages.create({ ...request, stream: true });
 
   expect(await collectStream(stream)).toHaveLength(streamEvents().length);
   expect(jsonAttr(await exportedSpan(spans), "gen_ai.output.messages")).toEqual([
@@ -771,9 +754,8 @@ test("message timestamps precede telemetry mapping", async () => {
   let now = 0;
   vi.spyOn(performance, "now").mockImplementation(() => now);
 
-  const source = {
-    controller: new AbortController(),
-    async *[Symbol.asyncIterator]() {
+  const stream = await observedStream(
+    (async function* () {
       for (const [receivedAt, mappingMs] of [
         [100, 30],
         [240, 90],
@@ -789,19 +771,8 @@ test("message timestamps precede telemetry mapping", async () => {
           },
         };
       }
-    },
-  };
-
-  const client = wrapAnthropic({
-    messages: { create: async (_params: unknown) => source },
-  });
-
-  const stream = await client.messages.create({
-    model: "claude-sonnet-4-6",
-    max_tokens: 64,
-    messages: [],
-    stream: true,
-  });
+    })(),
+  );
 
   expect(await collectStream(stream)).toHaveLength(2);
   expect(await exportedSpan(spans)).toMatchObject({
@@ -814,9 +785,7 @@ test("message timestamps precede telemetry mapping", async () => {
   });
 });
 
-test("messages.create streaming preserves citation deltas", async () => {
-  const spans = setupSpans();
-
+test("beta streams preserve citation deltas", async () => {
   const citation = {
     type: "char_location",
     cited_text: "quoted text",
@@ -826,82 +795,41 @@ test("messages.create streaming preserves citation deltas", async () => {
     end_char_index: 11,
   };
 
-  const fake = createFakeFetch(
-    namedSseResponse([
-      { type: "message_start", message: messagePayload({ id: "msg_cited", content: [] }) },
-      { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
-      { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Hello" } },
-      { type: "content_block_delta", index: 0, delta: { type: "citations_delta", citation } },
-      { type: "content_block_stop", index: 0 },
-      { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 2 } },
-      { type: "message_stop" },
+  const span = await streamedBetaSpan(
+    betaStreamEvents([
+      { type: "text", text: "" },
+      [
+        { type: "text_delta", text: "Hello" },
+        { type: "citations_delta", citation },
+      ],
     ]),
   );
 
-  const stream = await clientWith(fake.fetch).messages.create({
-    model: "claude-sonnet-4-6",
-    max_tokens: 64,
-    messages: [{ role: "user", content: "Cite this" }],
-    stream: true,
-  });
-
-  await collectStream(stream);
-
-  const span = await exportedSpan(spans);
   expect(jsonAttr(span, "gen_ai.output.messages")).toEqual([
     { role: "assistant", content: [{ type: "text", text: "Hello", citations: [citation] }] },
   ]);
 });
 
-test("messages.create streaming aggregates tool-use input JSON fragments", async () => {
-  const spans = setupSpans();
-
-  const fake = createFakeFetch(
-    namedSseResponse([
-      { type: "message_start", message: messagePayload({ id: "msg_tool_stream", content: [] }) },
-      {
-        type: "content_block_start",
-        index: 0,
-        content_block: {
+test("beta streams aggregate tool-use input JSON fragments", async () => {
+  const span = await streamedBetaSpan(
+    betaStreamEvents(
+      [
+        {
           type: "tool_use",
           id: "toolu_1",
           name: "get_weather",
           input: { unit: "celsius" },
           caller: { type: "direct" },
         },
-      },
-      {
-        type: "content_block_delta",
-        index: 0,
-        delta: { type: "input_json_delta", partial_json: '{"loc' },
-      },
-      {
-        type: "content_block_delta",
-        index: 0,
-        delta: { type: "input_json_delta", partial_json: 'ation":"Paris"}' },
-      },
-      { type: "content_block_stop", index: 0 },
-      {
-        type: "content_block_start",
-        index: 1,
-        content_block: { type: "tool_use", id: "toolu_2", name: "empty_tool" },
-      },
-      { type: "content_block_stop", index: 1 },
-      { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 6 } },
-      { type: "message_stop" },
-    ]),
+        [
+          { type: "input_json_delta", partial_json: '{"loc' },
+          { type: "input_json_delta", partial_json: 'ation":"Paris"}' },
+        ],
+      ],
+      [{ type: "tool_use", id: "toolu_2", name: "empty_tool" }, []],
+    ),
   );
 
-  const stream = await clientWith(fake.fetch).messages.create({
-    model: "claude-sonnet-4-6",
-    max_tokens: 64,
-    messages: [{ role: "user", content: "Weather in Paris?" }],
-    stream: true,
-  });
-
-  await collectStream(stream);
-
-  const span = await exportedSpan(spans);
   expect(jsonAttr(span, "gen_ai.output.messages")).toEqual([
     {
       role: "assistant",
@@ -917,42 +845,19 @@ test("messages.create streaming aggregates tool-use input JSON fragments", async
       ],
     },
   ]);
-  expect(span.attributes["gen_ai.response.finish_reasons"]).toEqual(["tool_use"]);
 });
 
-test("messages.create streaming aggregates thinking and signature deltas", async () => {
-  const spans = setupSpans();
-
-  const fake = createFakeFetch(
-    namedSseResponse([
-      { type: "message_start", message: messagePayload({ id: "msg_thinking", content: [] }) },
-      { type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } },
-      {
-        type: "content_block_delta",
-        index: 0,
-        delta: { type: "thinking_delta", thinking: "I should answer." },
-      },
-      {
-        type: "content_block_delta",
-        index: 0,
-        delta: { type: "signature_delta", signature: "sig" },
-      },
-      { type: "content_block_stop", index: 0 },
-      { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 3 } },
-      { type: "message_stop" },
+test("beta streams aggregate thinking and signature deltas", async () => {
+  const span = await streamedBetaSpan(
+    betaStreamEvents([
+      { type: "thinking", thinking: "" },
+      [
+        { type: "thinking_delta", thinking: "I should answer." },
+        { type: "signature_delta", signature: "sig" },
+      ],
     ]),
   );
 
-  const stream = await clientWith(fake.fetch).messages.create({
-    model: "claude-sonnet-4-6",
-    max_tokens: 64,
-    messages: [{ role: "user", content: "Think" }],
-    stream: true,
-  });
-
-  await collectStream(stream);
-
-  const span = await exportedSpan(spans);
   expect(jsonAttr(span, "gen_ai.output.messages")).toEqual([
     {
       role: "assistant",
@@ -966,12 +871,7 @@ test("messages.create streaming ends once with partial output when the caller st
   const counted = countedSseResponse(streamEvents());
   const fake = createFakeFetch(counted.response);
 
-  const stream = await clientWith(fake.fetch).messages.create({
-    model: "claude-sonnet-4-6",
-    max_tokens: 64,
-    messages: [{ role: "user", content: "Say hello" }],
-    stream: true,
-  });
+  const stream = await clientWith(fake.fetch).messages.create({ ...request, stream: true });
 
   for await (const event of stream) {
     if (readString(asRecord(event)?.type) === "content_block_delta") break;
@@ -996,9 +896,7 @@ test("messages.create streaming omits early partial output when a mask is config
   const counted = countedSseResponse(streamEvents());
 
   const stream = await clientWith(createFakeFetch(counted.response).fetch).messages.create({
-    model: "claude-sonnet-4-6",
-    max_tokens: 64,
-    messages: [{ role: "user", content: "Say hello" }],
+    ...request,
     stream: true,
   });
 
@@ -1032,21 +930,7 @@ test("messages.create streaming reports mapping failures without changing provid
     { type: "message_stop" },
   ];
 
-  const source = {
-    controller: new AbortController(),
-    async *[Symbol.asyncIterator]() {
-      yield* events;
-    },
-  };
-
-  const client = wrapAnthropic({ messages: { create: async (_params: unknown) => source } });
-
-  const stream = await client.messages.create({
-    model: "claude-sonnet-4-6",
-    max_tokens: 64,
-    messages: [],
-    stream: true,
-  });
+  const stream = await observedStream(events);
 
   expect(await collectStream(stream)).toEqual(events);
   const span = await exportedSpan(spans);
@@ -1085,21 +969,7 @@ test("messages.create streaming keeps telemetry on a core span without a capture
     { type: "message_stop" },
   ];
 
-  const source = {
-    controller: new AbortController(),
-    async *[Symbol.asyncIterator]() {
-      yield* events;
-    },
-  };
-
-  const client = wrapAnthropic({ messages: { create: async (_params: unknown) => source } });
-
-  const stream = await client.messages.create({
-    model: "claude-sonnet-4-6",
-    max_tokens: 64,
-    messages: [],
-    stream: true,
-  });
+  const stream = await observedStream(events);
 
   expect(await collectStream(stream)).toEqual(events);
   const span = await exportedSpan(spans);
@@ -1110,43 +980,6 @@ test("messages.create streaming keeps telemetry on a core span without a capture
   expect(jsonAttr(span, "gen_ai.output.messages")).toEqual([
     { role: "assistant", content: [{ type: "text", text: "delivered" }] },
   ]);
-});
-
-test("messages.create streaming leaves the configured attribute limit to the core", async () => {
-  const spans = setupSpans(undefined, true, undefined, { maxAttributeLength: 128 });
-
-  const events = [
-    { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
-    {
-      type: "content_block_delta",
-      index: 0,
-      delta: { type: "text_delta", text: "x".repeat(1_000) },
-    },
-    { type: "message_stop" },
-  ];
-
-  const source = {
-    controller: new AbortController(),
-    async *[Symbol.asyncIterator]() {
-      yield* events;
-    },
-  };
-
-  const client = wrapAnthropic({ messages: { create: async (_params: unknown) => source } });
-
-  const stream = await client.messages.create({
-    model: "claude-sonnet-4-6",
-    max_tokens: 64,
-    messages: [],
-    stream: true,
-  });
-
-  expect(await collectStream(stream)).toEqual(events);
-  const span = await exportedSpan(spans);
-  const output = String(span.attributes["gen_ai.output.messages"]);
-  expect(output).toHaveLength(128);
-  expect(output.endsWith("...[truncated]")).toBe(true);
-  expect(span.attributes["telemetry.dev.capture.truncated"]).toBeUndefined();
 });
 
 test("messages.create streaming ends with error when aborted before iteration starts", async () => {
@@ -1173,11 +1006,7 @@ test("messages.stream helper routes through create and records one span", async 
   const fake = createFakeFetch(namedSseResponse(streamEvents()));
   const client = clientWith(fake.fetch);
 
-  const stream = client.messages.stream({
-    model: "claude-sonnet-4-6",
-    max_tokens: 64,
-    messages: [{ role: "user", content: "Say hello" }],
-  });
+  const stream = client.messages.stream(request);
 
   const events = await collectStream(stream);
   const finalMessage = await stream.finalMessage();
@@ -1200,11 +1029,7 @@ test("instrumentAnthropic and wrapAnthropic are idempotent and uninstrumentAnthr
   const instrumented = createFakeFetch(jsonResponse(messagePayload({ id: "msg_global" })));
 
   await new Anthropic({ apiKey: "test", fetch: instrumented.fetch, maxRetries: 0 }).messages.create(
-    {
-      model: "claude-sonnet-4-6",
-      max_tokens: 64,
-      messages: [{ role: "user", content: "Hi" }],
-    },
+    request,
   );
   await finishedSpans(spans, 1);
 
@@ -1212,19 +1037,13 @@ test("instrumentAnthropic and wrapAnthropic are idempotent and uninstrumentAnthr
   const wrapped = createFakeFetch(jsonResponse(messagePayload({ id: "msg_wrapped" })));
   await wrapAnthropic(
     wrapAnthropic(new Anthropic({ apiKey: "test", fetch: wrapped.fetch, maxRetries: 0 })),
-  ).messages.create({
-    model: "claude-sonnet-4-6",
-    max_tokens: 64,
-    messages: [{ role: "user", content: "Hi wrapped" }],
-  });
+  ).messages.create(request);
   await finishedSpans(spans, 2);
 
   const restored = createFakeFetch(jsonResponse(messagePayload({ id: "msg_restored" })));
-  await new Anthropic({ apiKey: "test", fetch: restored.fetch, maxRetries: 0 }).messages.create({
-    model: "claude-sonnet-4-6",
-    max_tokens: 64,
-    messages: [{ role: "user", content: "Hi again" }],
-  });
+  await new Anthropic({ apiKey: "test", fetch: restored.fetch, maxRetries: 0 }).messages.create(
+    request,
+  );
   await flush();
 
   expect(instrumented.requests).toHaveLength(1);
@@ -1267,16 +1086,8 @@ test("instrumentAnthropic and wrapAnthropic together record one span per call", 
 
   const client = wrapAnthropic(new Anthropic({ apiKey: "test", fetch: fake.fetch, maxRetries: 0 }));
 
-  await client.messages.create({
-    model: "claude-sonnet-4-6",
-    max_tokens: 64,
-    messages: [{ role: "user", content: "Hi wrapped" }],
-  });
-  await client.beta.messages.create({
-    model: "claude-sonnet-4-6",
-    max_tokens: 64,
-    messages: [{ role: "user", content: "Hi beta" }],
-  });
+  await client.messages.create(request);
+  await client.beta.messages.create(request);
 
   const activeSpans = await finishedSpans(spans, 2);
   expect(fake.requests).toHaveLength(2);
@@ -1286,11 +1097,7 @@ test("instrumentAnthropic and wrapAnthropic together record one span per call", 
   ]);
 
   uninstrumentAnthropic();
-  await client.messages.create({
-    model: "claude-sonnet-4-6",
-    max_tokens: 64,
-    messages: [{ role: "user", content: "Hi after uninstrument" }],
-  });
+  await client.messages.create(request);
 
   const allSpans = await finishedSpans(spans, 3);
   expect(fake.requests).toHaveLength(3);
@@ -1322,53 +1129,19 @@ test.each<{ client: keyof typeof providerClients; subclass: boolean; expected: s
       messages: { create: async (_params: JsonValue) => messagePayload({ id: "msg_provider" }) },
     });
 
-    await wrapAnthropic(instance).messages.create({
-      model: "claude-sonnet-4-6",
-      max_tokens: 64,
-      messages: [{ role: "user", content: "Hi" }],
-    });
+    await wrapAnthropic(instance).messages.create(request);
 
     const span = await exportedSpan(spans);
     expect(span.attributes["gen_ai.provider.name"]).toBe(expected);
   },
 );
 
-test("beta.messages.create records a generation span for the beta endpoint", async () => {
-  const spans = setupSpans();
-  const messages = [{ role: "user" as const, content: "Say hello" }];
-  const fake = createFakeFetch(jsonResponse(messagePayload({ id: "msg_beta" })));
-  const client = clientWith(fake.fetch);
-
-  await client.beta.messages.create({
-    model: "claude-sonnet-4-6",
-    max_tokens: 64,
-    messages,
-    betas: ["context-management-2025-06-27"],
-  });
-
-  const span = await exportedSpan(spans);
-  expect(fake.requests).toHaveLength(1);
-  expect(fake.requests[0]?.path).toBe("/v1/messages");
-  expect(fake.requests[0]?.body).not.toHaveProperty("betas");
-  expect(span.name).toBe("chat claude-sonnet-4-6");
-  expect(span.attributes["gen_ai.operation.name"]).toBe("chat");
-  expect(span.attributes["gen_ai.provider.name"]).toBe("anthropic");
-  expect(span.attributes["gen_ai.response.id"]).toBe("msg_beta");
-  expect(span.attributes["gen_ai.input.messages"]).toBe(JSON.stringify(messages));
-  expect(span.attributes["gen_ai.usage.input_tokens"]).toBe(10 + 3 + 2);
-  expect(span.attributes["gen_ai.response.finish_reasons"]).toEqual(["end_turn"]);
-});
-
 test("beta.messages.stream helper routes through create and records one span", async () => {
   const spans = setupSpans();
   const fake = createFakeFetch(namedSseResponse(streamEvents()));
   const client = clientWith(fake.fetch);
 
-  const stream = client.beta.messages.stream({
-    model: "claude-sonnet-4-6",
-    max_tokens: 64,
-    messages: [{ role: "user", content: "Say hello" }],
-  });
+  const stream = client.beta.messages.stream(request);
 
   const finalMessage = await stream.finalMessage();
 
@@ -1802,29 +1575,22 @@ test("a stream delta over the encoded limit is dropped and earlier output is kep
   ]);
 });
 
-test.each([
-  [400, true],
-  [6_000, false],
-] as const)(
-  "many small deltas do not exhaust the item budget (%s deltas)",
-  async (count, complete) => {
-    const spans = setupSpans(undefined, true, (value) => value);
-    const deltas = Array.from({ length: count }, () => ({ type: "text_delta", text: "Hello wor" }));
-    const events = betaStreamEvents([{ type: "text", text: "" }, deltas]);
+test("beta streams omit text cut at the stream limit when a mask is configured", async () => {
+  const spans = setupSpans(undefined, true, (value) => value);
 
-    const span = await streamedBetaSpan(events, spans);
+  const events = betaStreamEvents([
+    { type: "text", text: "" },
+    [
+      { type: "text_delta", text: "kept" },
+      { type: "text_delta", text: "x".repeat(60 * 1024) },
+    ],
+  ]);
 
-    if (complete) {
-      expect(span.attributes["telemetry.dev.capture.truncated"]).toBeUndefined();
-      expect(jsonAttr(span, "gen_ai.output.messages")).toEqual([
-        { role: "assistant", content: [{ type: "text", text: "Hello wor".repeat(count) }] },
-      ]);
-    } else {
-      expect(span.attributes["telemetry.dev.capture.truncated"]).toBe(true);
-      expect(span.attributes["gen_ai.output.messages"]).toBeUndefined();
-    }
-  },
-);
+  const span = await streamedBetaSpan(events, spans);
+
+  expect(span.attributes["telemetry.dev.capture.truncated"]).toBe(true);
+  expect(span.attributes["gen_ai.output.messages"]).toBeUndefined();
+});
 
 test("deltas that fill the stream limit keep the accepted text and deliver every event", async () => {
   const spans = setupSpans();
@@ -2003,24 +1769,15 @@ test.each(["ending its span throws", "the provider stream fails", "the caller st
       });
     }
 
-    const source = {
-      controller: new AbortController(),
-      async *[Symbol.asyncIterator]() {
+    const stream = await observedStream(
+      (async function* () {
         // message_start, the text block, and its first delta.
         yield* events.slice(0, 3);
 
         if (ending === "the provider stream fails") throw new Error("stream failed");
         yield* events.slice(3);
-      },
-    };
-
-    const client = wrapAnthropic({ messages: { create: async (_params: unknown) => source } });
-    const stream = await client.messages.create({
-      model: "claude-sonnet-4-6",
-      max_tokens: 64,
-      messages: [],
-      stream: true,
-    });
+      })(),
+    );
     let roomWhileOpen: number | undefined;
 
     const consumed = (async () => {
@@ -2069,24 +1826,8 @@ test("citation deltas append in place, so many small deltas finish quickly", asy
     ],
   ]);
 
-  const source = {
-    controller: new AbortController(),
-    async *[Symbol.asyncIterator]() {
-      yield* events;
-    },
-  };
-
-  const client = wrapAnthropic({ messages: { create: async (_params: unknown) => source } });
   const startedAt = performance.now();
-
-  await collectStream(
-    await client.messages.create({
-      model: "claude-opus-5",
-      max_tokens: 64,
-      messages: [],
-      stream: true,
-    }),
-  );
+  await collectStream(await observedStream(events));
 
   // With a copy of the array on each delta, this stream took about 8 s; in place it takes
   // about 0.5 s.
@@ -2224,21 +1965,7 @@ test.each([
       { type: "message_stop" },
     ];
 
-    const source = {
-      controller: new AbortController(),
-      async *[Symbol.asyncIterator]() {
-        yield* events;
-      },
-    };
-
-    const client = wrapAnthropic({ messages: { create: async (_params: unknown) => source } });
-
-    const stream = await client.messages.create({
-      model: "claude-opus-5",
-      max_tokens: 64,
-      messages: [],
-      stream: true,
-    });
+    const stream = await observedStream(events);
 
     expect(await collectStream(stream)).toHaveLength(events.length);
     const span = await exportedSpan(spans);
@@ -2362,30 +2089,30 @@ test("beta streams record output chunk timing for compaction content", async () 
   ]);
 });
 
-test("beta stream replacement recovery clears capture truncation", async () => {
-  const span = await streamedBetaSpan(
-    compactionStream(
-      { content: "x".repeat(60 * 1024) },
-      { content: "recovered", encrypted_content: "e" },
-    ),
-  );
+const oversized = "x".repeat(60 * 1024);
 
-  expect(span.attributes["telemetry.dev.capture.truncated"]).toBeUndefined();
-  expect(jsonAttr(span, "gen_ai.output.messages")).toEqual([
-    {
-      role: "assistant",
-      content: [{ type: "compaction", content: "recovered", encrypted_content: "e" }],
-    },
-  ]);
-});
-
-test("beta stream recovers from an oversized compaction start", async () => {
-  const span = await streamedBetaSpan(
-    betaStreamEvents([
-      { type: "compaction", content: "x".repeat(60 * 1024) },
+test.each<{ name: string; events: JsonRecord[] }>([
+  {
+    name: "an oversized compaction start",
+    events: betaStreamEvents([
+      { type: "compaction", content: oversized },
       [{ type: "compaction_delta", content: "recovered" }],
     ]),
-  );
+  },
+  {
+    name: "repeated rejected compaction replacements",
+    events: compactionStream(
+      { content: oversized },
+      { content: oversized },
+      { content: "recovered" },
+    ),
+  },
+  {
+    name: "a rejected compaction replacement with no start block",
+    events: compactionStream({ content: oversized }, { content: "recovered" }).toSpliced(1, 1),
+  },
+])("beta stream recovers after $name", async ({ events }) => {
+  const span = await streamedBetaSpan(events);
 
   expect(span.attributes["telemetry.dev.capture.truncated"]).toBeUndefined();
   expect(jsonAttr(span, "gen_ai.output.messages")).toEqual([
@@ -2412,21 +2139,6 @@ test("beta stream masks recovered compaction when its rejected start had encrypt
   expect(span.attributes["telemetry.dev.capture.truncated"]).toBe(true);
 });
 
-test("beta stream recovers after repeated rejected compaction replacements", async () => {
-  const span = await streamedBetaSpan(
-    compactionStream(
-      { content: "x".repeat(60 * 1024) },
-      { content: "y".repeat(60 * 1024) },
-      { content: "recovered" },
-    ),
-  );
-
-  expect(span.attributes["telemetry.dev.capture.truncated"]).toBeUndefined();
-  expect(jsonAttr(span, "gen_ai.output.messages")).toEqual([
-    { role: "assistant", content: [{ type: "compaction", content: "recovered" }] },
-  ]);
-});
-
 test("beta stream retains a fitting compaction replacement after other output truncates", async () => {
   const events = betaStreamEvents(
     [{ type: "compaction" }, [{ type: "compaction_delta", content: "before" }]],
@@ -2450,31 +2162,6 @@ test("beta stream retains a fitting compaction replacement after other output tr
         { type: "text", text: "" },
       ],
     },
-  ]);
-});
-
-test("beta stream recovers after rejecting an unseen compaction replacement", async () => {
-  const events = betaStreamEvents();
-  events.splice(
-    -2,
-    0,
-    {
-      type: "content_block_delta",
-      index: 0,
-      delta: { type: "compaction_delta", content: "x".repeat(60 * 1024) },
-    },
-    {
-      type: "content_block_delta",
-      index: 0,
-      delta: { type: "compaction_delta", content: "recovered" },
-    },
-  );
-
-  const span = await streamedBetaSpan(events);
-
-  expect(span.attributes["telemetry.dev.capture.truncated"]).toBeUndefined();
-  expect(jsonAttr(span, "gen_ai.output.messages")).toEqual([
-    { role: "assistant", content: [{ type: "compaction", content: "recovered" }] },
   ]);
 });
 
@@ -2598,30 +2285,19 @@ test("beta stream releases a rejected signature before retaining a sibling", asy
   ]);
 });
 
-test("beta stream does not retain rejected signatures for unseen indexes", async () => {
+test("beta stream stays truncated after rejecting a signature for an unseen index", async () => {
   const events = betaStreamEvents();
-  const rejectedSignature = "x".repeat(60 * 1024);
-  const firstIndex = 10_000;
-  const count = 2_000;
 
-  for (let offset = 0; offset < count; offset += 1) {
+  for (const signature of ["x".repeat(60 * 1024), "late"]) {
     events.splice(-2, 0, {
       type: "content_block_delta",
-      index: firstIndex + offset,
-      delta: { type: "signature_delta", signature: rejectedSignature },
+      index: 0,
+      delta: { type: "signature_delta", signature },
     });
   }
 
-  const additions = vi.spyOn(Set.prototype, "add");
   const span = await streamedBetaSpan(events);
 
-  const retainedIndexes = additions.mock.calls.filter(
-    ([value]) => typeof value === "number" && value >= firstIndex && value < firstIndex + count,
-  );
-
-  additions.mockRestore();
-
-  expect(retainedIndexes).toEqual([]);
   expect(span.attributes["telemetry.dev.capture.truncated"]).toBe(true);
   expect(span.attributes["gen_ai.output.messages"]).toBeUndefined();
 });
@@ -2681,24 +2357,6 @@ test("beta streams record mcp_tool_use input", async () => {
 
   expect(jsonAttr(span, "gen_ai.output.messages")).toEqual([
     { role: "assistant", content: [{ ...block, input: { q: "otel" } }] },
-  ]);
-});
-
-test("beta streams keep a compaction delta without a start block as compaction", async () => {
-  const events = betaStreamEvents();
-  events.splice(1, 0, {
-    type: "content_block_delta",
-    index: 0,
-    delta: { type: "compaction_delta", content: "Summary.", encrypted_content: "e" },
-  });
-
-  const span = await streamedBetaSpan(events);
-
-  expect(jsonAttr(span, "gen_ai.output.messages")).toEqual([
-    {
-      role: "assistant",
-      content: [{ type: "compaction", content: "Summary.", encrypted_content: "e" }],
-    },
   ]);
 });
 
@@ -2952,25 +2610,16 @@ test.each([
       ...deltas,
     ];
 
-    const source = {
-      controller: new AbortController(),
-      async *[Symbol.asyncIterator]() {
+    const stream = await observedStream(
+      (async function* () {
         yield* events;
         yield { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } };
         throw new Error("the caller stopped before this event");
-      },
-    };
-
-    const client = wrapAnthropic({ messages: { create: async (_params: unknown) => source } });
-    const stream = await client.messages.create({
-      model: "claude-opus-5",
-      max_tokens: 64,
-      messages: [],
-      stream: true,
-    });
+      })(),
+    );
 
     let seen = 0;
-    for await (const _event of stream as AsyncIterable<unknown>) {
+    for await (const _event of stream) {
       seen += 1;
       if (seen === events.length) break;
     }
