@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import gc
 from collections.abc import Callable, Generator
 from types import SimpleNamespace
@@ -81,3 +82,11 @@ def make() -> MakeClient:
 @pytest.fixture
 def memory(make: MakeClient) -> SimpleNamespace:
     return make()
+
+
+def surface(client: Any, async_mode: bool) -> Any:
+    return client.aio if async_mode else client
+
+
+def settle(result: Any, async_mode: bool) -> Any:
+    return asyncio.run(result) if async_mode else result

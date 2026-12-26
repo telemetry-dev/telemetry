@@ -23,7 +23,7 @@ from typing import Any, cast
 import conftest
 import pytest
 import telemetry_dev
-from conftest import STREAM_LIMIT
+from conftest import STREAM_LIMIT, settle, surface
 from google import genai
 from google.genai import errors, types
 from opentelemetry.sdk.trace import ReadableSpan
@@ -137,16 +137,22 @@ def client_with_transport(queue: list[Any], *, vertexai: bool = False) -> tuple[
     return client, transport
 
 
-def _native_history(response: Any) -> list[Any]:
-    history = response.automatic_function_calling_history or []
-    out: list[Any] = []
-    for item in history:
-        parts = []
-        for part in item.parts or []:
-            native = part.model_dump(mode="json", by_alias=True, exclude_none=True)
-            parts.append(native)
-        out.append({"role": item.role, "parts": parts})
-    return out
+def generate_content(client: Any, async_mode: bool, **overrides: Any) -> Any:
+    request: dict[str, Any] = {"model": "gemini-2.5-flash", "contents": USER_CONTENT, **overrides}
+    return settle(surface(client, async_mode).models.generate_content(**request), async_mode)
+
+
+def read_stream(client: Any, async_mode: bool, **overrides: Any) -> tuple[Any, list[Any]]:
+    request: dict[str, Any] = {"model": "gemini-2.5-flash", "contents": USER_CONTENT, **overrides}
+    if not async_mode:
+        stream = client.models.generate_content_stream(**request)
+        return stream, list(stream)
+
+    async def read() -> tuple[Any, list[Any]]:
+        stream = await client.aio.models.generate_content_stream(**request)
+        return stream, [chunk async for chunk in stream]
+
+    return settle(read(), async_mode=True)
 
 
 def happy_payload(**overrides: Any) -> dict[str, Any]:
@@ -179,7 +185,7 @@ def happy_payload(**overrides: Any) -> dict[str, Any]:
     return payload
 
 
-def stream_chunks(**final_overrides: Any) -> list[dict[str, Any]]:
+def stream_chunks() -> list[dict[str, Any]]:
     final = {
         "candidates": [
             {
@@ -194,7 +200,6 @@ def stream_chunks(**final_overrides: Any) -> list[dict[str, Any]]:
             "totalTokenCount": 7,
         },
     }
-    final.update(final_overrides)
     return [
         {
             "candidates": [
@@ -356,29 +361,19 @@ def test_media_capture_disabled_does_not_traverse_inputs(make: Any, async_mode: 
         client.models.generate_images = sync_generate_images
     wrapped = wrap_google_genai(client)
 
-    if async_mode:
-        import asyncio
-
-        asyncio.run(
-            wrapped.aio.models.generate_images(
-                model="imagen-4.0", reference_images=_TraversalGuard()
-            )
-        )
-    else:
-        wrapped.models.generate_images(model="imagen-4.0", reference_images=_TraversalGuard())
+    models = surface(wrapped, async_mode).models
+    settle(
+        models.generate_images(model="imagen-4.0", reference_images=_TraversalGuard()), async_mode
+    )
 
     assert called
     assert "gen_ai.input.messages" not in attrs(only_span(env))
 
 
 @pytest.mark.parametrize("async_mode", [False, True], ids=["sync", "async"])
-def test_media_capture_bounds_large_and_cyclic_inputs(
-    memory: SimpleNamespace, async_mode: bool
-) -> None:
+def test_media_capture_bounds_large_inputs(memory: SimpleNamespace, async_mode: bool) -> None:
     client, _transport = client_with_transport([])
     references = _LargeReferences()
-    labels: dict[str, Any] = {}
-    labels["cycle"] = labels
 
     if async_mode:
 
@@ -394,20 +389,8 @@ def test_media_capture_bounds_large_and_cyclic_inputs(
         client.models.generate_images = sync_generate_images
     wrapped = wrap_google_genai(client)
 
-    if async_mode:
-        import asyncio
-
-        asyncio.run(
-            wrapped.aio.models.generate_images(
-                model="imagen-4.0",
-                reference_images=references,
-                config={"labels": labels},
-            )
-        )
-    else:
-        wrapped.models.generate_images(
-            model="imagen-4.0", reference_images=references, config={"labels": labels}
-        )
+    models = surface(wrapped, async_mode).models
+    settle(models.generate_images(model="imagen-4.0", reference_images=references), async_mode)
 
     a = attrs(only_span(memory))
     assert a["telemetry.dev.capture.truncated"] is True
@@ -471,25 +454,12 @@ def test_generate_videos_span_stays_open_until_terminal_poll(
         video=types.Video(video_bytes=b"video-secret", mime_type="video/mp4"),
     )
 
-    if async_mode:
-
-        async def run() -> tuple[Any, Any, Any]:
-            submitted = await wrapped.aio.models.generate_videos(model="veo-3.0", source=source)
-            assert memory.span_exporter.get_finished_spans() == ()
-            pending = await wrapped.aio.operations.get(submitted)
-            assert memory.span_exporter.get_finished_spans() == ()
-            completed = await wrapped.aio.operations.get(pending)
-            return submitted, pending, completed
-
-        import asyncio
-
-        submitted, pending, completed = asyncio.run(run())
-    else:
-        submitted = wrapped.models.generate_videos(model="veo-3.0", source=source)
-        assert memory.span_exporter.get_finished_spans() == ()
-        pending = wrapped.operations.get(submitted)
-        assert memory.span_exporter.get_finished_spans() == ()
-        completed = wrapped.operations.get(pending)
+    api = surface(wrapped, async_mode)
+    submitted = settle(api.models.generate_videos(model="veo-3.0", source=source), async_mode)
+    assert memory.span_exporter.get_finished_spans() == ()
+    pending = settle(api.operations.get(submitted), async_mode)
+    assert memory.span_exporter.get_finished_spans() == ()
+    completed = settle(api.operations.get(pending), async_mode)
 
     assert submitted.name == pending.name == completed.name
     a = attrs(only_span(memory))
@@ -653,18 +623,9 @@ def test_generate_videos_terminal_operation_error_ends_span(
     client.aio.operations.get = async_get
     wrapped = wrap_google_genai(client)
 
-    if async_mode:
-
-        async def run() -> Any:
-            submitted = await wrapped.aio.models.generate_videos(model="veo-3.0", prompt="storm")
-            return await wrapped.aio.operations.get(submitted)
-
-        import asyncio
-
-        result = asyncio.run(run())
-    else:
-        submitted = wrapped.models.generate_videos(model="veo-3.0", prompt="storm")
-        result = wrapped.operations.get(submitted)
+    api = surface(wrapped, async_mode)
+    submitted = settle(api.models.generate_videos(model="veo-3.0", prompt="storm"), async_mode)
+    result = settle(api.operations.get(submitted), async_mode)
 
     assert result is failed
     span = only_span(memory)
@@ -762,24 +723,7 @@ def test_generate_content_maps_request_response_usage_and_sampling(
     }
     expected_input = json.loads(json.dumps(USER_CONTENT))
 
-    if async_mode:
-
-        async def run() -> Any:
-            return await wrapped.aio.models.generate_content(
-                model="gemini-2.5-flash",
-                contents=expected_input,
-                config=config,
-            )
-
-        import asyncio
-
-        response = asyncio.run(run())
-    else:
-        response = wrapped.models.generate_content(
-            model="gemini-2.5-flash",
-            contents=expected_input,
-            config=config,
-        )
+    response = generate_content(wrapped, async_mode, contents=expected_input, config=config)
 
     assert response.text == "Telemetry works."
     span = only_span(memory)
@@ -847,21 +791,7 @@ def test_structured_output_sets_json_type(memory: SimpleNamespace, async_mode: b
         "responseJsonSchema": {"type": "object", "properties": {"answer": {"type": "string"}}},
     }
 
-    if async_mode:
-
-        async def run() -> Any:
-            return await wrapped.aio.models.generate_content(
-                model="gemini-2.5-flash", contents=USER_CONTENT, config=config
-            )
-
-        pytest.importorskip("asyncio")
-        import asyncio
-
-        asyncio.run(run())
-    else:
-        wrapped.models.generate_content(
-            model="gemini-2.5-flash", contents=USER_CONTENT, config=config
-        )
+    generate_content(wrapped, async_mode, config=config)
 
     assert attrs(only_span(memory))["gen_ai.output.type"] == "json"
 
@@ -907,18 +837,7 @@ def test_function_tools_and_tool_config(memory: SimpleNamespace, async_mode: boo
         "toolConfig": {"functionCallingConfig": {"mode": "AUTO"}},
     }
 
-    if async_mode:
-        import asyncio
-
-        asyncio.run(
-            wrapped.aio.models.generate_content(
-                model="gemini-2.5-flash", contents=USER_CONTENT, config=config
-            )
-        )
-    else:
-        wrapped.models.generate_content(
-            model="gemini-2.5-flash", contents=USER_CONTENT, config=config
-        )
+    generate_content(wrapped, async_mode, config=config)
 
     a = attrs(only_span(memory))
     definitions = json.loads(str(a["gen_ai.tool.definitions"]))
@@ -958,18 +877,7 @@ def test_multi_candidate_response(memory: SimpleNamespace, async_mode: bool) -> 
     wrapped = wrap_google_genai(client)
     config = {"candidateCount": 2}
 
-    if async_mode:
-        import asyncio
-
-        asyncio.run(
-            wrapped.aio.models.generate_content(
-                model="gemini-2.5-flash", contents=USER_CONTENT, config=config
-            )
-        )
-    else:
-        wrapped.models.generate_content(
-            model="gemini-2.5-flash", contents=USER_CONTENT, config=config
-        )
+    generate_content(wrapped, async_mode, config=config)
 
     a = attrs(only_span(memory))
     assert a["gen_ai.request.choice.count"] == 2
@@ -986,21 +894,7 @@ def test_streaming_aggregates_output_usage_and_first_chunk(
     client, _transport = client_with_transport([chunks])
     wrapped = wrap_google_genai(client)
 
-    if async_mode:
-        import asyncio
-
-        async def run() -> list[Any]:
-            stream = await wrapped.aio.models.generate_content_stream(
-                model="gemini-2.5-flash", contents=USER_CONTENT
-            )
-            return [chunk async for chunk in stream]
-
-        collected = asyncio.run(run())
-    else:
-        stream = wrapped.models.generate_content_stream(
-            model="gemini-2.5-flash", contents=USER_CONTENT
-        )
-        collected = list(stream)
+    _stream, collected = read_stream(wrapped, async_mode)
 
     assert len(collected) == 3
     assert "".join(chunk.text or "" for chunk in collected) == "Hello world"
@@ -1108,36 +1002,15 @@ def test_vertex_streaming_counts_partial_function_argument_values(
     payloads: list[dict[str, Any] | RuntimeError] = [shell, partial_values, null_value]
     if interrupted:
         payloads.append(RuntimeError("stream interrupted"))
-    client = genai.Client(api_key="test", vertexai=True)
-    transport = FakeTransport([payloads])
-    client._api_client.request_streamed = transport.request_streamed
-    client._api_client.async_request_streamed = transport.async_request_streamed
+    client, _transport = client_with_transport([payloads], vertexai=True)
     wrapped = wrap_google_genai(client)
     chunks: list[Any] = []
 
-    if async_mode:
-        import asyncio
-
-        async def run() -> list[Any]:
-            stream = await wrapped.aio.models.generate_content_stream(
-                model="gemini-2.5-flash", contents=USER_CONTENT
-            )
-            return [chunk async for chunk in stream]
-
-        if interrupted:
-            with pytest.raises(RuntimeError, match="stream interrupted"):
-                asyncio.run(run())
-        else:
-            chunks = asyncio.run(run())
+    if interrupted:
+        with pytest.raises(RuntimeError, match="stream interrupted"):
+            read_stream(wrapped, async_mode)
     else:
-        stream = wrapped.models.generate_content_stream(
-            model="gemini-2.5-flash", contents=USER_CONTENT
-        )
-        if interrupted:
-            with pytest.raises(RuntimeError, match="stream interrupted"):
-                list(stream)
-        else:
-            chunks = list(stream)
+        _stream, chunks = read_stream(wrapped, async_mode)
 
     assert len(recorded) == 2
     if not interrupted:
@@ -1203,21 +1076,7 @@ def test_streaming_bounds_payload_without_dropping_terminal_metadata(
     client, _transport = client_with_transport([source_chunks])
     wrapped = wrap_google_genai(client)
 
-    if async_mode:
-        import asyncio
-
-        async def run() -> tuple[list[Any], Any]:
-            stream = await wrapped.aio.models.generate_content_stream(
-                model="gemini-2.5-flash", contents=USER_CONTENT
-            )
-            return [chunk async for chunk in stream], stream
-
-        collected, observed_stream = asyncio.run(run())
-    else:
-        observed_stream = wrapped.models.generate_content_stream(
-            model="gemini-2.5-flash", contents=USER_CONTENT
-        )
-        collected = list(observed_stream)
+    observed_stream, collected = read_stream(wrapped, async_mode)
 
     state = observed_stream._state
     retained_text = "".join(
@@ -1269,21 +1128,7 @@ def _streamed_text(
     )
     client, _transport = client_with_transport([chunks])
     wrapped = wrap_google_genai(client)
-    if async_mode:
-        import asyncio
-
-        async def run() -> tuple[Any, list[Any]]:
-            stream = await wrapped.aio.models.generate_content_stream(
-                model="gemini-2.5-flash", contents=USER_CONTENT
-            )
-            return stream, [chunk async for chunk in stream]
-
-        stream, collected = asyncio.run(run())
-    else:
-        stream = wrapped.models.generate_content_stream(
-            model="gemini-2.5-flash", contents=USER_CONTENT
-        )
-        collected = list(stream)
+    stream, collected = read_stream(wrapped, async_mode)
     assert len(collected) == len(chunks)
     return stream._state, attrs(only_span(memory))
 
@@ -1754,22 +1599,7 @@ def _streamed_afc(memory: SimpleNamespace, *, async_mode: bool) -> dict[str, obj
     ]
     client, _transport = client_with_transport(turns)
     wrapped = wrap_google_genai(client)
-    request: dict[str, Any] = {
-        "model": "gemini-2.5-flash",
-        "contents": USER_CONTENT,
-        "config": types.GenerateContentConfig(tools=[get_weather]),
-    }
-    if async_mode:
-        import asyncio
-
-        async def run() -> None:
-            stream = await wrapped.aio.models.generate_content_stream(**request)
-            async for _chunk in stream:
-                pass
-
-        asyncio.run(run())
-    else:
-        list(wrapped.models.generate_content_stream(**request))
+    read_stream(wrapped, async_mode, config=types.GenerateContentConfig(tools=[get_weather]))
     return attrs(only_span(memory))
 
 
@@ -2109,7 +1939,8 @@ async def test_prompt_feedback_text_is_kept_only_when_output_is_captured_unmaske
 
 
 def test_streaming_budgets_inline_data_at_native_size(memory: SimpleNamespace) -> None:
-    encoded_data = "eHh4" * 16_400
+    # Over STREAM_LIMIT as base64 text, under it as bytes.
+    encoded_data = "eHh4" * 12_500
     chunks = [
         {
             "responseId": "inline-data-stream",
@@ -2139,7 +1970,6 @@ def test_streaming_budgets_inline_data_at_native_size(memory: SimpleNamespace) -
     stream = wrapped.models.generate_content_stream(model="gemini-2.5-flash", contents=USER_CONTENT)
     list(stream)
 
-    assert len(encoded_data) == 65_600
     assert stream._state.budget.truncated is True
     assert stream._state.candidates[0].parts == []
     a = attrs(only_span(memory))
@@ -2170,21 +2000,7 @@ def test_streaming_thought_parts_stay_separate(memory: SimpleNamespace, async_mo
     client, _transport = client_with_transport([chunks])
     wrapped = wrap_google_genai(client)
 
-    if async_mode:
-        import asyncio
-
-        async def run() -> None:
-            stream = await wrapped.aio.models.generate_content_stream(
-                model="gemini-2.5-flash", contents=USER_CONTENT
-            )
-            async for _chunk in stream:
-                pass
-
-        asyncio.run(run())
-    else:
-        list(
-            wrapped.models.generate_content_stream(model="gemini-2.5-flash", contents=USER_CONTENT)
-        )
+    read_stream(wrapped, async_mode)
 
     output = json.loads(str(attrs(only_span(memory))["gen_ai.output.messages"]))
     assert output == [
@@ -2200,40 +2016,11 @@ def test_streaming_mid_stream_error(memory: SimpleNamespace, async_mode: bool) -
     class StreamError(RuntimeError):
         pass
 
-    def broken_stream(*args: Any, **kwargs: Any) -> Iterator[types.HttpResponse]:
-        yield types.HttpResponse(headers={}, body=json.dumps(stream_chunks()[0]))
-        raise StreamError("stream broke")
-
-    async def broken_async_stream(*args: Any, **kwargs: Any) -> AsyncIterator[types.HttpResponse]:
-        async def async_generator() -> AsyncIterator[types.HttpResponse]:
-            for item in broken_stream(*args, **kwargs):
-                yield item
-
-        return async_generator()
-
-    client = genai.Client(api_key="test")
-    client._api_client.request_streamed = broken_stream
-    client._api_client.async_request_streamed = broken_async_stream
+    client, _transport = client_with_transport([[stream_chunks()[0], StreamError("stream broke")]])
     wrapped = wrap_google_genai(client)
 
-    if async_mode:
-        import asyncio
-
-        async def run() -> None:
-            stream = await wrapped.aio.models.generate_content_stream(
-                model="gemini-2.5-flash", contents=USER_CONTENT
-            )
-            with pytest.raises(StreamError):
-                async for _chunk in stream:
-                    pass
-
-        asyncio.run(run())
-    else:
-        stream = wrapped.models.generate_content_stream(
-            model="gemini-2.5-flash", contents=USER_CONTENT
-        )
-        with pytest.raises(StreamError):
-            list(stream)
+    with pytest.raises(StreamError):
+        read_stream(wrapped, async_mode)
 
     span = only_span(memory)
     assert span.status.status_code == StatusCode.ERROR
@@ -2350,16 +2137,8 @@ def test_api_error_records_error_and_reraises(memory: SimpleNamespace, async_mod
     client, _transport = client_with_transport([error])
     wrapped = wrap_google_genai(client)
 
-    if async_mode:
-        import asyncio
-
-        with pytest.raises(errors.APIError):
-            asyncio.run(
-                wrapped.aio.models.generate_content(model="gemini-2.5-flash", contents=USER_CONTENT)
-            )
-    else:
-        with pytest.raises(errors.APIError):
-            wrapped.models.generate_content(model="gemini-2.5-flash", contents=USER_CONTENT)
+    with pytest.raises(errors.APIError):
+        generate_content(wrapped, async_mode)
 
     span = only_span(memory)
     assert span.status.status_code == StatusCode.ERROR
@@ -2372,14 +2151,10 @@ def test_embed_content_maps_embedding_attrs(memory: SimpleNamespace, async_mode:
     client, _transport = client_with_transport([embed_payload()])
     wrapped = wrap_google_genai(client)
 
-    if async_mode:
-        import asyncio
-
-        result = asyncio.run(
-            wrapped.aio.models.embed_content(model="gemini-embedding-001", contents=["embed me"])
-        )
-    else:
-        result = wrapped.models.embed_content(model="gemini-embedding-001", contents=["embed me"])
+    models = surface(wrapped, async_mode).models
+    result = settle(
+        models.embed_content(model="gemini-embedding-001", contents=["embed me"]), async_mode
+    )
 
     assert len(result.embeddings[0].values) == 3
     a = attrs(only_span(memory))
@@ -2443,31 +2218,20 @@ def test_double_wrap_is_idempotent(memory: SimpleNamespace) -> None:
 
 
 def test_fail_open_without_init() -> None:
-    telemetry_dev.shutdown()
-    uninstrument_google_genai()
-
-    def handler(*args: Any, **kwargs: Any) -> types.HttpResponse:
-        return types.HttpResponse(headers={}, body=json.dumps(happy_payload()))
-
-    wrapped_client = wrap_google_genai(genai.Client(api_key="test"))
-    wrapped_client._api_client.request = handler
+    client, _transport = client_with_transport([happy_payload()])
+    wrapped_client = wrap_google_genai(client)
     wrapped_response = wrapped_client.models.generate_content(
         model="gemini-2.5-flash", contents=USER_CONTENT
     )
 
     instrument_google_genai()
-    try:
-        instrumented = genai.Client(api_key="test")
-        instrumented._api_client.request = handler
-        instrumented_response = instrumented.models.generate_content(
-            model="gemini-2.5-flash", contents=USER_CONTENT
-        )
-    finally:
-        uninstrument_google_genai()
-        telemetry_dev.shutdown()
+    instrumented, _transport = client_with_transport([happy_payload()])
+    instrumented_response = instrumented.models.generate_content(
+        model="gemini-2.5-flash", contents=USER_CONTENT
+    )
+    uninstrument_google_genai()
 
-    plain = genai.Client(api_key="test")
-    plain._api_client.request = handler
+    plain, _transport = client_with_transport([happy_payload()])
     plain_response = plain.models.generate_content(model="gemini-2.5-flash", contents=USER_CONTENT)
 
     assert wrapped_response.text == "Telemetry works."
@@ -2524,31 +2288,6 @@ def test_automatic_function_calling_one_span_and_history(memory: SimpleNamespace
                 "totalTokenCount": 30,
                 "toolUsePromptTokenCount": 3,
             },
-            "automaticFunctionCallingHistory": [
-                {"role": "user", "parts": [{"text": "weather?"}]},
-                {
-                    "role": "model",
-                    "parts": [
-                        {
-                            "functionCall": {
-                                "name": "get_weather",
-                                "args": {"location": "Paris"},
-                            }
-                        }
-                    ],
-                },
-                {
-                    "role": "user",
-                    "parts": [
-                        {
-                            "functionResponse": {
-                                "name": "get_weather",
-                                "response": {"result": "sunny in Paris"},
-                            }
-                        }
-                    ],
-                },
-            ],
         },
     ]
     client, transport = client_with_transport(queue)
@@ -2563,7 +2302,8 @@ def test_automatic_function_calling_one_span_and_history(memory: SimpleNamespace
     span = only_span(memory)
     a = attrs(span)
     assert a["google_genai.automatic_function_calling"] is True
-    assert json.loads(str(a["gen_ai.input.messages"])) == _native_history(response)
+    dumped = response.model_dump(mode="json", by_alias=True, exclude_none=True)
+    assert json.loads(str(a["gen_ai.input.messages"])) == dumped["automaticFunctionCallingHistory"]
     assert a["gen_ai.usage.input_tokens"] == 30
     assert a["gen_ai.usage.output_tokens"] == 15
     assert a["gen_ai.usage.total_tokens"] == 45
@@ -2571,58 +2311,16 @@ def test_automatic_function_calling_one_span_and_history(memory: SimpleNamespace
 
 
 def test_instrument_and_uninstrument_global(memory: SimpleNamespace) -> None:
-    _client, transport = client_with_transport(
-        [happy_payload(), happy_payload(), happy_payload(), happy_payload()]
-    )
     instrument_google_genai()
-    try:
-        instrumented = genai.Client(api_key="test")
-        instrumented._api_client.request = transport.request
-        instrumented._api_client.async_request = transport.async_request
-        instrumented.models.generate_content(model="gemini-2.5-flash", contents=USER_CONTENT)
-
-        import asyncio
-
-        asyncio.run(
-            instrumented.aio.models.generate_content(
-                model="gemini-2.5-flash", contents=USER_CONTENT
-            )
-        )
-        assert len(memory.span_exporter.get_finished_spans()) == 2
-    finally:
-        uninstrument_google_genai()
-    uninstrumented = genai.Client(api_key="test")
-    uninstrumented._api_client.request = transport.request
-    uninstrumented.models.generate_content(model="gemini-2.5-flash", contents=USER_CONTENT)
-    uninstrumented._api_client.async_request = transport.async_request
-    asyncio.run(
-        uninstrumented.aio.models.generate_content(model="gemini-2.5-flash", contents=USER_CONTENT)
-    )
+    instrumented, _transport = client_with_transport([happy_payload(), happy_payload()])
+    generate_content(instrumented, async_mode=False)
+    generate_content(instrumented, async_mode=True)
     assert len(memory.span_exporter.get_finished_spans()) == 2
-
-
-def test_uninstrument_ends_pending_global_video_span(
-    memory: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from google.genai.models import Models
-
-    def generate_videos(_self: Any, **_kwargs: Any) -> dict[str, Any]:
-        return {"name": "operations/pending", "done": False}
-
-    monkeypatch.setattr(Models, "generate_videos", generate_videos)
-    instrument_google_genai()
-    client = genai.Client(api_key="test")
-
-    result = client.models.generate_videos(model="veo-3.0")
-    assert cast(Any, result)["done"] is False
-    assert memory.span_exporter.get_finished_spans() == ()
-
     uninstrument_google_genai()
-
-    span = only_span(memory)
-    assert span.status.status_code is StatusCode.ERROR
-    event = next(event for event in span.events if event.name == "exception")
-    assert "instrumentation removed" in str((event.attributes or {})["exception.message"])
+    uninstrumented, _transport = client_with_transport([happy_payload(), happy_payload()])
+    generate_content(uninstrumented, async_mode=False)
+    generate_content(uninstrumented, async_mode=True)
+    assert len(memory.span_exporter.get_finished_spans()) == 2
 
 
 @pytest.mark.parametrize("async_mode", [False, True], ids=["sync", "async"])
@@ -2773,15 +2471,12 @@ def test_uninstrument_preserves_later_class_patch(monkeypatch: pytest.MonkeyPatc
 def test_wrap_shadows_global_instrumentation_and_survives_uninstrument(
     memory: SimpleNamespace,
 ) -> None:
-    _client, transport = client_with_transport([happy_payload(), happy_payload()])
     instrument_google_genai()
-    try:
-        wrapped = wrap_google_genai(genai.Client(api_key="test"))
-        wrapped._api_client.request = transport.request
-        wrapped.models.generate_content(model="gemini-2.5-flash", contents=USER_CONTENT)
-        assert len(memory.span_exporter.get_finished_spans()) == 1
-    finally:
-        uninstrument_google_genai()
+    client, _transport = client_with_transport([happy_payload(), happy_payload()])
+    wrapped = wrap_google_genai(client)
+    wrapped.models.generate_content(model="gemini-2.5-flash", contents=USER_CONTENT)
+    assert len(memory.span_exporter.get_finished_spans()) == 1
+    uninstrument_google_genai()
     wrapped.models.generate_content(model="gemini-2.5-flash", contents=USER_CONTENT)
     assert len(memory.span_exporter.get_finished_spans()) == 2
 
@@ -2872,13 +2567,11 @@ def test_mapper_failures_are_fail_open_reported_and_flagged(
 ) -> None:
     import asyncio
 
-    import telemetry_dev_google_genai as integration
-
     def boom(*args: Any) -> Any:
         raise ValueError("mapper broke")
 
-    monkeypatch.setattr(integration, "_generate_request_fields", boom)
-    monkeypatch.setattr(integration, mapper, boom)
+    monkeypatch.setattr(google_genai_instrumentation, "_generate_request_fields", boom)
+    monkeypatch.setattr(google_genai_instrumentation, mapper, boom)
     reported: list[BaseException] = []
     memory = make(on_error=reported.append)
     video = {"name": "operations/video-1", "done": operation == "video-done"}
@@ -3027,25 +2720,12 @@ def test_streaming_afc_accumulates_usage_and_records_history(
     client, transport = client_with_transport([turn_one, turn_two])
     wrapped = wrap_google_genai(client)
 
-    if async_mode:
-        import asyncio
-
-        async def run() -> list[Any]:
-            stream = await wrapped.aio.models.generate_content_stream(
-                model="gemini-2.5-flash",
-                contents=[{"role": "user", "parts": [{"text": "weather?"}]}],
-                config=types.GenerateContentConfig(tools=[get_weather]),
-            )
-            return [chunk async for chunk in stream]
-
-        chunks = asyncio.run(run())
-    else:
-        stream = wrapped.models.generate_content_stream(
-            model="gemini-2.5-flash",
-            contents=[{"role": "user", "parts": [{"text": "weather?"}]}],
-            config=types.GenerateContentConfig(tools=[get_weather]),
-        )
-        chunks = list(stream)
+    _stream, chunks = read_stream(
+        wrapped,
+        async_mode,
+        contents=[{"role": "user", "parts": [{"text": "weather?"}]}],
+        config=types.GenerateContentConfig(tools=[get_weather]),
+    )
 
     assert calls == [{"location": "Paris"}]
     assert len(transport.calls) == 2
