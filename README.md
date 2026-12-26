@@ -203,7 +203,7 @@ pnpm run py:build
 `py:test:bounds` runs each Python package's tests against the lowest and the highest third-party dependency versions its declared ranges allow. It always uses the local `telemetry-dev` checkout, not the lowest published `telemetry-dev` a provider package accepts.
 
 CI runs dependency, code, test, build, and release-safety checks for TypeScript and Python.
-The TypeScript job also packs each npm package that has a release version and fails when a target of its `exports` or `bin` is not in the tarball.
+The TypeScript job also packs each npm package that has a release version and fails when a target of its `exports` or `bin` is not in the tarball or points outside `dist`.
 The [SDK conformance guide](docs/sdk-conformance.md) defines the shared telemetry format and behavior.
 
 Maintainers: [RELEASING.md](RELEASING.md) describes versioning, publishing, and release retries.

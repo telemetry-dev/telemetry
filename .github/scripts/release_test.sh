@@ -324,6 +324,11 @@ mv "$tmp/pattern.json" "$tmp/archive/package/package.json"
 tar -czf "$tmp/exports.tgz" -C "$tmp/archive" package
 expect_failure "Packed @telemetry-dev/mcp has the pattern target ./dist/*.mjs" \
   bash -c "cd '$repo' && '$artifact_script' packages/mcp '$tmp/exports.tgz'"
+jq -n '{name: "@telemetry-dev/mcp", version: "0.1.1", exports: {".": "./src/index.ts"}}' \
+  > "$tmp/archive/package/package.json"
+tar -czf "$tmp/exports.tgz" -C "$tmp/archive" package
+expect_failure "Packed @telemetry-dev/mcp has the target ./src/index.ts, which is not in dist" \
+  bash -c "cd '$repo' && '$artifact_script' packages/mcp '$tmp/exports.tgz'"
 jq -n '{name: "@telemetry-dev/mcp", version: "0.1.1"}' > "$tmp/archive/package/package.json"
 tar -czf "$tmp/exports.tgz" -C "$tmp/archive" package
 expect_failure "Packed @telemetry-dev/mcp has no target in its exports or bin" \
