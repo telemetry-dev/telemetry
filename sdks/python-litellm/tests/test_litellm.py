@@ -7,13 +7,10 @@ import inspect
 import json
 import math
 import os
-import signal
 import sys
-import threading
 import time
 import tracemalloc
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from io import StringIO
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -25,6 +22,11 @@ from litellm.types.utils import (  # pyright: ignore[reportMissingTypeStubs]
     Delta,
     ModelResponseStream,
     StreamingChoices,
+)
+from lock_checks import (
+    check_buffer_locked_at_a_fork,
+    check_lock_held_at_a_fork,
+    check_signal_handler_inside_a_write,
 )
 from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.trace import StatusCode
@@ -3584,72 +3586,8 @@ def test_responses_stream_holds_deltas_in_about_their_charged_bytes(
 def test_a_signal_handler_inside_a_delta_buffer_write_keeps_each_delta_once(
     step: str, handler: str
 ) -> None:
-    # A signal handler runs on the thread it interrupts, so one that closes the stream reads
-    # the buffer inside a write, and SIGINT raises KeyboardInterrupt there: here right after a
-    # delta is appended, right after the waiting deltas are read to be joined onto the tail,
-    # and right after text is written to the StringIO.
     buffer = telemetry_dev_litellm._DeltaBuffer()  # pyright: ignore[reportPrivateUsage]
-    reads: list[str] = []
-    fired = False
-
-    def run_handler() -> None:
-        nonlocal fired
-        if not fired:
-            fired = True
-            if handler == "interrupt":
-                raise KeyboardInterrupt
-            reads.append(buffer.getvalue())
-
-    class Pending(list[str]):
-        def append(self, text: str, /) -> None:
-            super().append(text)
-            if step == "append":
-                run_handler()
-
-        def __iter__(self) -> Iterator[str]:
-            yield from super().__iter__()
-            if step == "join":
-                run_handler()
-
-    class Written(StringIO):
-        def write(self, text: str, /) -> int:
-            count = super().write(text)
-            if step == "write":
-                run_handler()
-            return count
-
-    buffer._buffer = Written()  # pyright: ignore[reportPrivateUsage]
-    # Distinct deltas, so that a delta written twice shows; 10 characters, so that the first
-    # batch of 256 waits as the tail and the second is written to the StringIO with it.
-    deltas = [f"{index:010d}" for index in range(600)]
-    interrupted: list[tuple[int, str]] = []
-
-    def write_all() -> None:
-        for index, delta in enumerate(deltas):
-            if index == 256:
-                # Hooked once the tail holds the first batch, which a join must not lose or
-                # leave for a read to write as well.
-                buffer._pending = Pending()  # pyright: ignore[reportPrivateUsage]
-            try:
-                buffer.write(delta)
-            except KeyboardInterrupt:
-                interrupted.append((index, buffer.getvalue()))
-
-    # Without a reentrant lock the read waits forever for its own thread.
-    writer = threading.Thread(target=write_all, daemon=True)
-    writer.start()
-    writer.join(10)
-    assert not writer.is_alive(), "the read inside the write waited for the lock it holds"
-
-    text = "".join(deltas)
-    assert buffer.getvalue() == text
-    if handler == "interrupt":
-        # The write that the exception came in had taken its delta.
-        [(index, value)] = interrupted
-        assert value == "".join(deltas[: index + 1])
-    else:
-        assert reads
-        assert all(text.startswith(value) for value in reads)
+    check_signal_handler_inside_a_write(buffer, step, handler)
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
@@ -3659,44 +3597,7 @@ def test_a_delta_buffer_locked_by_another_thread_at_a_fork_works_in_the_child(
     read_first: bool,
 ) -> None:
     buffer = telemetry_dev_litellm._DeltaBuffer()  # pyright: ignore[reportPrivateUsage]
-    buffer.write("ab")
-    locked = threading.Event()
-    release = threading.Event()
-
-    def hold_lock() -> None:
-        with buffer._lock:  # pyright: ignore[reportPrivateUsage]
-            locked.set()
-            release.wait()
-
-    holder = threading.Thread(target=hold_lock)
-    holder.start()
-    try:
-        assert locked.wait(10)
-        pid = os.fork()
-        if pid == 0:
-            # The thread that holds the lock does not run in the child, so it never releases it.
-            code = 1
-            try:
-                if read_first:
-                    buffer.getvalue()
-                buffer.write("cd")
-                code = 0 if buffer.getvalue() == "abcd" else 1
-            finally:
-                os._exit(code)
-    finally:
-        release.set()
-        holder.join()
-
-    deadline = time.monotonic() + 10
-    waited, status = os.waitpid(pid, os.WNOHANG)
-    while waited == 0 and time.monotonic() < deadline:
-        time.sleep(0.05)
-        waited, status = os.waitpid(pid, os.WNOHANG)
-    if waited == 0:
-        os.kill(pid, signal.SIGKILL)
-        os.waitpid(pid, 0)
-    assert waited == pid, "the child waited on the lock it copied held"
-    assert os.waitstatus_to_exitcode(status) == 0
+    check_buffer_locked_at_a_fork(buffer, read_first)
 
 
 async def test_responses_stream_surrogate_deltas_fail_closed_and_finish(
@@ -4294,40 +4195,8 @@ def test_provider_attribution_non_openai(memory: SimpleNamespace) -> None:
 def test_a_forked_child_does_not_wait_for_an_install_lock_that_a_thread_of_the_parent_held() -> (
     None
 ):
-    held, release = threading.Event(), threading.Event()
-
-    def hold() -> None:
-        # A private name: the test must hold the real install lock across the fork.
-        with telemetry_dev_litellm._install_lock:  # pyright: ignore[reportPrivateUsage]
-            held.set()
-            release.wait()
-
-    holder = threading.Thread(target=hold, daemon=True)
-    holder.start()
-    try:
-        assert held.wait(10)
-        pid = os.fork()
-        if pid == 0:
-            code = 1
-            try:
-                # The holder thread does not exist here, so this must not wait for it.
-                uninstrument_litellm()
-                code = 0
-            finally:
-                # The child must not return into pytest.
-                os._exit(code)
-    finally:
-        release.set()
-    holder.join(10)
-    # A child that waits for the lock fails the test instead of hanging the suite.
-    deadline = time.monotonic() + 10
-    while (waited := os.waitpid(pid, os.WNOHANG)) == (0, 0):
-        if time.monotonic() > deadline:
-            os.kill(pid, signal.SIGKILL)
-            os.waitpid(pid, 0)
-            pytest.fail("The forked process did not end in 10 s")
-        time.sleep(0.01)
-    assert os.waitstatus_to_exitcode(waited[1]) == 0
+    lock = telemetry_dev_litellm._install_lock  # pyright: ignore[reportPrivateUsage]
+    check_lock_held_at_a_fork(lock, uninstrument_litellm)
 
 
 def test_completion_records_the_offered_tools(memory: SimpleNamespace) -> None:

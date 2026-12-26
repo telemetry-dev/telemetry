@@ -6,9 +6,6 @@ import gc
 import io
 import json
 import os
-import signal
-import threading
-import time
 import traceback
 import tracemalloc
 from collections.abc import Iterator
@@ -24,6 +21,11 @@ from botocore.exceptions import ClientError, EventStreamError
 from botocore.response import StreamingBody
 from botocore.stub import Stubber
 from conftest import STREAM_LIMIT
+from lock_checks import (
+    check_buffer_locked_at_a_fork,
+    check_lock_held_at_a_fork,
+    check_signal_handler_inside_a_write,
+)
 from opentelemetry.trace import StatusCode
 
 import telemetry_dev_bedrock._instrument as bedrock_instrument
@@ -760,72 +762,8 @@ def test_a_converse_stream_of_small_deltas_holds_about_the_bytes_it_is_charged(
 def test_a_signal_handler_inside_a_delta_buffer_write_keeps_each_delta_once(
     step: str, handler: str
 ) -> None:
-    # A signal handler runs on the thread it interrupts, so one that closes the stream reads
-    # the buffer inside a write, and SIGINT raises KeyboardInterrupt there: here right after a
-    # delta is appended, right after the waiting deltas are read to be joined onto the tail,
-    # and right after text is written to the StringIO.
     buffer = bedrock_streams._DeltaBuffer()
-    reads: list[str] = []
-    fired = False
-
-    def run_handler() -> None:
-        nonlocal fired
-        if not fired:
-            fired = True
-            if handler == "interrupt":
-                raise KeyboardInterrupt
-            reads.append(buffer.getvalue())
-
-    class Pending(list[str]):
-        def append(self, text: str, /) -> None:
-            super().append(text)
-            if step == "append":
-                run_handler()
-
-        def __iter__(self) -> Iterator[str]:
-            yield from super().__iter__()
-            if step == "join":
-                run_handler()
-
-    class Written(io.StringIO):
-        def write(self, text: str, /) -> int:
-            count = super().write(text)
-            if step == "write":
-                run_handler()
-            return count
-
-    buffer._buffer = Written()
-    # Distinct deltas, so that a delta written twice shows; 10 characters, so that the first
-    # batch of 256 waits as the tail and the second is written to the StringIO with it.
-    deltas = [f"{index:010d}" for index in range(600)]
-    interrupted: list[tuple[int, str]] = []
-
-    def write_all() -> None:
-        for index, delta in enumerate(deltas):
-            if index == 256:
-                # Hooked once the tail holds the first batch, which a join must not lose or
-                # leave for a read to write as well.
-                buffer._pending = Pending()
-            try:
-                buffer.write(delta)
-            except KeyboardInterrupt:
-                interrupted.append((index, buffer.getvalue()))
-
-    # Without a reentrant lock the read waits forever for its own thread.
-    writer = threading.Thread(target=write_all, daemon=True)
-    writer.start()
-    writer.join(10)
-    assert not writer.is_alive(), "the read inside the write waited for the lock it holds"
-
-    text = "".join(deltas)
-    assert buffer.getvalue() == text
-    if handler == "interrupt":
-        # The write that the exception came in had taken its delta.
-        [(index, value)] = interrupted
-        assert value == "".join(deltas[: index + 1])
-    else:
-        assert reads
-        assert all(text.startswith(value) for value in reads)
+    check_signal_handler_inside_a_write(buffer, step, handler)
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
@@ -835,44 +773,7 @@ def test_a_delta_buffer_locked_by_another_thread_at_a_fork_works_in_the_child(
     read_first: bool,
 ) -> None:
     buffer = bedrock_streams._DeltaBuffer()
-    buffer.write("ab")
-    locked = threading.Event()
-    release = threading.Event()
-
-    def hold_lock() -> None:
-        with buffer._lock:
-            locked.set()
-            release.wait()
-
-    holder = threading.Thread(target=hold_lock)
-    holder.start()
-    try:
-        assert locked.wait(10)
-        pid = os.fork()
-        if pid == 0:
-            # The thread that holds the lock does not run in the child, so it never releases it.
-            code = 1
-            try:
-                if read_first:
-                    buffer.getvalue()
-                buffer.write("cd")
-                code = 0 if buffer.getvalue() == "abcd" else 1
-            finally:
-                os._exit(code)
-    finally:
-        release.set()
-        holder.join()
-
-    deadline = time.monotonic() + 10
-    waited, status = os.waitpid(pid, os.WNOHANG)
-    while waited == 0 and time.monotonic() < deadline:
-        time.sleep(0.05)
-        waited, status = os.waitpid(pid, os.WNOHANG)
-    if waited == 0:
-        os.kill(pid, signal.SIGKILL)
-        os.waitpid(pid, 0)
-    assert waited == pid, "the child waited on the lock it copied held"
-    assert os.waitstatus_to_exitcode(status) == 0
+    check_buffer_locked_at_a_fork(buffer, read_first)
 
 
 def test_masked_converse_stream_closed_early_withholds_partial_output(
@@ -3287,37 +3188,5 @@ def test_fail_open_without_init(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_a_forked_child_does_not_wait_for_an_install_lock_that_a_thread_of_the_parent_held() -> (
     None
 ):
-    held, release = threading.Event(), threading.Event()
-
-    def hold() -> None:
-        # A private name: the test must hold the real install lock across the fork.
-        with bedrock_instrument._install_lock:  # pyright: ignore[reportPrivateUsage]
-            held.set()
-            release.wait()
-
-    holder = threading.Thread(target=hold, daemon=True)
-    holder.start()
-    try:
-        assert held.wait(10)
-        pid = os.fork()
-        if pid == 0:
-            code = 1
-            try:
-                # The holder thread does not exist here, so this must not wait for it.
-                uninstrument_bedrock()
-                code = 0
-            finally:
-                # The child must not return into pytest.
-                os._exit(code)
-    finally:
-        release.set()
-    holder.join(10)
-    # A child that waits for the lock fails the test instead of hanging the suite.
-    deadline = time.monotonic() + 10
-    while (waited := os.waitpid(pid, os.WNOHANG)) == (0, 0):
-        if time.monotonic() > deadline:
-            os.kill(pid, signal.SIGKILL)
-            os.waitpid(pid, 0)
-            pytest.fail("The forked process did not end in 10 s")
-        time.sleep(0.01)
-    assert os.waitstatus_to_exitcode(waited[1]) == 0
+    lock = bedrock_instrument._install_lock  # pyright: ignore[reportPrivateUsage]
+    check_lock_held_at_a_fork(lock, uninstrument_bedrock)
