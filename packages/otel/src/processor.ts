@@ -15,7 +15,7 @@ import {
   type ExportMode,
   resolveBatch,
 } from "./config.ts";
-import { activeContext, PROPAGATED_KEY, propagatedFromContext } from "./context.ts";
+import { activeContext, propagatedFromContext } from "./context.ts";
 import { reportError } from "./debug.ts";
 import { ExportQueueBudget, streamCaptureBudget } from "./queue.ts";
 
@@ -119,8 +119,7 @@ export class StampingSpanProcessor implements SpanProcessor {
   onStart(span: Span, parentContext: Context): void {
     try {
       const propagated =
-        (parentContext.getValue(PROPAGATED_KEY) as Attributes | undefined) ??
-        propagatedFromContext(activeContext());
+        propagatedFromContext(parentContext) ?? propagatedFromContext(activeContext());
 
       if (propagated) {
         span.setAttributes(propagated);

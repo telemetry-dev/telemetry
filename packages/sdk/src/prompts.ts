@@ -502,11 +502,6 @@ function checkOptions(name: string, options: GetPromptOptions, type: string): vo
   }
 }
 
-/**
- * Returns the kept copy of a prompt, and fetches a new copy in the background when it is older
- * than the TTL. Only a call with no copy waits for a fetch. A failed fetch with no copy fails the
- * calls of the next ERROR_TTL_MS (or the TTL, if it is shorter) without a fetch.
- */
 async function load(
   key: string,
   ttlMs: number,

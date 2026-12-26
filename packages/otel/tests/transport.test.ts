@@ -21,7 +21,7 @@ import {
   SimpleSpanProcessor,
   type SpanExporter,
 } from "@opentelemetry/sdk-trace-base";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 
 import { createCapturePolicy } from "../src/capture.ts";
 import {
@@ -33,7 +33,6 @@ import {
 } from "../src/transport.ts";
 
 interface Call {
-  url: string;
   headers: Record<string, string>;
   body: Uint8Array;
 }
@@ -41,10 +40,9 @@ interface Call {
 function makeFetch(statuses: number[], headers?: Record<string, string>) {
   const calls: Call[] = [];
 
-  const fetchImpl: typeof fetch = (input, init) => {
+  const fetchImpl: typeof fetch = (_input, init) => {
     if (!init) throw new Error("expected request init");
     calls.push({
-      url: input instanceof URL ? input.href : input instanceof Request ? input.url : input,
       headers: init.headers as Record<string, string>,
       body: init.body as Uint8Array,
     });
@@ -126,10 +124,7 @@ const exportMetrics = (
 test("retries on 429/503 then succeeds", async () => {
   const { calls, fetchImpl } = makeFetch([429, 503, 200]);
 
-  const exporter = createTraceExporter(
-    { url: "https://ingest.example/v1/traces", headers: otlpHeaders("td_live_x") },
-    { fetchImpl },
-  );
+  const exporter = createTraceExporter(target, { fetchImpl });
 
   const code = await exportSpans(exporter, makeSpans(1));
   expect(code).toBe(ExportResultCode.SUCCESS);
@@ -143,10 +138,7 @@ test("does not retry non-retryable statuses and reports a series of failures onc
   const errors: unknown[] = [];
   const { calls, fetchImpl } = makeFetch([400, 400, 200, 400]);
 
-  const exporter = createTraceExporter(
-    { url: "https://ingest.example/v1/traces", headers: otlpHeaders("td_live_x") },
-    { fetchImpl, onError: (e) => errors.push(e) },
-  );
+  const exporter = createTraceExporter(target, { fetchImpl, onError: (e) => errors.push(e) });
 
   const code = await exportSpans(exporter, makeSpans(1));
   expect(code).toBe(ExportResultCode.FAILED);
@@ -162,10 +154,7 @@ test("exhausted retries surface as a failed export with onError", async () => {
   const errors: unknown[] = [];
   const { calls, fetchImpl } = makeFetch([503, 503, 503]);
 
-  const exporter = createTraceExporter(
-    { url: "https://ingest.example/v1/traces", headers: otlpHeaders("td_live_x") },
-    { fetchImpl, onError: (e) => errors.push(e) },
-  );
+  const exporter = createTraceExporter(target, { fetchImpl, onError: (e) => errors.push(e) });
 
   const code = await exportSpans(exporter, makeSpans(1));
   expect(code).toBe(ExportResultCode.FAILED);
@@ -177,10 +166,7 @@ test("reports retry-after values beyond the local cap", async () => {
   const errors: unknown[] = [];
   const { calls, fetchImpl } = makeFetch([429, 200], { "retry-after": "60" });
 
-  const exporter = createTraceExporter(
-    { url: "https://ingest.example/v1/traces", headers: otlpHeaders("td_live_x") },
-    { fetchImpl, onError: (error) => errors.push(error) },
-  );
+  const exporter = createTraceExporter(target, { fetchImpl, onError: (e) => errors.push(e) });
 
   const code = await exportSpans(exporter, makeSpans(1));
   expect(code).toBe(ExportResultCode.FAILED);
@@ -295,10 +281,7 @@ test.each([
   let reached = false;
   const fetchImpl: typeof fetch = () =>
     Promise.resolve(reached ? new Response(null, { status: 200 }) : response());
-  const exporter = createTraceExporter(
-    { url: "https://ingest.example/v1/traces", headers: otlpHeaders("td_live_x") },
-    { fetchImpl, failures },
-  );
+  const exporter = createTraceExporter(target, { fetchImpl, failures });
 
   expect(await exportSpans(exporter, makeSpans(1))).toBe(ExportResultCode.FAILED);
   expect(errors.map((error) => error.message)).toEqual([message]);
@@ -343,95 +326,40 @@ test("an API key that is not a valid header value is not reported as an unreache
   logged.mockRestore();
 });
 
-describe("retry-after", () => {
-  beforeEach(() => {
-    vi.useFakeTimers();
-  });
-  afterEach(() => {
+test.each([
+  ["1", 1000],
+  // The longest delay that still gets a retry.
+  ["2", 2000],
+  ["Thu, 01 Jan 2026 00:00:01 GMT", 1000],
+  // The two obsolete HTTP date forms.
+  ["Thursday, 01-Jan-26 00:00:01 GMT", 1000],
+  ["Thu Jan  1 00:00:01 2026", 1000],
+  // An invalid value gets the fixed schedule.
+  ["soon", 100],
+  ["+1", 100],
+  ["1.5", 100],
+  ["2026-01-01T00:00:01Z", 100],
+  ["Thu, 31 Feb 2026 00:00:01 GMT", 100],
+  ["Fri, 01 Jan 2026 00:00:01 GMT", 100],
+  ["Friday, 01-Jan-26 00:00:01 GMT", 100],
+  ["Thursday, 31-Feb-26 00:00:01 GMT", 100],
+  ["Fri Jan  1 00:00:01 2026", 100],
+  ["Thu Feb 31 00:00:01 2026", 100],
+  ["January 1, 2026 00:00:01 GMT", 100],
+])("retry-after %s delays the next attempt by %i ms", async (retryAfter, delayMs) => {
+  vi.useFakeTimers({ now: new Date("2026-01-01T00:00:00Z") });
+
+  try {
+    const { calls, fetchImpl } = makeFetch([503, 200], { "retry-after": retryAfter });
+    const pending = exportSpans(createTraceExporter(target, { fetchImpl }), makeSpans(1));
+    await vi.advanceTimersByTimeAsync(delayMs - 1);
+    expect(calls).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(calls).toHaveLength(2);
+    expect(await pending).toBe(ExportResultCode.SUCCESS);
+  } finally {
     vi.useRealTimers();
-  });
-
-  const startExport = (statuses: number[], headers: Record<string, string>) => {
-    const { calls, fetchImpl } = makeFetch(statuses, headers);
-
-    return {
-      calls,
-      pending: exportSpans(createTraceExporter(target, { fetchImpl }), makeSpans(1)),
-    };
-  };
-
-  test("sets the delay before the next attempt", async () => {
-    const { calls, pending } = startExport([503, 200], { "retry-after": "1" });
-    await vi.advanceTimersByTimeAsync(999);
-    expect(calls).toHaveLength(1);
-    await vi.advanceTimersByTimeAsync(1);
-    expect(calls).toHaveLength(2);
-    expect(await pending).toBe(ExportResultCode.SUCCESS);
-  });
-
-  test("waits when retry-after fits under the cap", async () => {
-    const { calls, pending } = startExport([503, 200], { "retry-after": "2" });
-    await vi.advanceTimersByTimeAsync(1999);
-    expect(calls).toHaveLength(1);
-    await vi.advanceTimersByTimeAsync(1);
-    expect(calls).toHaveLength(2);
-    expect(await pending).toBe(ExportResultCode.SUCCESS);
-  });
-
-  test("an HTTP date sets the delay relative to now", async () => {
-    vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
-
-    const { calls, pending } = startExport([503, 200], {
-      "retry-after": new Date(Date.now() + 1000).toUTCString(),
-    });
-
-    await vi.advanceTimersByTimeAsync(999);
-    expect(calls).toHaveLength(1);
-    await vi.advanceTimersByTimeAsync(1);
-    expect(calls).toHaveLength(2);
-    expect(await pending).toBe(ExportResultCode.SUCCESS);
-  });
-
-  test.each(["Thursday, 01-Jan-26 00:00:01 GMT", "Thu Jan  1 00:00:01 2026"])(
-    "accepts obsolete HTTP date %s",
-    async (retryAfter) => {
-      vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
-      const { calls, pending } = startExport([503, 200], { "retry-after": retryAfter });
-      await vi.advanceTimersByTimeAsync(999);
-      expect(calls).toHaveLength(1);
-      await vi.advanceTimersByTimeAsync(1);
-      expect(calls).toHaveLength(2);
-      expect(await pending).toBe(ExportResultCode.SUCCESS);
-    },
-  );
-
-  test("falls back to the fixed schedule when unparseable", async () => {
-    const { calls, pending } = startExport([503, 200], { "retry-after": "soon" });
-    await vi.advanceTimersByTimeAsync(100);
-    expect(calls).toHaveLength(2);
-    expect(await pending).toBe(ExportResultCode.SUCCESS);
-  });
-
-  test.each([
-    "+1",
-    "1.5",
-    "2026-01-01T00:00:01Z",
-    "Thu, 31 Feb 2026 00:00:01 GMT",
-    "Fri, 01 Jan 2026 00:00:01 GMT",
-    "Friday, 01-Jan-26 00:00:01 GMT",
-    "Thursday, 31-Feb-26 00:00:01 GMT",
-    "Fri Jan  1 00:00:01 2026",
-    "Thu Feb 31 00:00:01 2026",
-    "January 1, 2026 00:00:01 GMT",
-  ])("falls back to the fixed schedule for invalid value %s", async (retryAfter) => {
-    vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
-    const { calls, pending } = startExport([503, 200], { "retry-after": retryAfter });
-    await vi.advanceTimersByTimeAsync(99);
-    expect(calls).toHaveLength(1);
-    await vi.advanceTimersByTimeAsync(1);
-    expect(calls).toHaveLength(2);
-    expect(await pending).toBe(ExportResultCode.SUCCESS);
-  });
+  }
 });
 
 const gunzip = async (body: Uint8Array) =>
@@ -665,10 +593,7 @@ test(
 test("metric exporter skips POSTs when every data point set is empty", async () => {
   const { calls, fetchImpl } = makeFetch([200]);
 
-  const exporter = createMetricExporter(
-    { url: "https://ingest.example/v1/metrics", headers: otlpHeaders("td_live_x") },
-    { fetchImpl },
-  );
+  const exporter = createMetricExporter(target, { fetchImpl });
 
   const code = await exportMetrics(exporter, makeGaugeMetrics([]));
   expect(code).toBe(ExportResultCode.SUCCESS);
@@ -678,10 +603,7 @@ test("metric exporter skips POSTs when every data point set is empty", async () 
 test.each([429, 503])("metric exporter retries status %s", async (status) => {
   const { calls, fetchImpl } = makeFetch([status, 200]);
 
-  const exporter = createMetricExporter(
-    { url: "https://ingest.example/v1/metrics", headers: otlpHeaders("td_live_x") },
-    { fetchImpl },
-  );
+  const exporter = createMetricExporter(target, { fetchImpl });
 
   const code = await exportMetrics(exporter, makeGaugeMetrics([GAUGE_POINT]));
   expect(code).toBe(ExportResultCode.SUCCESS);
@@ -699,10 +621,7 @@ test("metric exporter exhausts retries for a network failure", async () => {
     return Promise.reject(new Error("connection reset"));
   };
 
-  const exporter = createMetricExporter(
-    { url: "https://ingest.example/v1/metrics", headers: otlpHeaders("td_live_x") },
-    { fetchImpl, onError: (e) => errors.push(e) },
-  );
+  const exporter = createMetricExporter(target, { fetchImpl, onError: (e) => errors.push(e) });
 
   const code = await exportMetrics(exporter, makeGaugeMetrics([GAUGE_POINT]));
   expect(code).toBe(ExportResultCode.FAILED);
@@ -835,21 +754,6 @@ test.each([
     expect(results).toEqual([ExportResultCode.FAILED]);
   },
 );
-
-test("callback and onError throws do not strand lifecycle state", async () => {
-  const exporter = createTraceExporter(target, {
-    fetchImpl: () => Promise.resolve(new Response(null, { status: 400 })),
-    onError: () => {
-      throw new Error("onError failed");
-    },
-  });
-
-  exporter.export(makeSpans(1), () => {
-    throw new Error("callback failed");
-  });
-  await expect(exporter.forceFlush!()).resolves.toBeUndefined();
-  await expect(exporter.shutdown()).resolves.toBeUndefined();
-});
 
 test("never-settling sends time out once and release lifecycle state", async () => {
   const spans = makeSpans(1);

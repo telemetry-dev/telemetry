@@ -52,6 +52,21 @@ function byoSetup(options?: ConstructorParameters<typeof TelemetrySpanProcessor>
   return { exporter, processor, provider, tracer: provider.getTracer("user-app") };
 }
 
+function recordingFetch(status = 200) {
+  const calls: { url: string; method?: string }[] = [];
+
+  const fetchImpl: typeof fetch = (input, init) => {
+    calls.push({
+      url: input instanceof URL ? input.href : input instanceof Request ? input.url : input,
+      method: init?.method,
+    });
+
+    return Promise.resolve(new Response(null, { status }));
+  };
+
+  return { calls, fetchImpl };
+}
+
 test("exports every span from a user-owned provider by default", async () => {
   const { exporter, processor, tracer } = byoSetup();
   tracer.startSpan("a").end();
@@ -116,13 +131,7 @@ test("spanFilter narrows what gets exported", async () => {
 
 test("without an api key or exporter override the processor is a silent no-op", async () => {
   vi.stubEnv("TELEMETRY_DEV_API_KEY", undefined);
-  const urls: string[] = [];
-
-  const fetchImpl: typeof fetch = (input) => {
-    urls.push(input instanceof URL ? input.href : input instanceof Request ? input.url : input);
-
-    return Promise.resolve(new Response(null, { status: 200 }));
-  };
+  const { calls, fetchImpl } = recordingFetch();
 
   for (const apiKey of [undefined, "td_live_x"]) {
     const processor = new TelemetrySpanProcessor({
@@ -136,7 +145,7 @@ test("without an api key or exporter override the processor is a silent no-op", 
     await processor.forceFlush();
     await processor.shutdown();
     // The capture probe, then the export.
-    expect(urls).toEqual(
+    expect(calls.map((call) => call.url)).toEqual(
       apiKey ? ["https://ingest.example/v1/traces", "https://ingest.example/v1/traces"] : [],
     );
   }
@@ -144,18 +153,14 @@ test("without an api key or exporter override the processor is a silent no-op", 
 
 test("an outage that stops traces and metrics reaches onError once", async () => {
   const errors: Error[] = [];
-  const urls: string[] = [];
+  const { calls, fetchImpl } = recordingFetch(400);
 
   const processor = new TelemetrySpanProcessor({
     apiKey: "td_live_x",
     baseUrl: "https://ingest.example",
     exportMode: "immediate",
     onError: (error) => errors.push(error),
-    fetch: (input) => {
-      urls.push(input instanceof URL ? input.href : input instanceof Request ? input.url : input);
-
-      return Promise.resolve(new Response(null, { status: 400 }));
-    },
+    fetch: fetchImpl,
   });
 
   const provider = new BasicTracerProvider({ spanProcessors: [processor] });
@@ -165,8 +170,8 @@ test("an outage that stops traces and metrics reaches onError once", async () =>
   // Shutdown waits for the span export and sends the metrics.
   await provider.shutdown();
 
-  // The capture probe gets the 400 of an ingest that has no probe, so the span goes as recorded.
-  expect(urls.sort()).toEqual([
+  // The metrics, the capture probe, and the span.
+  expect(calls.map((call) => call.url).sort()).toEqual([
     "https://ingest.example/v1/metrics",
     "https://ingest.example/v1/traces",
     "https://ingest.example/v1/traces",
@@ -176,16 +181,7 @@ test("an outage that stops traces and metrics reaches onError once", async () =>
 
 test("createTelemetrySpanExporter is a no-op without a key and real otherwise", async () => {
   vi.stubEnv("TELEMETRY_DEV_API_KEY", undefined);
-  const calls: Array<{ url: string; method?: string }> = [];
-
-  const fetchImpl: typeof fetch = (input, init) => {
-    calls.push({
-      url: input instanceof URL ? input.href : input instanceof Request ? input.url : input,
-      method: init?.method,
-    });
-
-    return Promise.resolve(new Response(null, { status: 200 }));
-  };
+  const { calls, fetchImpl } = recordingFetch();
 
   for (const apiKey of [undefined, "td_live_x"]) {
     const exporter = createTelemetrySpanExporter({
@@ -262,40 +258,27 @@ test("createTelemetrySpanExporter honors a timeout beyond the default", async ()
 });
 
 test("metrics are skipped without an api key even when enabled", async () => {
-  const previous = process.env.TELEMETRY_DEV_API_KEY;
-  delete process.env.TELEMETRY_DEV_API_KEY;
+  vi.stubEnv("TELEMETRY_DEV_API_KEY", undefined);
+  const { calls, fetchImpl } = recordingFetch();
+  const exporter = new InMemorySpanExporter();
+
+  const processor = new TelemetrySpanProcessor({
+    spanExporter: exporter,
+    metrics: true,
+    fetch: fetchImpl,
+  });
+
+  const provider = new BasicTracerProvider({ spanProcessors: [processor] });
 
   try {
-    const calls: string[] = [];
-
-    const fetchImpl: typeof fetch = (input) => {
-      calls.push(input instanceof URL ? input.href : input instanceof Request ? input.url : input);
-
-      return Promise.resolve(new Response(null, { status: 200 }));
-    };
-
-    const exporter = new InMemorySpanExporter();
-
-    const processor = new TelemetrySpanProcessor({
-      spanExporter: exporter,
-      metrics: true,
-      fetch: fetchImpl,
-    });
-
-    const provider = new BasicTracerProvider({ spanProcessors: [processor] });
-
-    try {
-      const span = provider.getTracer("x").startSpan("chat");
-      span.setAttribute("gen_ai.operation.name", "chat");
-      span.end();
-      await provider.forceFlush();
-      expect(exporter.getFinishedSpans().map((finished) => finished.name)).toEqual(["chat"]);
-      expect(calls).toHaveLength(0);
-    } finally {
-      await provider.shutdown();
-    }
+    const span = provider.getTracer("x").startSpan("chat");
+    span.setAttribute("gen_ai.operation.name", "chat");
+    span.end();
+    await provider.forceFlush();
+    expect(exporter.getFinishedSpans().map((finished) => finished.name)).toEqual(["chat"]);
+    expect(calls).toHaveLength(0);
   } finally {
-    if (previous !== undefined) process.env.TELEMETRY_DEV_API_KEY = previous;
+    await provider.shutdown();
   }
 });
 

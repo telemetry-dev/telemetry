@@ -69,7 +69,7 @@ export function resolveEnv(): Record<string, string | undefined> {
   return {};
 }
 
-const MAX_TIMER_DELAY_MS = 2_147_483_647;
+export const MAX_TIMER_DELAY_MS = 2_147_483_647;
 
 /**
  * The timeout a batch processor gives one export call when the exporter applies

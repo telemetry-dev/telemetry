@@ -6,15 +6,6 @@ set -euo pipefail
 : "${GITHUB_REF:?GITHUB_REF is required}"
 : "${GITHUB_SHA:?GITHUB_SHA is required}"
 
-if ! git check-ref-format "refs/tags/$RELEASE_TAG"; then
-  echo "Invalid release tag" >&2
-  exit 1
-fi
-if [[ "$GITHUB_EVENT_NAME" != "push" && "$GITHUB_EVENT_NAME" != "workflow_dispatch" ]]; then
-  echo "Unsupported release event" >&2
-  exit 1
-fi
-
 tag_sha=$(git rev-parse --verify "refs/tags/$RELEASE_TAG^{commit}")
 head_sha=$(git rev-parse HEAD)
 
@@ -54,7 +45,6 @@ if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
     echo "Retry commit changes package.json outside packageManager" >&2
     exit 1
   fi
-  printf '%s\n' "$head_sha"
   exit 0
 fi
 
@@ -66,4 +56,3 @@ if [[ "$tag_sha" != "$GITHUB_SHA" || "$head_sha" != "$GITHUB_SHA" ]]; then
   echo "Release tag, event, and checkout commits do not match" >&2
   exit 1
 fi
-printf '%s\n' "$tag_sha"

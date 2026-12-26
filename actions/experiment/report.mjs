@@ -118,13 +118,9 @@ function matrixLeg(json) {
   try {
     const matrix = JSON.parse(json ?? "null");
 
-    return typeof matrix === "object" &&
-      matrix !== null &&
-      !Array.isArray(matrix) &&
-      Object.keys(matrix).length > 0
-      ? matrix
-      : undefined;
+    return matrix !== null && Object.keys(matrix).length > 0 ? matrix : undefined;
   } catch {
+    // toJSON writes the YAML numbers .inf and .nan as Infinity and NaN, which are not JSON.
     return undefined;
   }
 }

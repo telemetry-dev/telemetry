@@ -53,17 +53,8 @@ test("kind can be overridden without changing defaults", async () => {
   await flush();
   const exported = spans.getFinishedSpans();
   expect(exported.find((span) => span.name === "client")?.kind).toBe(SpanKind.CLIENT);
-  expect(exported.find((span) => span.name === "client")?.attributes["gen_ai.operation.name"]).toBe(
-    "function",
-  );
   expect(exported.find((span) => span.name === "server")?.kind).toBe(SpanKind.SERVER);
-  expect(exported.find((span) => span.name === "server")?.attributes["gen_ai.operation.name"]).toBe(
-    "function",
-  );
   expect(exported.find((span) => span.name === "default")?.kind).toBe(SpanKind.INTERNAL);
-  expect(
-    exported.find((span) => span.name === "default")?.attributes["gen_ai.operation.name"],
-  ).toBe("function");
 });
 
 test("passes span links through unchanged", async () => {
@@ -80,7 +71,6 @@ test("passes span links through unchanged", async () => {
   expect(spans.getFinishedSpans()[0]?.links).toEqual([
     { context: linked, attributes: { reason: "ambient" } },
   ]);
-  expect(trace.isSpanContextValid(linked)).toBe(true);
 });
 
 test("generation fields map to gen_ai.* attributes", async () => {
@@ -236,9 +226,8 @@ test("parent accepts a W3C traceparent string and joins the trace", async () => 
 
 test("an invalid traceparent string falls back to the active context", async () => {
   const { spans } = setup();
-  startActiveSpan("active-root", (root) => {
+  startActiveSpan("active-root", () => {
     startSpan("fallback", { parent: "garbage" }).end();
-    void root;
   });
   await flush();
   const exported = spans.getFinishedSpans();

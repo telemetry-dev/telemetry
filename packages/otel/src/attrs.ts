@@ -43,14 +43,6 @@ export function omitUndefined(attributes: Attributes): Attributes {
 
 // Stringify structured content (messages / tool args) for the gen_ai.* string attributes the
 // ingest parses back into JSON. Returns undefined so omitUndefined drops absent content.
-export type JsonValue =
-  | string
-  | number
-  | boolean
-  | null
-  | JsonValue[]
-  | { [key: string]: JsonValue };
-
 export function jsonAttr<T>(value: T): string | undefined {
   if (value === undefined) return undefined;
 
