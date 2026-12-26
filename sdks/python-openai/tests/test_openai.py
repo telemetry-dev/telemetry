@@ -77,6 +77,27 @@ def attrs(span: ReadableSpan) -> dict[str, object]:
     return dict(span.attributes or {})
 
 
+def identity_mask(value: Any, _context: Any) -> Any:
+    return value
+
+
+@pytest.fixture
+def output_chunks(monkeypatch: pytest.MonkeyPatch) -> list[tuple[telemetry_dev.SpanHandle, float]]:
+    """The span and the time of each record_output_chunk call."""
+    chunks: list[tuple[telemetry_dev.SpanHandle, float]] = []
+    original = telemetry_dev.SpanHandle.record_output_chunk
+
+    def record_output_chunk(
+        handle: telemetry_dev.SpanHandle, timestamp_ms: float | None
+    ) -> telemetry_dev.SpanHandle:
+        assert timestamp_ms is not None
+        chunks.append((handle, timestamp_ms))
+        return original(handle, timestamp_ms)
+
+    monkeypatch.setattr(telemetry_dev.SpanHandle, "record_output_chunk", record_output_chunk)
+    return chunks
+
+
 @pytest.mark.parametrize("async_mode", [False, True])
 async def test_response_mapping_failure_returns_provider_result_and_marks_capture(
     make: Any, async_mode: bool
@@ -231,6 +252,38 @@ def async_client(handler: AsyncHandler) -> AsyncOpenAI:
     )
 
 
+def start_stream(kind: str, client: Any) -> Any:
+    """Returns a stream, or its coroutine if the client is async."""
+    if kind == "chat":
+        return client.chat.completions.create(
+            model="gpt-4o-mini", messages=CHAT_MESSAGES, stream=True
+        )
+    if kind == "responses":
+        return client.responses.create(model="gpt-4o", input="hi", stream=True)
+    return client.audio.transcriptions.create(
+        model="gpt-4o-transcribe", file=("audio.wav", b"audio"), stream=True
+    )
+
+
+async def drain(
+    kind: str, async_mode: bool, handler: SyncHandler, **options: Any
+) -> tuple[Any, list[Any]]:
+    """Reads a stream to its end, and returns it with its items."""
+    if async_mode:
+
+        async def async_handler(request: httpx.Request) -> httpx.Response:
+            return handler(request)
+
+        client = wrap_openai(async_client(async_handler), **options)
+        stream = await start_stream(kind, client)
+        items = [item async for item in stream]
+        await client.close()
+    else:
+        stream = start_stream(kind, wrap_openai(sync_client(handler), **options))
+        items = list(stream)
+    return stream, items
+
+
 def chat_completion(
     *,
     choices: list[dict[str, Any]] | None = None,
@@ -271,37 +324,23 @@ def chat_completion(
     }
 
 
+def chat_chunk(choices: list[dict[str, Any]], **fields: Any) -> dict[str, Any]:
+    return {
+        "id": "chatcmpl_stream",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "gpt-4o-mini-2024-07-18",
+        "choices": choices,
+        **fields,
+    }
+
+
 def chat_stream_events() -> list[dict[str, Any]]:
     return [
-        {
-            "id": "chatcmpl_stream",
-            "object": "chat.completion.chunk",
-            "created": 1,
-            "model": "gpt-4o-mini-2024-07-18",
-            "choices": [{"index": 0, "delta": {"role": "assistant", "content": "Hello"}}],
-        },
-        {
-            "id": "chatcmpl_stream",
-            "object": "chat.completion.chunk",
-            "created": 1,
-            "model": "gpt-4o-mini-2024-07-18",
-            "choices": [{"index": 0, "delta": {"content": " world"}}],
-        },
-        {
-            "id": "chatcmpl_stream",
-            "object": "chat.completion.chunk",
-            "created": 1,
-            "model": "gpt-4o-mini-2024-07-18",
-            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-        },
-        {
-            "id": "chatcmpl_stream",
-            "object": "chat.completion.chunk",
-            "created": 1,
-            "model": "gpt-4o-mini-2024-07-18",
-            "choices": [],
-            "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7},
-        },
+        chat_chunk([{"index": 0, "delta": {"role": "assistant", "content": "Hello"}}]),
+        chat_chunk([{"index": 0, "delta": {"content": " world"}}]),
+        chat_chunk([{"index": 0, "delta": {}, "finish_reason": "stop"}]),
+        chat_chunk([], usage={"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}),
     ]
 
 
@@ -313,36 +352,17 @@ def terminal_chat_stream_event() -> dict[str, Any]:
 
 def oversized_chat_stream_events() -> list[dict[str, Any]]:
     return [
-        {
-            "id": "chatcmpl_bounded",
-            "object": "chat.completion.chunk",
-            "created": 1,
-            "model": "gpt-4o-mini",
-            "choices": [{"index": 0, "delta": {"content": "x" * 100}}],
-        }
-        for _ in range(1100)
-    ] + [
-        {
-            "id": "chatcmpl_bounded",
-            "object": "chat.completion.chunk",
-            "created": 1,
-            "model": "gpt-4o-mini",
-            "choices": [
+        *(chat_chunk([{"index": 0, "delta": {"content": "x" * 100}}]) for _ in range(1100)),
+        chat_chunk(
+            [
                 {
                     "index": 0,
                     "delta": {"role": "assistant", "content": "not-retained"},
                     "finish_reason": "stop",
                 }
-            ],
-        },
-        {
-            "id": "chatcmpl_bounded",
-            "object": "chat.completion.chunk",
-            "created": 1,
-            "model": "gpt-4o-mini",
-            "choices": [],
-            "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7},
-        },
+            ]
+        ),
+        chat_chunk([], usage={"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}),
     ]
 
 
@@ -693,25 +713,9 @@ async def test_streaming_transcription_records_terminal_text_and_usage(
         },
     ]
 
-    if async_mode:
+    _, received = await drain("transcription", async_mode, lambda _request: sse_response(events))
 
-        async def handler(_request: httpx.Request) -> httpx.Response:
-            return sse_response(events)
-
-        client = wrap_openai(async_client(handler))
-        stream = await cast(Any, client.audio.transcriptions.create)(
-            model="gpt-4o-transcribe", file=("audio.wav", b"audio"), stream=True
-        )
-        received = [event.type async for event in stream]
-        await client.close()
-    else:
-        client = wrap_openai(sync_client(lambda _request: sse_response(events)))
-        stream = cast(Any, client.audio.transcriptions.create)(
-            model="gpt-4o-transcribe", file=("audio.wav", b"audio"), stream=True
-        )
-        received = [event.type for event in stream]
-
-    assert received == [event["type"] for event in events]
+    assert [event.type for event in received] == [event["type"] for event in events]
     span = only_span(memory)
     assert span.name == "transcription gpt-4o-transcribe"
     a = attrs(span)
@@ -750,27 +754,11 @@ async def test_unpaired_surrogate_streams_preserve_events_and_cleanup(
         {"type": "transcript.text.done", "text": text},
     ]
 
-    if async_mode:
+    stream, received = await drain(
+        "transcription", async_mode, lambda _request: sse_response(events)
+    )
 
-        async def handler(_request: httpx.Request) -> httpx.Response:
-            return sse_response(events)
-
-        client = wrap_openai(async_client(handler))
-        stream = await cast(Any, client.audio.transcriptions.create)(
-            model="gpt-4o-transcribe", file=("audio.wav", b"audio"), stream=True
-        )
-        received = [event async for event in stream]
-        assert stream.response.is_closed
-        await client.close()
-    else:
-        client = wrap_openai(sync_client(lambda _request: sse_response(events)))
-        stream = cast(Any, client.audio.transcriptions.create)(
-            model="gpt-4o-transcribe", file=("audio.wav", b"audio"), stream=True
-        )
-        received = list(stream)
-        assert stream.response.is_closed
-        client.close()
-
+    assert stream.response.is_closed
     assert [event.type for event in received] == [event["type"] for event in events]
     assert received[-1].text == text
     assert attrs(only_span(memory))["gen_ai.output.messages"] == text
@@ -868,15 +856,7 @@ def test_chat_stream_configured_cap_applies_after_the_mask(
 
     memory = make(max_attribute_length=max_attribute_length, mask=mask)
     content = "x" * 5_000 if redact else "東" * 400
-    events: list[dict[str, Any]] = [
-        {
-            "id": "chatcmpl_cap",
-            "object": "chat.completion.chunk",
-            "created": 1,
-            "model": "gpt-4o",
-            "choices": [{"index": 0, "delta": {"content": content}, "finish_reason": "stop"}],
-        }
-    ]
+    events = [chat_chunk([{"index": 0, "delta": {"content": content}, "finish_reason": "stop"}])]
     client = wrap_openai(sync_client(lambda _request: sse_response(events)))
 
     list(
@@ -949,9 +929,6 @@ def test_complete_transcript_above_the_chat_stream_budget_is_kept(
 async def test_complete_streams_are_not_flagged_incomplete(
     make: Any, async_mode: bool, kind: str, masked: bool
 ) -> None:
-    def identity_mask(value: Any, _context: Any) -> Any:
-        return value
-
     memory = make(mask=identity_mask) if masked else make()
     completed = response_payload(response_id="resp_done", text="done")
     if kind == "responses":
@@ -966,31 +943,7 @@ async def test_complete_streams_are_not_flagged_incomplete(
             {"type": "transcript.text.done", "text": "complete transcript"},
         ]
 
-    async def create_async(client: Any) -> Any:
-        if kind == "responses":
-            return await client.responses.create(model="gpt-4.1", input="x", stream=True)
-        return await client.audio.transcriptions.create(
-            model="gpt-4o-transcribe", file=("audio.wav", b"audio"), stream=True
-        )
-
-    def create_sync(client: Any) -> Any:
-        if kind == "responses":
-            return client.responses.create(model="gpt-4.1", input="x", stream=True)
-        return client.audio.transcriptions.create(
-            model="gpt-4o-transcribe", file=("audio.wav", b"audio"), stream=True
-        )
-
-    if async_mode:
-
-        async def handler(_request: httpx.Request) -> httpx.Response:
-            return sse_response(events)
-
-        client = wrap_openai(async_client(handler))
-        delivered = [item async for item in await create_async(client)]
-        await client.close()
-    else:
-        client = wrap_openai(sync_client(lambda _request: sse_response(events)))
-        delivered = list(create_sync(client))
+    _, delivered = await drain(kind, async_mode, lambda _request: sse_response(events))
 
     assert len(delivered) == len(events)
     a = attrs(only_span(memory))
@@ -1007,9 +960,6 @@ async def test_complete_streams_are_not_flagged_incomplete(
 async def test_short_transcription_stream_without_terminal_event_is_incomplete(
     make: Any, async_mode: bool, ending: str, masked: bool
 ) -> None:
-    def identity_mask(value: Any, _context: Any) -> Any:
-        return value
-
     memory = make(mask=identity_mask) if masked else make()
     event = {"type": "transcript.text.delta", "delta": "partial"}
 
@@ -1631,32 +1581,12 @@ def test_chat_streaming_injects_usage_when_opted_in_and_filters_synthetic_chunk(
 
 
 def test_chat_stream_reads_fields_the_sdk_keeps_as_pydantic_extras(
-    memory: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+    memory: SimpleNamespace, output_chunks: list[Any]
 ) -> None:
-    chunk_calls: list[float | None] = []
-    original = telemetry_dev.SpanHandle.record_output_chunk
-
-    def record_output_chunk(
-        handle: telemetry_dev.SpanHandle, timestamp_ms: float | None = None
-    ) -> telemetry_dev.SpanHandle:
-        chunk_calls.append(timestamp_ms)
-        return original(handle, timestamp_ms)
-
-    monkeypatch.setattr(telemetry_dev.SpanHandle, "record_output_chunk", record_output_chunk)
-    base = {
-        "id": "chatcmpl_extra",
-        "object": "chat.completion.chunk",
-        "created": 1,
-        "model": "gpt-4o",
-    }
-    events: list[dict[str, Any]] = [
-        {
-            **base,
-            "choices": [{"index": 0, "delta": {"audio": {"id": "audio_1", "data": "QQ=="}}}],
-        },
-        {
-            **base,
-            "choices": [
+    events = [
+        chat_chunk([{"index": 0, "delta": {"audio": {"id": "audio_1", "data": "QQ=="}}}]),
+        chat_chunk(
+            [
                 {
                     "index": 0,
                     "delta": {
@@ -1671,8 +1601,8 @@ def test_chat_stream_reads_fields_the_sdk_keeps_as_pydantic_extras(
                     },
                     "finish_reason": "tool_calls",
                 }
-            ],
-        },
+            ]
+        ),
     ]
     client = wrap_openai(sync_client(lambda _request: sse_response(events)))
 
@@ -1681,7 +1611,7 @@ def test_chat_stream_reads_fields_the_sdk_keeps_as_pydantic_extras(
     )
 
     assert len(list(stream)) == len(events)
-    assert len(chunk_calls) == 2
+    assert len(output_chunks) == 2
     a = attrs(only_span(memory))
     output = str(a["gen_ai.output.messages"])
     assert "lookup" in output
@@ -1741,19 +1671,8 @@ def test_field_reads_never_run_storage_properties() -> None:
 
 @pytest.mark.parametrize("async_mode", [False, True])
 async def test_chunk_timing_excludes_control_and_empty_deltas(
-    memory: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, async_mode: bool
+    memory: SimpleNamespace, output_chunks: list[Any], async_mode: bool
 ) -> None:
-    calls: list[telemetry_dev.SpanHandle] = []
-    original = telemetry_dev.SpanHandle.record_output_chunk
-
-    def record_output_chunk(
-        handle: telemetry_dev.SpanHandle, timestamp_ms: float | None = None
-    ) -> telemetry_dev.SpanHandle:
-        assert timestamp_ms is not None
-        calls.append(handle)
-        return original(handle, timestamp_ms)
-
-    monkeypatch.setattr(telemetry_dev.SpanHandle, "record_output_chunk", record_output_chunk)
     deltas: list[dict[str, Any]] = [
         {"role": "assistant"},
         {"content": "A"},
@@ -1770,39 +1689,12 @@ async def test_chunk_timing_excludes_control_and_empty_deltas(
         {"content": "B"},
         {},
     ]
-    events: list[dict[str, Any]] = [
-        {
-            "id": "chatcmpl_timing",
-            "object": "chat.completion.chunk",
-            "created": 1,
-            "model": "gpt-4o",
-            "choices": [{"index": 0, "delta": delta}],
-        }
-        for delta in deltas
-    ]
+    events = [chat_chunk([{"index": 0, "delta": delta}]) for delta in deltas]
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        return sse_response(events)
+    _, received = await drain("chat", async_mode, lambda _request: sse_response(events))
 
-    async def async_handler(request: httpx.Request) -> httpx.Response:
-        return sse_response(events)
-
-    if async_mode:
-        async_wrapped = wrap_openai(async_client(async_handler))
-        async_stream = await cast(Any, async_wrapped.chat.completions.create)(
-            model="gpt-4o", messages=CHAT_MESSAGES, stream=True
-        )
-        received = [chunk async for chunk in async_stream]
-        await async_wrapped.close()
-    else:
-        wrapped = wrap_openai(sync_client(handler))
-        stream = cast(Any, wrapped.chat.completions.create)(
-            model="gpt-4o", messages=CHAT_MESSAGES, stream=True
-        )
-        received = list(stream)
-        wrapped.close()
     assert len(received) == len(events)
-    assert len(calls) == 6
+    assert len(output_chunks) == 6
 
 
 @pytest.mark.parametrize(
@@ -1810,18 +1702,8 @@ async def test_chunk_timing_excludes_control_and_empty_deltas(
     [("response.shell_call_command.delta", 2), ("response.shell_call_output_content.delta", 0)],
 )
 def test_responses_chunk_timing_counts_model_generated_shell_commands(
-    memory: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, event_type: str, chunks: int
+    memory: SimpleNamespace, output_chunks: list[Any], event_type: str, chunks: int
 ) -> None:
-    calls: list[telemetry_dev.SpanHandle] = []
-    original = telemetry_dev.SpanHandle.record_output_chunk
-
-    def record_output_chunk(
-        handle: telemetry_dev.SpanHandle, timestamp_ms: float | None = None
-    ) -> telemetry_dev.SpanHandle:
-        calls.append(handle)
-        return original(handle, timestamp_ms)
-
-    monkeypatch.setattr(telemetry_dev.SpanHandle, "record_output_chunk", record_output_chunk)
     delta = {"item_id": "shell_1", "output_index": 0, "sequence_number": 0}
     events: list[dict[str, Any]] = [
         {"type": event_type, "delta": "ls", **delta},
@@ -1838,23 +1720,18 @@ def test_responses_chunk_timing_counts_model_generated_shell_commands(
     received = list(stream.create(model="gpt-5", input="List files", stream=True))
 
     assert len(received) == len(events)
-    assert len(calls) == chunks
+    assert len(output_chunks) == chunks
 
 
 @pytest.mark.parametrize("async_mode", [False, True])
 async def test_chunk_receipt_time_precedes_mapping(
-    memory: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, async_mode: bool
+    memory: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    output_chunks: list[Any],
+    async_mode: bool,
 ) -> None:
     clock = 12.0
-    recorded: list[float] = []
-    original_record = telemetry_dev.SpanHandle.record_output_chunk
     original_record_chunk = vars(telemetry_dev_openai)["_record_chat_chunk"]
-
-    def record_output_chunk(
-        handle: telemetry_dev.SpanHandle, timestamp_ms: float
-    ) -> telemetry_dev.SpanHandle:
-        recorded.append(timestamp_ms)
-        return original_record(handle, timestamp_ms)
 
     def perf_counter() -> float:
         return clock
@@ -1867,38 +1744,14 @@ async def test_chunk_receipt_time_precedes_mapping(
 
     monkeypatch.setattr(time, "perf_counter", perf_counter)
     monkeypatch.setattr(telemetry_dev_openai, "_record_chat_chunk", delayed_record_chunk)
-    monkeypatch.setattr(telemetry_dev.SpanHandle, "record_output_chunk", record_output_chunk)
     events = [
-        {
-            "id": "chatcmpl_receipt",
-            "object": "chat.completion.chunk",
-            "created": 1,
-            "model": "gpt-4o",
-            "choices": [{"index": 0, "delta": {"content": text}}],
-        }
-        for text in ["hello", " world"]
+        chat_chunk([{"index": 0, "delta": {"content": text}}]) for text in ["hello", " world"]
     ]
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        return sse_response(events)
+    _, received = await drain("chat", async_mode, lambda _request: sse_response(events))
 
-    async def async_handler(request: httpx.Request) -> httpx.Response:
-        return sse_response(events)
-
-    if async_mode:
-        async_wrapped = wrap_openai(async_client(async_handler))
-        async_stream = await async_wrapped.chat.completions.create(
-            model="gpt-4o", messages=[], stream=True
-        )
-        received = [chunk async for chunk in async_stream]
-        await async_wrapped.close()
-    else:
-        wrapped = wrap_openai(sync_client(handler))
-        stream = wrapped.chat.completions.create(model="gpt-4o", messages=[], stream=True)
-        received = list(stream)
-        wrapped.close()
     assert len(received) == 2
-    assert recorded == [12_000.0, 47_000.0]
+    assert [timestamp_ms for _, timestamp_ms in output_chunks] == [12_000.0, 47_000.0]
     assert only_span(memory).status.status_code == StatusCode.UNSET
 
 
@@ -1915,22 +1768,11 @@ async def test_chunk_receipt_time_precedes_mapping(
 )
 async def test_responses_output_timing(
     memory: SimpleNamespace,
-    monkeypatch: pytest.MonkeyPatch,
+    output_chunks: list[Any],
     async_mode: bool,
     interrupted: bool,
     event_type: str,
 ) -> None:
-    calls: list[telemetry_dev.SpanHandle] = []
-    original = telemetry_dev.SpanHandle.record_output_chunk
-
-    def record_output_chunk(
-        handle: telemetry_dev.SpanHandle, timestamp_ms: float | None = None
-    ) -> telemetry_dev.SpanHandle:
-        assert timestamp_ms is not None
-        calls.append(handle)
-        return original(handle, timestamp_ms)
-
-    monkeypatch.setattr(telemetry_dev.SpanHandle, "record_output_chunk", record_output_chunk)
     output_events = [
         {"type": f"{event_type}.delta", "delta": "first"},
         {"type": f"{event_type}.delta", "delta": ""},
@@ -1975,8 +1817,8 @@ async def test_responses_output_timing(
     assert len(received) == len(output_events if interrupted else events)
     assert received[0].delta == "first"
     assert received[2].delta == "second"
-    assert len(calls) == 2
-    assert calls[0] is calls[1]
+    assert len(output_chunks) == 2
+    assert output_chunks[0][0] is output_chunks[1][0]
     assert only_span(memory).status.status_code == StatusCode.UNSET
 
 
@@ -2013,23 +1855,7 @@ async def test_chat_streaming_bounds_retained_state_without_dropping_metadata(
         if event["choices"]
     )
 
-    if async_mode:
-
-        async def handler(_request: httpx.Request) -> httpx.Response:
-            return sse_response(source_events)
-
-        client = wrap_openai(async_client(handler))
-        stream = await cast(Any, client.chat.completions.create)(
-            model="gpt-4o-mini", messages=CHAT_MESSAGES, stream=True
-        )
-        delivered = [chunk async for chunk in stream]
-        await client.close()
-    else:
-        client = wrap_openai(sync_client(lambda _request: sse_response(source_events)))
-        stream = cast(Any, client.chat.completions.create)(
-            model="gpt-4o-mini", messages=CHAT_MESSAGES, stream=True
-        )
-        delivered = list(stream)
+    _, delivered = await drain("chat", async_mode, lambda _request: sse_response(source_events))
 
     assert len(delivered) == len(source_events)
     a = attrs(only_span(memory))
@@ -2069,18 +1895,8 @@ def test_with_the_default_bounds_a_stream_is_cut_only_at_the_record_bound(
     pieces = [ONE_MIB_TEXT[: min(ONE_MIB, length - start)] for start in range(0, length, ONE_MIB)]
 
     if kind == "chat":
-        base = {"id": "chatcmpl_long", "object": "chat.completion.chunk", "created": 1}
-        events: list[dict[str, Any]] = [
-            {**base, "model": "gpt-4o-mini", "choices": [{"index": 0, "delta": {"content": piece}}]}
-            for piece in pieces
-        ]
-        events.append(
-            {
-                **base,
-                "model": "gpt-4o-mini",
-                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-            }
-        )
+        events = [chat_chunk([{"index": 0, "delta": {"content": piece}}]) for piece in pieces]
+        events.append(chat_chunk([{"index": 0, "delta": {}, "finish_reason": "stop"}]))
         stream = cast(
             Any,
             wrap_openai(sync_client(lambda _request: sse_response(events))).chat.completions.create,
@@ -2120,13 +1936,7 @@ def test_a_stream_of_small_deltas_holds_about_the_bytes_it_is_charged(make: Any,
     # strings; with batches of 256 they are joined.
     checkpoints = (7_325, 7_975)
     event: dict[str, Any] = (
-        {
-            "id": "chatcmpl_small",
-            "object": "chat.completion.chunk",
-            "created": 1,
-            "model": "gpt-4o-mini",
-            "choices": [{"index": 0, "delta": {"content": "abcd"}}],
-        }
+        chat_chunk([{"index": 0, "delta": {"content": "abcd"}}])
         if kind == "chat"
         else {"type": "transcript.text.delta", "delta": "abcd"}
     )
@@ -2298,16 +2108,7 @@ def stream_room() -> int:
 
 
 def open_stream(kind: str, events: list[dict[str, Any]]) -> Any:
-    client = wrap_openai(sync_client(lambda _request: sse_response(events)))
-    if kind == "chat":
-        return cast(Any, client.chat.completions.create)(
-            model="gpt-4o-mini", messages=CHAT_MESSAGES, stream=True
-        )
-    if kind == "responses":
-        return cast(Any, client.responses.create)(model="gpt-4o", input="hi", stream=True)
-    return cast(Any, client.audio.transcriptions.create)(
-        model="gpt-4o-transcribe", file=("audio.wav", b"audio"), stream=True
-    )
+    return start_stream(kind, wrap_openai(sync_client(lambda _request: sse_response(events))))
 
 
 def kept_then_ending_events(kind: str) -> list[dict[str, Any]]:
@@ -2360,17 +2161,8 @@ async def test_a_stream_returns_its_bytes_when_ending_its_span_raises(
         async def handler(_request: httpx.Request) -> httpx.Response:
             return sse_response(events)
 
-        client: Any = wrap_openai(async_client(handler))
-        if kind == "chat":
-            stream = await client.chat.completions.create(
-                model="gpt-4o-mini", messages=CHAT_MESSAGES, stream=True
-            )
-        elif kind == "responses":
-            stream = await client.responses.create(model="gpt-4o", input="hi", stream=True)
-        else:
-            stream = await client.audio.transcriptions.create(
-                model="gpt-4o-transcribe", file=("audio.wav", b"audio"), stream=True
-            )
+        client = wrap_openai(async_client(handler))
+        stream = await start_stream(kind, client)
         await stream.__anext__()
         room_while_held = stream_room()
         with pytest.raises(RuntimeError, match="span end failed"):
@@ -2520,46 +2312,22 @@ async def test_multi_choice_finish_reasons_survive_a_zero_content_limit(
     make: Any, async_mode: bool, capture_output: bool
 ) -> None:
     memory = make(max_attribute_length=0, capture_input=False, capture_output=capture_output)
-    base = {
-        "id": "chatcmpl_two",
-        "object": "chat.completion.chunk",
-        "created": 1,
-        "model": "gpt-4o",
-    }
-    events: list[dict[str, Any]] = [
-        {
-            **base,
-            "choices": [
+    events = [
+        chat_chunk(
+            [
                 {"index": 0, "delta": {"role": "assistant", "content": "first"}},
                 {"index": 1, "delta": {"role": "assistant", "content": "second"}},
-            ],
-        },
-        {
-            **base,
-            "choices": [
+            ]
+        ),
+        chat_chunk(
+            [
                 {"index": 0, "delta": {}, "finish_reason": "stop"},
                 {"index": 1, "delta": {}, "finish_reason": "length"},
-            ],
-        },
+            ]
+        ),
     ]
 
-    if async_mode:
-
-        async def handler(_request: httpx.Request) -> httpx.Response:
-            return sse_response(events)
-
-        client = wrap_openai(async_client(handler))
-        stream = await cast(Any, client.chat.completions.create)(
-            model="gpt-4o", messages=CHAT_MESSAGES, stream=True
-        )
-        delivered = [item async for item in stream]
-        await client.close()
-    else:
-        client = wrap_openai(sync_client(lambda _request: sse_response(events)))
-        stream = cast(Any, client.chat.completions.create)(
-            model="gpt-4o", messages=CHAT_MESSAGES, stream=True
-        )
-        delivered = list(stream)
+    _, delivered = await drain("chat", async_mode, lambda _request: sse_response(events))
 
     assert len(delivered) == 2
     a = attrs(only_span(memory))
@@ -2572,28 +2340,14 @@ async def test_multi_choice_finish_reasons_survive_a_zero_content_limit(
 async def test_post_finish_content_filter_chunk_keeps_chat_stream_complete(
     make: Any, async_mode: bool, masked: bool
 ) -> None:
-    def identity_mask(value: Any, _context: Any) -> Any:
-        return value
-
     memory = make(mask=identity_mask) if masked else make()
-    base = {"id": "chatcmpl_azure", "object": "chat.completion.chunk", "created": 1}
-    events: list[dict[str, Any]] = [
-        {
-            **base,
-            "model": "gpt-4o",
-            "choices": [
-                {"index": 0, "delta": {"role": "assistant", "content": "Hi"}, "finish_reason": None}
-            ],
-        },
-        {
-            **base,
-            "model": "gpt-4o",
-            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-        },
-        {
-            **base,
-            "model": "",
-            "choices": [
+    events = [
+        chat_chunk(
+            [{"index": 0, "delta": {"role": "assistant", "content": "Hi"}, "finish_reason": None}]
+        ),
+        chat_chunk([{"index": 0, "delta": {}, "finish_reason": "stop"}]),
+        chat_chunk(
+            [
                 {
                     "index": 0,
                     "delta": {},
@@ -2606,26 +2360,11 @@ async def test_post_finish_content_filter_chunk_keeps_chat_stream_complete(
                     "content_filter_results": {"hate": {"filtered": False, "severity": "safe"}},
                 }
             ],
-        },
+            model="",
+        ),
     ]
 
-    if async_mode:
-
-        async def handler(_request: httpx.Request) -> httpx.Response:
-            return sse_response(events)
-
-        client = wrap_openai(async_client(handler))
-        stream = await cast(Any, client.chat.completions.create)(
-            model="gpt-4o", messages=CHAT_MESSAGES, stream=True
-        )
-        delivered = [item async for item in stream]
-        await client.close()
-    else:
-        client = wrap_openai(sync_client(lambda _request: sse_response(events)))
-        stream = cast(Any, client.chat.completions.create)(
-            model="gpt-4o", messages=CHAT_MESSAGES, stream=True
-        )
-        delivered = list(stream)
+    _, delivered = await drain("chat", async_mode, lambda _request: sse_response(events))
 
     assert len(delivered) == len(events)
     a = attrs(only_span(memory))
@@ -2642,20 +2381,9 @@ def test_chat_streaming_omits_bounded_prefix_when_mask_cannot_inspect_complete_o
 
     # Another stream holds one byte, so this stream may keep 128.
     memory = make(mask=mask, max_stream_bytes=129)
-    base = {
-        "id": "chatcmpl_masked_stream",
-        "object": "chat.completion.chunk",
-        "created": 1,
-        "model": "gpt-4o-mini",
-    }
-    events: list[dict[str, Any]] = [
-        {**base, "choices": [{"index": 0, "delta": {"content": "x"}}]} for _ in range(200)
-    ]
+    events = [chat_chunk([{"index": 0, "delta": {"content": "x"}}]) for _ in range(200)]
     events.append(
-        {
-            **base,
-            "choices": [{"index": 0, "delta": {"content": "SECRET"}, "finish_reason": "stop"}],
-        }
+        chat_chunk([{"index": 0, "delta": {"content": "SECRET"}, "finish_reason": "stop"}])
     )
 
     stream = cast(
@@ -2670,17 +2398,8 @@ def test_chat_streaming_omits_bounded_prefix_when_mask_cannot_inspect_complete_o
 
 
 def test_chat_streaming_omits_masked_output_without_terminal_finish_reason(make: Any) -> None:
-    def mask(value: Any, _context: telemetry_dev.MaskContext) -> Any:
-        return value
-
-    memory = make(mask=mask)
-    event = {
-        "id": "chatcmpl_incomplete",
-        "object": "chat.completion.chunk",
-        "created": 1,
-        "model": "gpt-4o-mini",
-        "choices": [{"index": 0, "delta": {"content": "partial"}}],
-    }
+    memory = make(mask=identity_mask)
+    event = chat_chunk([{"index": 0, "delta": {"content": "partial"}}])
 
     stream = cast(
         Any,
@@ -2697,35 +2416,12 @@ def test_chat_streaming_omits_masked_output_without_terminal_finish_reason(make:
 async def test_chat_streaming_bounds_choice_state_and_keeps_every_finish_reason(
     memory: SimpleNamespace, async_mode: bool
 ) -> None:
-    event: dict[str, Any] = {
-        "id": "chatcmpl_many_choices",
-        "object": "chat.completion.chunk",
-        "created": 1,
-        "model": "gpt-4o-mini",
-        # As many choices as one chunk may carry, so only the stream budget bounds them.
-        "choices": [
-            {"index": index, "delta": {}, "finish_reason": "stop"} for index in range(1_000)
-        ],
-    }
+    # As many choices as one chunk may carry, so only the stream budget bounds them.
+    event = chat_chunk(
+        [{"index": index, "delta": {}, "finish_reason": "stop"} for index in range(1_000)]
+    )
 
-    if async_mode:
-
-        async def async_handler(_request: httpx.Request) -> httpx.Response:
-            return sse_response([event])
-
-        client = wrap_openai(async_client(async_handler))
-        stream = await cast(Any, client.chat.completions.create)(
-            model="gpt-4o-mini", messages=CHAT_MESSAGES, stream=True
-        )
-        delivered = [chunk async for chunk in stream]
-        await client.close()
-    else:
-        client = wrap_openai(sync_client(lambda _request: sse_response([event])))
-        stream = cast(Any, client.chat.completions.create)(
-            model="gpt-4o-mini", messages=CHAT_MESSAGES, stream=True
-        )
-        delivered = list(stream)
-        client.close()
+    _, delivered = await drain("chat", async_mode, lambda _request: sse_response([event]))
 
     assert len(delivered) == 1
     a = attrs(only_span(memory))
@@ -3319,16 +3015,9 @@ def test_chat_streaming_retains_exact_content_for_all_fragment_accumulators() ->
 async def test_chat_streaming_reconstructs_legacy_function_calls_and_custom_tools(
     memory: SimpleNamespace, async_mode: bool
 ) -> None:
-    base = {
-        "id": "chatcmpl_legacy",
-        "object": "chat.completion.chunk",
-        "created": 1,
-        "model": "gpt-4o-mini",
-    }
-    events: list[dict[str, Any]] = [
-        {
-            **base,
-            "choices": [
+    events = [
+        chat_chunk(
+            [
                 {
                     "index": 0,
                     "delta": {
@@ -3343,11 +3032,10 @@ async def test_chat_streaming_reconstructs_legacy_function_calls_and_custom_tool
                         ],
                     },
                 }
-            ],
-        },
-        {
-            **base,
-            "choices": [
+            ]
+        ),
+        chat_chunk(
+            [
                 {
                     "index": 0,
                     "delta": {
@@ -3356,27 +3044,11 @@ async def test_chat_streaming_reconstructs_legacy_function_calls_and_custom_tool
                     },
                     "finish_reason": "stop",
                 }
-            ],
-        },
+            ]
+        ),
     ]
 
-    if async_mode:
-
-        async def handler(_request: httpx.Request) -> httpx.Response:
-            return sse_response(events)
-
-        client = wrap_openai(async_client(handler))
-        stream = await cast(Any, client.chat.completions.create)(
-            model="gpt-4o-mini", messages=CHAT_MESSAGES, stream=True
-        )
-        delivered = [chunk async for chunk in stream]
-        await client.close()
-    else:
-        client = wrap_openai(sync_client(lambda _request: sse_response(events)))
-        stream = cast(Any, client.chat.completions.create)(
-            model="gpt-4o-mini", messages=CHAT_MESSAGES, stream=True
-        )
-        delivered = list(stream)
+    _, delivered = await drain("chat", async_mode, lambda _request: sse_response(events))
 
     assert [chunk.choices[0].delta.function_call.arguments for chunk in delivered] == [
         '{"city":',
@@ -3518,26 +3190,9 @@ async def test_chat_stream_instrumentation_failures_do_not_interrupt_iteration(
     )
     events = [terminal_chat_stream_event(), terminal_chat_stream_event()]
 
-    if async_mode:
-
-        async def handler(_request: httpx.Request) -> httpx.Response:
-            return sse_response(events)
-
-        client = wrap_openai(async_client(handler), inject_stream_usage=True)
-        stream = await cast(Any, client.chat.completions.create)(
-            model="gpt-4o-mini", messages=CHAT_MESSAGES, stream=True
-        )
-        delivered = [chunk async for chunk in stream]
-        await client.close()
-    else:
-        client = wrap_openai(
-            sync_client(lambda _request: sse_response(events)), inject_stream_usage=True
-        )
-        stream = cast(Any, client.chat.completions.create)(
-            model="gpt-4o-mini", messages=CHAT_MESSAGES, stream=True
-        )
-        delivered = list(stream)
-        client.close()
+    _, delivered = await drain(
+        "chat", async_mode, lambda _request: sse_response(events), inject_stream_usage=True
+    )
 
     assert len(delivered) == 2
     assert all(chunk.id == "chatcmpl_stream" for chunk in delivered)
@@ -3659,29 +3314,10 @@ async def test_chat_streaming_skips_output_state_when_capture_is_disabled(
     monkeypatch.setattr(implementation, "_own_field", counting_own_field)
     events = chat_stream_events()
 
-    if async_mode:
-
-        async def async_handler(_request: httpx.Request) -> httpx.Response:
-            return sse_response(events)
-
-        client = wrap_openai(async_client(async_handler))
-        stream = await cast(Any, client.chat.completions.create)(
-            model="gpt-4o-mini", messages=CHAT_MESSAGES, stream=True
-        )
-        delivered = [chunk async for chunk in stream]
-        states = stream._states
-        await client.close()
-    else:
-        client = wrap_openai(sync_client(lambda _request: sse_response(events)))
-        stream = cast(Any, client.chat.completions.create)(
-            model="gpt-4o-mini", messages=CHAT_MESSAGES, stream=True
-        )
-        delivered = list(stream)
-        states = stream._states
-        client.close()
+    stream, delivered = await drain("chat", async_mode, lambda _request: sse_response(events))
 
     assert len(delivered) == len(events)
-    assert states == {}
+    assert stream._states == {}
     assert output_reads == []
     a = attrs(only_span(memory))
     assert "gen_ai.output.messages" not in a
@@ -3695,33 +3331,9 @@ async def test_chat_stream_clean_eof_without_finish_reason_is_incomplete_when_ou
     make: Any, async_mode: bool
 ) -> None:
     memory = make(capture_output=False)
-    events = [
-        {
-            "id": "chatcmpl_partial",
-            "object": "chat.completion.chunk",
-            "created": 1,
-            "model": "gpt-4o-mini",
-            "choices": [{"index": 0, "delta": {"content": "partial"}}],
-        }
-    ]
+    event = chat_chunk([{"index": 0, "delta": {"content": "partial"}}])
 
-    if async_mode:
-
-        async def handler(_request: httpx.Request) -> httpx.Response:
-            return sse_response(events)
-
-        client = wrap_openai(async_client(handler))
-        stream = await cast(Any, client.chat.completions.create)(
-            model="gpt-4o-mini", messages=CHAT_MESSAGES, stream=True
-        )
-        delivered = [chunk async for chunk in stream]
-        await client.close()
-    else:
-        client = wrap_openai(sync_client(lambda _request: sse_response(events)))
-        stream = cast(Any, client.chat.completions.create)(
-            model="gpt-4o-mini", messages=CHAT_MESSAGES, stream=True
-        )
-        delivered = list(stream)
+    _, delivered = await drain("chat", async_mode, lambda _request: sse_response([event]))
 
     assert len(delivered) == 1
     a = attrs(only_span(memory))
@@ -3734,19 +3346,10 @@ async def test_chat_stream_clean_eof_without_finish_reason_is_incomplete_when_ou
 async def test_chat_stream_uses_the_client_policy_that_created_its_span(
     make: Any, monkeypatch: pytest.MonkeyPatch, async_mode: bool
 ) -> None:
-    def mask(value: Any, _context: telemetry_dev.MaskContext) -> Any:
-        return value
+    memory = make(capture_output=True, mask=identity_mask, max_attribute_length=256)
+    event = chat_chunk([{"index": 0, "delta": {"content": "x" * 100}, "finish_reason": "stop"}])
 
-    memory = make(capture_output=True, mask=mask, max_attribute_length=256)
-    event = {
-        "id": "chatcmpl_policy",
-        "object": "chat.completion.chunk",
-        "created": 1,
-        "model": "gpt-4o-mini",
-        "choices": [{"index": 0, "delta": {"content": "x" * 100}, "finish_reason": "stop"}],
-    }
-
-    def response() -> httpx.Response:
+    def handler(_request: httpx.Request) -> httpx.Response:
         # The span has started by now; a later global policy must not apply to it.
         monkeypatch.setattr(
             telemetry_dev,
@@ -3757,24 +3360,7 @@ async def test_chat_stream_uses_the_client_policy_that_created_its_span(
         )
         return sse_response([event])
 
-    if async_mode:
-
-        async def handler(_request: httpx.Request) -> httpx.Response:
-            return response()
-
-        client = wrap_openai(async_client(handler))
-        stream = await cast(Any, client.chat.completions.create)(
-            model="gpt-4o-mini", messages=CHAT_MESSAGES, stream=True
-        )
-        _ = [chunk async for chunk in stream]
-        await client.close()
-    else:
-        client = wrap_openai(sync_client(lambda _request: response()))
-        list(
-            cast(Any, client.chat.completions.create)(
-                model="gpt-4o-mini", messages=CHAT_MESSAGES, stream=True
-            )
-        )
+    await drain("chat", async_mode, handler)
 
     a = attrs(only_span(memory))
     assert json.loads(str(a["gen_ai.output.messages"])) == [
@@ -4010,47 +3596,28 @@ async def test_responses_stream_bounds_output_without_dropping_terminal_metadata
     retained = response_payload(response_id="resp_bounded", text="prefix")
     retained["status"] = "in_progress"
     completed = response_payload(response_id="resp_bounded", text="x" * 70_000)
+    events: list[tuple[str, Mapping[str, Any]]] = [
+        (
+            "response.created",
+            {
+                "type": "response.created",
+                "sequence_number": 0,
+                "response": retained,
+            },
+        ),
+        (
+            "response.completed",
+            {
+                "type": "response.completed",
+                "sequence_number": 1,
+                "response": completed,
+            },
+        ),
+    ]
 
-    def response() -> httpx.Response:
-        events: list[tuple[str, Mapping[str, Any]]] = [
-            (
-                "response.created",
-                {
-                    "type": "response.created",
-                    "sequence_number": 0,
-                    "response": retained,
-                },
-            ),
-            (
-                "response.completed",
-                {
-                    "type": "response.completed",
-                    "sequence_number": 1,
-                    "response": completed,
-                },
-            ),
-        ]
-        return named_sse_response(events)
+    _, received = await drain("responses", async_mode, lambda _request: named_sse_response(events))
 
-    if async_mode:
-
-        async def handler(_request: httpx.Request) -> httpx.Response:
-            return response()
-
-        client = wrap_openai(async_client(handler))
-        stream = await cast(Any, client.responses.create)(
-            model="gpt-4o-mini", input="bounded", stream=True
-        )
-        received = [event.type async for event in stream]
-        await client.close()
-    else:
-        client = wrap_openai(sync_client(lambda _request: response()))
-        stream = cast(Any, client.responses.create)(
-            model="gpt-4o-mini", input="bounded", stream=True
-        )
-        received = [event.type for event in stream]
-
-    assert received == ["response.created", "response.completed"]
+    assert [event.type for event in received] == ["response.created", "response.completed"]
     a = attrs(only_span(memory))
     assert a["gen_ai.response.id"] == "resp_bounded"
     assert a["gen_ai.response.model"] == "gpt-4o-2024-08-06"
@@ -4096,22 +3663,7 @@ async def test_responses_stream_does_not_report_empty_created_output_for_truncat
 ) -> None:
     events = empty_created_then_oversized_terminal()
 
-    if async_mode:
-
-        async def handler(_request: httpx.Request) -> httpx.Response:
-            return named_sse_response(events)
-
-        client = wrap_openai(async_client(handler))
-        stream = await cast(Any, client.responses.create)(
-            model="gpt-4o-mini", input="x", stream=True
-        )
-        delivered = [event async for event in stream]
-        await client.close()
-    else:
-        client = wrap_openai(sync_client(lambda _request: named_sse_response(events)))
-        delivered = list(
-            cast(Any, client.responses.create)(model="gpt-4o-mini", input="x", stream=True)
-        )
+    _, delivered = await drain("responses", async_mode, lambda _request: named_sse_response(events))
 
     assert len(delivered) == len(events)
     a = attrs(only_span(memory))
@@ -4134,22 +3686,7 @@ async def test_responses_stream_fitting_terminal_clears_prior_truncation(
         ("response.completed", {"type": "response.completed", "response": completed}),
     ]
 
-    if async_mode:
-
-        async def handler(_request: httpx.Request) -> httpx.Response:
-            return named_sse_response(events)
-
-        client = wrap_openai(async_client(handler))
-        stream = await cast(Any, client.responses.create)(
-            model="gpt-4o-mini", input="x", stream=True
-        )
-        delivered = [event async for event in stream]
-        await client.close()
-    else:
-        client = wrap_openai(sync_client(lambda _request: named_sse_response(events)))
-        delivered = list(
-            cast(Any, client.responses.create)(model="gpt-4o-mini", input="x", stream=True)
-        )
+    _, delivered = await drain("responses", async_mode, lambda _request: named_sse_response(events))
 
     assert len(delivered) == len(events)
     a = attrs(only_span(memory))
@@ -4225,23 +3762,9 @@ async def test_responses_stream_mask_omits_stale_output_after_terminal_truncatio
         ("response.completed", {"type": "response.completed", "response": terminal}),
     ]
 
-    if async_mode:
+    _, delivered = await drain("responses", async_mode, lambda _request: named_sse_response(events))
 
-        async def handler(_request: httpx.Request) -> httpx.Response:
-            return named_sse_response(events)
-
-        client = wrap_openai(async_client(handler))
-        stream = await cast(Any, client.responses.create)(
-            model="gpt-4o-mini", input="x", stream=True
-        )
-        delivered = [event.type async for event in stream]
-        await client.close()
-    else:
-        client = wrap_openai(sync_client(lambda _request: named_sse_response(events)))
-        stream = cast(Any, client.responses.create)(model="gpt-4o-mini", input="x", stream=True)
-        delivered = [event.type for event in stream]
-
-    assert delivered == ["response.in_progress", "response.completed"]
+    assert [event.type for event in delivered] == ["response.in_progress", "response.completed"]
     a = attrs(only_span(memory))
     assert "gen_ai.output.messages" not in a
     assert a["telemetry.dev.capture.truncated"] is True
@@ -4359,23 +3882,9 @@ async def test_responses_stream_retention_follows_the_stream_ceiling_not_the_cap
         ("response.completed", {"type": "response.completed", "response": terminal})
     ]
 
-    if async_mode:
+    _, delivered = await drain("responses", async_mode, lambda _request: named_sse_response(events))
 
-        async def handler(_request: httpx.Request) -> httpx.Response:
-            return named_sse_response(events)
-
-        client = wrap_openai(async_client(handler))
-        stream = await cast(Any, client.responses.create)(
-            model="gpt-4o-mini", input="x", stream=True
-        )
-        delivered = [event.type async for event in stream]
-        await client.close()
-    else:
-        client = wrap_openai(sync_client(lambda _request: named_sse_response(events)))
-        stream = cast(Any, client.responses.create)(model="gpt-4o-mini", input="x", stream=True)
-        delivered = [event.type for event in stream]
-
-    assert delivered == ["response.completed"]
+    assert [event.type for event in delivered] == ["response.completed"]
     a = attrs(only_span(memory))
     if kept:
         assert len(str(a["gen_ai.output.messages"])) == 128
@@ -4391,9 +3900,6 @@ async def test_responses_stream_retention_follows_the_stream_ceiling_not_the_cap
 async def test_responses_stream_omits_masked_partial_output_after_interruption(
     make: Any, async_mode: bool, mode: str
 ) -> None:
-    def identity_mask(value: Any, _context: Any) -> Any:
-        return value
-
     memory = make(mask=identity_mask)
     retained_response = response_payload(response_id="resp_interrupted", text="partial")
     retained_response["status"] = "in_progress"
@@ -5043,74 +4549,46 @@ def test_wrap_openai_shadows_global_instrumentation_and_survives_uninstrument(
 
 
 def test_chat_streaming_reconstructs_split_tool_call_arguments(memory: SimpleNamespace) -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
-        return sse_response(
+    events = [
+        chat_chunk(
             [
                 {
-                    "id": "chatcmpl_stream_tools",
-                    "object": "chat.completion.chunk",
-                    "created": 1,
-                    "model": "gpt-4o-mini-2024-07-18",
-                    "choices": [
-                        {
-                            "index": 0,
-                            "delta": {
-                                "role": "assistant",
-                                "tool_calls": [
-                                    {
-                                        "index": 0,
-                                        "id": "call_weather",
-                                        "type": "function",
-                                        "function": {"name": "get_weather"},
-                                    }
-                                ],
-                            },
-                        }
-                    ],
-                },
-                {
-                    "id": "chatcmpl_stream_tools",
-                    "object": "chat.completion.chunk",
-                    "created": 1,
-                    "model": "gpt-4o-mini-2024-07-18",
-                    "choices": [
-                        {
-                            "index": 0,
-                            "delta": {
-                                "tool_calls": [
-                                    {
-                                        "index": 0,
-                                        "function": {"arguments": '{"location"'},
-                                    }
-                                ]
-                            },
-                        }
-                    ],
-                },
-                {
-                    "id": "chatcmpl_stream_tools",
-                    "object": "chat.completion.chunk",
-                    "created": 1,
-                    "model": "gpt-4o-mini-2024-07-18",
-                    "choices": [
-                        {
-                            "index": 0,
-                            "delta": {
-                                "tool_calls": [
-                                    {
-                                        "index": 0,
-                                        "function": {"arguments": ':"Paris"}'},
-                                    }
-                                ]
-                            },
-                            "finish_reason": "tool_calls",
-                        }
-                    ],
-                },
+                    "index": 0,
+                    "delta": {
+                        "role": "assistant",
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "call_weather",
+                                "type": "function",
+                                "function": {"name": "get_weather"},
+                            }
+                        ],
+                    },
+                }
             ]
-        )
-
-    client = wrap_openai(sync_client(handler))
+        ),
+        chat_chunk(
+            [
+                {
+                    "index": 0,
+                    "delta": {
+                        "tool_calls": [{"index": 0, "function": {"arguments": '{"location"'}}]
+                    },
+                }
+            ]
+        ),
+        chat_chunk(
+            [
+                {
+                    "index": 0,
+                    "delta": {"tool_calls": [{"index": 0, "function": {"arguments": ':"Paris"}'}}]},
+                    "finish_reason": "tool_calls",
+                }
+            ]
+        ),
+    ]
+    client = wrap_openai(sync_client(lambda _request: sse_response(events)))
     list(
         cast(Any, client.chat.completions.create)(
             model="gpt-4o-mini", messages=CHAT_MESSAGES, stream=True
