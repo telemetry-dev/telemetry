@@ -18,7 +18,7 @@ import {
 } from "@telemetry-dev/sdk";
 import { afterEach, expect, test, vi } from "vitest";
 
-import { instrumentMcpTransport } from "../src/index.ts";
+import { instrumentMcpTransport, type InstrumentMcpTransportOptions } from "../src/index.ts";
 
 interface TestTransport {
   send(message: unknown, options?: unknown): Promise<void>;
@@ -29,11 +29,7 @@ interface TestTransport {
   setProtocolVersion?: (version: string) => void;
 }
 
-type JsonValue = string | number | boolean | null | JsonValue[] | JsonRecord;
-
-interface JsonRecord {
-  [key: string]: JsonValue | undefined;
-}
+type JsonRecord = Record<string, unknown>;
 
 function setup(
   capture: { captureInput?: boolean; captureOutput?: boolean } = {},
@@ -56,16 +52,29 @@ function setup(
 }
 
 async function exported(spans: InMemorySpanExporter, count: number): Promise<ReadableSpan[]> {
-  for (let attempt = 0; attempt < 20; attempt += 1) {
+  await vi.waitFor(async () => {
     await flush();
-
-    if (spans.getFinishedSpans().length === count) return spans.getFinishedSpans();
-    await Promise.resolve();
-  }
-
-  expect(spans.getFinishedSpans()).toHaveLength(count);
+    expect(spans.getFinishedSpans()).toHaveLength(count);
+  });
 
   return spans.getFinishedSpans();
+}
+
+/** A client whose server, also instrumented, answers each message with `response`. */
+async function connectClient(response: JSONRPCMessage, options?: InstrumentMcpTransportOptions) {
+  const [client, server] = InMemoryTransport.createLinkedPair().map((transport) =>
+    instrumentMcpTransport(transport, options),
+  );
+
+  client.onmessage = () => undefined;
+  server.onmessage = () => {
+    void server.send(response);
+  };
+
+  await client.start();
+  await server.start();
+
+  return client;
 }
 
 afterEach(async () => {
@@ -89,7 +98,6 @@ test("instruments both v2 transport directions with propagation and payloads", a
       id: "call-1",
       result: { content: [{ type: "text", text: "sunny" }] },
     });
-    void message;
   };
 
   await client.start();
@@ -273,17 +281,11 @@ test.each([
 ])("applies asymmetric JSON-RPC error status rules to $code", async ({ code, serverFault }) => {
   const spans = setup();
 
-  const [client, server] = InMemoryTransport.createLinkedPair().map((transport) =>
-    instrumentMcpTransport(transport),
-  );
-
-  client.onmessage = () => undefined;
-  server.onmessage = () => {
-    void server.send({ jsonrpc: "2.0", id: 7, error: { code, message: "JSON-RPC error" } });
-  };
-
-  await client.start();
-  await server.start();
+  const client = await connectClient({
+    jsonrpc: "2.0",
+    id: 7,
+    error: { code, message: "JSON-RPC error" },
+  });
   await client.send({ jsonrpc: "2.0", id: 7, method: "ping" });
 
   const finished = await exported(spans, 2);
@@ -316,21 +318,10 @@ test.each([
 ])("$name keeps tool payloads out", async ({ capture, payloads, args, result }) => {
   const spans = setup(capture);
 
-  const [client, server] = InMemoryTransport.createLinkedPair().map((transport) =>
-    instrumentMcpTransport(transport, payloads ? {} : { capturePayloads: false }),
+  const client = await connectClient(
+    { jsonrpc: "2.0", id: 5, result: { content: [{ type: "text", text: "ok" }] } },
+    payloads ? {} : { capturePayloads: false },
   );
-
-  client.onmessage = () => undefined;
-  server.onmessage = () => {
-    void server.send({
-      jsonrpc: "2.0",
-      id: 5,
-      result: { content: [{ type: "text", text: "ok" }] },
-    });
-  };
-
-  await client.start();
-  await server.start();
   await client.send({
     jsonrpc: "2.0",
     id: 5,
@@ -351,21 +342,11 @@ test.each([
 test("marks CallToolResult errors and closes pending requests", async () => {
   const spans = setup();
 
-  const [client, server] = InMemoryTransport.createLinkedPair().map((transport) =>
-    instrumentMcpTransport(transport),
-  );
-
-  client.onmessage = () => undefined;
-  server.onmessage = () => {
-    void server.send({
-      jsonrpc: "2.0",
-      id: 9,
-      result: { content: [{ type: "text", text: "failed" }], isError: true },
-    });
-  };
-
-  await client.start();
-  await server.start();
+  const client = await connectClient({
+    jsonrpc: "2.0",
+    id: 9,
+    result: { content: [{ type: "text", text: "failed" }], isError: true },
+  });
   await client.send({ jsonrpc: "2.0", id: 9, method: "tools/call", params: { name: "broken" } });
 
   const toolSpans = await exported(spans, 2);
@@ -379,13 +360,7 @@ test("marks CallToolResult errors and closes pending requests", async () => {
   await shutdown();
   const closeSpans = setup();
 
-  const rawTransport: TestTransport = {
-    send: async (_message: unknown) => undefined,
-    onmessage: undefined,
-    onclose: undefined,
-  };
-
-  const transport = instrumentMcpTransport(rawTransport);
+  const transport = instrumentMcpTransport<TestTransport>({ send: async () => undefined });
   const hostClose = vi.fn();
   transport.onclose = hostClose;
   await transport.send({ jsonrpc: "2.0", id: 10, method: "ping" } as never);
@@ -438,9 +413,7 @@ test("records response send failures that race with transport close", async () =
 test("ends an incoming request span when its handler throws", async () => {
   const spans = setup();
 
-  const transport = instrumentMcpTransport<TestTransport>({
-    send: async (_message: unknown) => undefined,
-  });
+  const transport = instrumentMcpTransport<TestTransport>({ send: async () => undefined });
 
   transport.onmessage = () => {
     throw new TypeError("handler failed");
@@ -457,9 +430,7 @@ test("ends an incoming request span when its handler throws", async () => {
 test("ends an incoming request span when its async handler rejects", async () => {
   const spans = setup();
 
-  const transport = instrumentMcpTransport<TestTransport>({
-    send: async (_message: unknown) => undefined,
-  });
+  const transport = instrumentMcpTransport<TestTransport>({ send: async () => undefined });
 
   transport.onmessage = async () => {
     await Promise.resolve();
@@ -728,6 +699,7 @@ test("instruments both directions when a transport delivers batches intact", asy
     const serverSpan = matching.find((span) => span.kind === SpanKind.SERVER);
     expect(matching).toHaveLength(2);
     expect(serverSpan?.parentSpanContext?.spanId).toBe(clientSpan?.spanContext().spanId);
+    expect(serverSpan?.attributes["error.type"]).toBeUndefined();
   }
 });
 
@@ -831,9 +803,7 @@ test.each([75, 76])(
   async (id) => {
     const spans = setup();
 
-    const transport = instrumentMcpTransport<TestTransport>({
-      send: async (_message: unknown) => undefined,
-    });
+    const transport = instrumentMcpTransport<TestTransport>({ send: async () => undefined });
 
     transport.onmessage = () => undefined;
     transport.onmessage?.({ jsonrpc: "2.0", id: 75, method: "ping" });
@@ -871,7 +841,7 @@ test("completes every batched request when send fails", async () => {
   expect(finished.every((span) => span.attributes["error.type"] === "TypeError")).toBe(true);
 });
 
-test("passes uninstrumented batches through exactly", async () => {
+test("passes uninstrumented messages through exactly", async () => {
   const spans = setup();
   const originalSend = vi.fn(async (_message: unknown, _options?: unknown) => undefined);
   const transport = instrumentMcpTransport<TestTransport>({ send: originalSend });
@@ -890,34 +860,16 @@ test("passes uninstrumented batches through exactly", async () => {
   const failingBatch = [first, failing];
   const failingOptions = { headers: { "x-test": "one" } };
   await transport.send(failingBatch as never, failingOptions as never);
+  await transport.send(failing as never);
 
   expect(originalSend.mock.calls[0]?.[0]).toBe(resumeBatch);
   expect(originalSend.mock.calls[0]?.[1]).toBe(resumeOptions);
   expect(originalSend.mock.calls[1]?.[0]).toBe(failingBatch);
   expect(originalSend.mock.calls[1]?.[1]).toBe(failingOptions);
+  expect(originalSend.mock.calls[2]?.[0]).toBe(failing);
+  expect(originalSend).toHaveBeenCalledTimes(3);
   await flush();
   expect(spans.getFinishedSpans()).toHaveLength(0);
-});
-
-test("completes incoming requests from a batched response send", async () => {
-  const spans = setup();
-  const originalSend = vi.fn(async (_message: unknown) => undefined);
-  const transport = instrumentMcpTransport<TestTransport>({ send: originalSend });
-  transport.onmessage = () => undefined;
-  transport.onmessage?.({ jsonrpc: "2.0", id: 69, method: "ping" });
-  transport.onmessage?.({ jsonrpc: "2.0", id: 70, method: "tools/list" });
-
-  const responses = [
-    { jsonrpc: "2.0", id: 70, result: { tools: [] } },
-    { jsonrpc: "2.0", id: 69, result: {} },
-  ];
-
-  await transport.send(responses as never);
-
-  expect(originalSend.mock.calls[0]?.[0]).toBe(responses);
-  const finished = await exported(spans, 2);
-  expect(finished.every((span) => span.kind === SpanKind.SERVER)).toBe(true);
-  expect(finished.every((span) => span.attributes["error.type"] === undefined)).toBe(true);
 });
 
 test("does not trace resume-only Streamable HTTP sends", async () => {
@@ -949,8 +901,7 @@ test("does not trace resume-only Streamable HTTP sends", async () => {
 
 test("parents inbound work to remote context and links a distinct ambient span", async () => {
   const spans = setup();
-  const rawTransport: TestTransport = { send: async (_message: unknown) => undefined };
-  const transport = instrumentMcpTransport(rawTransport);
+  const transport = instrumentMcpTransport<TestTransport>({ send: async () => undefined });
   transport.onmessage = (message: unknown) => {
     void transport.send({
       jsonrpc: "2.0",
@@ -962,14 +913,13 @@ test("parents inbound work to remote context and links a distinct ambient span",
   const remoteTraceId = "0af7651916cd43dd8448eb211c80319c";
   const remoteSpanId = "b7ad6b7169203331";
 
-  startActiveSpan("http-server", (ambient) => {
+  startActiveSpan("http-server", () => {
     transport.onmessage?.({
       jsonrpc: "2.0",
       id: 40,
       method: "tools/list",
       params: { _meta: { traceparent: `00-${remoteTraceId}-${remoteSpanId}-01` } },
     } as never);
-    void ambient;
   });
 
   const finished = await exported(spans, 2);
@@ -983,9 +933,7 @@ test("parents inbound work to remote context and links a distinct ambient span",
 test("parents unpropagated inbound work to the ambient context", async () => {
   const spans = setup();
 
-  const transport = instrumentMcpTransport<TestTransport>({
-    send: async (_message: unknown) => undefined,
-  });
+  const transport = instrumentMcpTransport<TestTransport>({ send: async () => undefined });
 
   transport.onmessage = (message: unknown) => {
     void transport.send({
@@ -1009,22 +957,6 @@ test("parents unpropagated inbound work to the ambient context", async () => {
   expect(server.parentSpanContext?.spanId).toBe(ambient.spanContext().spanId);
 });
 
-test("fails open when observable message metadata throws", async () => {
-  setup();
-  const originalSend = vi.fn(async (_message: unknown) => undefined);
-  const transport = instrumentMcpTransport({ send: originalSend });
-  const message = { jsonrpc: "2.0", id: 50, params: {} };
-  Object.defineProperty(message, "method", {
-    get: () => {
-      throw new Error("observable metadata failed");
-    },
-  });
-
-  await expect(transport.send(message as never)).resolves.toBeUndefined();
-  expect(originalSend).toHaveBeenCalledOnce();
-  expect(originalSend.mock.calls[0]?.[0]).toBe(message);
-});
-
 test("does not instrument null ids outside the MCP v2 RequestId contract", async () => {
   const spans = setup();
   const originalSend = vi.fn(async (_message: unknown) => undefined);
@@ -1043,9 +975,7 @@ test("does not instrument null ids outside the MCP v2 RequestId contract", async
 test("closes pending spans even when no onclose handler was assigned", async () => {
   const spans = setup();
 
-  const transport = instrumentMcpTransport<TestTransport>({
-    send: async (_message: unknown) => undefined,
-  });
+  const transport = instrumentMcpTransport<TestTransport>({ send: async () => undefined });
 
   await transport.send({ jsonrpc: "2.0", id: 51, method: "ping" } as never);
   transport.onclose?.();

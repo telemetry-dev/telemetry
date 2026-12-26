@@ -71,18 +71,11 @@ interface ParsedMessage {
   meta?: JsonRecord;
 }
 
-interface RequestSpanAttributes extends Record<string, string> {
-  "gen_ai.operation.name": string;
-  "mcp.method.name": string;
-}
+type RequestMessage = ParsedMessage & { method: string; id: JsonRpcId };
 
 interface ClientInfo {
   name?: string;
   version?: string;
-}
-
-interface InjectedRequest extends JsonRecord {
-  params: JsonRecord;
 }
 
 const INSTRUMENTED = new WeakSet<object>();
@@ -110,26 +103,21 @@ function parseMessage(value: unknown): ParsedMessage | undefined {
   return {
     message,
     method: requestMethod(message),
-    id: requestId(message),
+    id: requestId(message.id),
     params,
     meta: asRecord(params?._meta),
   };
 }
 
-function requestId(message: JsonRecord): JsonRpcId | undefined {
-  if (!("id" in message)) return undefined;
-  const id = message.id;
-
-  return typeof id === "string" || typeof id === "number" ? id : undefined;
+function requestId(value: JsonValue | undefined): JsonRpcId | undefined {
+  return typeof value === "string" || typeof value === "number" ? value : undefined;
 }
 
 function requestMethod(message: JsonRecord): string | undefined {
   return typeof message.method === "string" ? message.method : undefined;
 }
 
-function isRequest(
-  message: ParsedMessage | undefined,
-): message is ParsedMessage & { method: string; id: JsonRpcId } {
+function isRequest(message: ParsedMessage | undefined): message is RequestMessage {
   return (
     message?.method !== undefined &&
     message.id !== undefined &&
@@ -162,37 +150,16 @@ function metaProtocolVersion(meta: JsonRecord | undefined): string | undefined {
   return typeof version === "string" ? version : undefined;
 }
 
+/** `body` is the params of a request or the result of a response. */
 function protocolVersion(
   transport: InstrumentableTransport,
-  message: ParsedMessage,
-): string | undefined {
-  const modern = metaProtocolVersion(message.meta);
-
-  if (modern !== undefined) return modern;
-
-  if (message.method === "initialize" && typeof message.params?.protocolVersion === "string") {
-    PROTOCOL_VERSIONS.set(transport, message.params.protocolVersion);
-
-    return message.params.protocolVersion;
-  }
-
-  return PROTOCOL_VERSIONS.get(transport) ?? transport.protocolVersion;
-}
-
-function responseProtocolVersion(
-  transport: InstrumentableTransport,
   method: string,
-  message: ParsedMessage,
+  body: JsonRecord | undefined,
 ): string | undefined {
-  const modern = metaProtocolVersion(message.meta);
+  if (method === "initialize" && typeof body?.protocolVersion === "string") {
+    PROTOCOL_VERSIONS.set(transport, body.protocolVersion);
 
-  if (modern !== undefined) return modern;
-  const result = asRecord(message.message.result);
-
-  if (method === "initialize" && typeof result?.protocolVersion === "string") {
-    PROTOCOL_VERSIONS.set(transport, result.protocolVersion);
-
-    return result.protocolVersion;
+    return body.protocolVersion;
   }
 
   return PROTOCOL_VERSIONS.get(transport) ?? transport.protocolVersion;
@@ -235,21 +202,19 @@ function clientInfo(
 
 function requestAttributes(
   transport: InstrumentableTransport,
-  message: ParsedMessage,
-): RequestSpanAttributes {
-  const method = message.method!;
+  message: RequestMessage,
+): Record<string, string> {
+  const { method } = message;
 
-  const attributes: RequestSpanAttributes = {
+  const attributes: Record<string, string> = {
     "gen_ai.operation.name": method === "tools/call" ? "execute_tool" : "mcp",
     "mcp.method.name": method,
+    "jsonrpc.request.id": String(message.id),
   };
 
-  if (message.id !== undefined) {
-    attributes["jsonrpc.request.id"] = String(message.id);
-  }
-
   if (typeof transport.sessionId === "string") attributes["mcp.session.id"] = transport.sessionId;
-  const version = protocolVersion(transport, message);
+  const version =
+    metaProtocolVersion(message.meta) ?? protocolVersion(transport, method, message.params);
 
   if (version !== undefined) attributes["mcp.protocol.version"] = version;
   const client = clientInfo(transport, message);
@@ -271,14 +236,12 @@ function requestAttributes(
 
 function startRequest(
   transport: InstrumentableTransport,
-  message: ParsedMessage,
+  message: RequestMessage,
   receiver: boolean,
   capturePayloads: boolean,
   propagateBaggage: boolean,
-): PendingRequest | undefined {
-  const method = message.method;
-
-  if (method === undefined) return undefined;
+): PendingRequest {
+  const { method } = message;
   const target = targetFor(method, message.params);
   const ambient = activeContext();
 
@@ -325,7 +288,7 @@ function updateObservableAttributes(
   const attributes: Record<string, string> = {};
 
   if (typeof transport.sessionId === "string") attributes["mcp.session.id"] = transport.sessionId;
-  const version = responseProtocolVersion(transport, pending.method, message);
+  const version = protocolVersion(transport, pending.method, asRecord(message.message.result));
 
   if (version !== undefined) attributes["mcp.protocol.version"] = version;
   pending.handle.update({ attributes });
@@ -402,10 +365,7 @@ function completeAs(
 function cancellationId(message: ParsedMessage): JsonRpcId | undefined {
   if (message.method !== "notifications/cancelled") return undefined;
 
-  if (message.params === undefined || !("requestId" in message.params)) return undefined;
-  const id = message.params.requestId;
-
-  return typeof id === "string" || typeof id === "number" ? id : undefined;
+  return requestId(message.params?.requestId);
 }
 
 function prepareInjectedRequest(message: ParsedMessage) {
@@ -484,15 +444,6 @@ export function instrumentMcpTransport<T extends McpTransport>(
       }
 
       const transformed = [...values];
-
-      const prepared: Array<{
-        index: number;
-        key: JsonRpcId;
-        parsed: ParsedMessage;
-        message: InjectedRequest;
-        meta: JsonRecord;
-      }> = [];
-
       const cancelledKeys = new Set<JsonRpcId>();
 
       for (const [index, message] of messages.entries()) {
@@ -510,25 +461,12 @@ export function instrumentMcpTransport<T extends McpTransport>(
         }
 
         const injected = prepareInjectedRequest(message);
-        prepared.push({ index, key, parsed: message, ...injected });
-      }
-
-      for (const request of prepared) {
-        const pending = startRequest(
-          target,
-          request.parsed,
-          false,
-          capturePayloads,
-          propagateBaggage,
-        );
-
-        if (pending !== undefined) {
-          started.push({ index: request.index, key: request.key, pending });
-          injectW3cContext(pending.handle.context, request.meta, {
-            includeBaggage: propagateBaggage,
-          });
-          transformed[request.index] = request.message;
-        }
+        const pending = startRequest(target, message, false, capturePayloads, propagateBaggage);
+        started.push({ index, key, pending });
+        injectW3cContext(pending.handle.context, injected.meta, {
+          includeBaggage: propagateBaggage,
+        });
+        transformed[index] = injected.message;
       }
 
       if (started.length > 0) sent = Array.isArray(value) ? transformed : transformed[0];
@@ -573,14 +511,6 @@ export function instrumentMcpTransport<T extends McpTransport>(
 
       if (request !== undefined) {
         const { key, pending } = request;
-
-        if (outgoing.has(key)) {
-          completePending(outgoing, key, pending, () =>
-            setFailure(pending, "duplicate_request_id"),
-          );
-          continue;
-        }
-
         outgoing.set(key, pending);
 
         if (signal !== undefined) {
@@ -626,11 +556,9 @@ export function instrumentMcpTransport<T extends McpTransport>(
         throw error;
       }
 
-      try {
-        for (const { key, pending, message } of responses) {
-          completePending(incoming, key, pending, () => finishResponse(target, pending, message));
-        }
-      } catch {}
+      for (const { key, pending, message } of responses) {
+        completePending(incoming, key, pending, () => finishResponse(target, pending, message));
+      }
     } finally {
       for (const { pending } of responses) sendingResponses.delete(pending);
     }
@@ -725,10 +653,8 @@ export function instrumentMcpTransport<T extends McpTransport>(
                         propagateBaggage,
                       );
 
-                      if (pending !== undefined) {
-                        incoming.set(key, pending);
-                        received.push({ key, pending });
-                      }
+                      incoming.set(key, pending);
+                      received.push({ key, pending });
                     } else if (message.method === undefined && message.id !== undefined) {
                       const key = message.id;
                       const pending = outgoing.get(key);
