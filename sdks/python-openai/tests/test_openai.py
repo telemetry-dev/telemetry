@@ -2733,14 +2733,13 @@ async def test_chat_streaming_bounds_choice_state_and_keeps_every_finish_reason(
     finish_reasons = cast(Sequence[str], a["gen_ai.response.finish_reasons"])
     # The list costs 16 bytes and each {"role": "assistant"} 61 of the stream's bytes.
     assert len(output) == (STREAM_LIMIT - 16) // 61
-    # Finish reasons have their own budget, which fits 1,000 of them.
+    # Finish reasons do not count toward that bound: a stream keeps 1,000 of them.
     assert finish_reasons == ("stop",) * 1_000
     assert len(str(a["gen_ai.output.messages"]).encode()) <= STREAM_LIMIT
     assert a["telemetry.dev.capture.truncated"] is True
 
 
-# A finish reason is cut to 128 characters, and the finish reasons of a stream share a budget that
-# fits 1,000 records of the longest such reason: a control character escapes to 6 bytes.
+# A finish reason is cut to 128 characters, not bytes: JSON escapes a control character to 6 bytes.
 LONGEST_FINISH_REASON = "\x00" * 128
 
 
@@ -2758,8 +2757,8 @@ def finish_reason_choices(indexes: range, reason: str) -> list[dict[str, Any]]:
     return [{"index": index, "delta": {}, "finish_reason": reason} for index in indexes]
 
 
-# These fill the finish-reason budget exactly.
-FULL_FINISH_REASON_BUDGET = finish_reason_chunk(
+# As many finish reasons as a stream keeps.
+MOST_FINISH_REASONS = finish_reason_chunk(
     finish_reason_choices(range(1_000), LONGEST_FINISH_REASON)
 )
 
@@ -2774,25 +2773,15 @@ FULL_FINISH_REASON_BUDGET = finish_reason_chunk(
         ),
         pytest.param(
             [
-                FULL_FINISH_REASON_BUDGET,
+                MOST_FINISH_REASONS,
                 finish_reason_chunk(finish_reason_choices(range(1), "\x01" * 128)),
             ],
             ("\x01" * 128,) + (LONGEST_FINISH_REASON,) * 999,
-            id="replacement-reclaims-bytes",
-        ),
-        pytest.param(
-            [
-                FULL_FINISH_REASON_BUDGET,
-                finish_reason_chunk(finish_reason_choices(range(1_000, 1_001), "stop")),
-                finish_reason_chunk(finish_reason_choices(range(1), "stop")),
-                finish_reason_chunk(finish_reason_choices(range(1_000, 1_001), "stop")),
-            ],
-            ("stop",) + (LONGEST_FINISH_REASON,) * 999 + ("stop",),
-            id="fitting-reason-clears-rejected-reason",
+            id="full-stream-replaces-a-reason",
         ),
     ],
 )
-def test_chat_streaming_keeps_finish_reasons_within_their_budget(
+def test_chat_streaming_keeps_finish_reasons_within_their_limit(
     make: Any, events: list[dict[str, Any]], expected: tuple[str, ...]
 ) -> None:
     memory = make(capture_output=False)
@@ -2810,22 +2799,35 @@ def test_chat_streaming_keeps_finish_reasons_within_their_budget(
     assert "telemetry.dev.capture.truncated" not in a
 
 
-def test_chat_streaming_bounds_finish_reasons_independently_of_output_capture(make: Any) -> None:
+@pytest.mark.parametrize("async_mode", [False, True])
+async def test_chat_streaming_bounds_finish_reasons_independently_of_output_capture(
+    make: Any, async_mode: bool
+) -> None:
     memory = make(capture_output=False)
-    # Each reason is cut to the longest one before it is counted, so 1,000 fit and one more does
-    # not.
     uncut = LONGEST_FINISH_REASON + "\x00"
     events = [
         finish_reason_chunk(finish_reason_choices(range(1_000), uncut)),
         finish_reason_chunk(finish_reason_choices(range(1_000, 1_001), uncut)),
     ]
-    client = wrap_openai(sync_client(lambda _request: sse_response(events)))
 
-    list(
-        cast(Any, client.chat.completions.create)(
+    if async_mode:
+
+        async def handler(_request: httpx.Request) -> httpx.Response:
+            return sse_response(events)
+
+        client = wrap_openai(async_client(handler))
+        stream = await cast(Any, client.chat.completions.create)(
             model="gpt-4o-mini", messages=CHAT_MESSAGES, stream=True
         )
-    )
+        async for _chunk in stream:
+            pass
+    else:
+        client = wrap_openai(sync_client(lambda _request: sse_response(events)))
+        list(
+            cast(Any, client.chat.completions.create)(
+                model="gpt-4o-mini", messages=CHAT_MESSAGES, stream=True
+            )
+        )
 
     a = attrs(only_span(memory))
     assert a["gen_ai.response.finish_reasons"] == (LONGEST_FINISH_REASON,) * 1_000
@@ -2839,20 +2841,14 @@ def test_chat_streaming_incrementally_accounts_for_many_tiny_deltas(
     implementation = cast(Any, telemetry_dev_openai)
     states: dict[int, Any] = {}
     finish_reason_states: dict[int, str] = {}
-    finish_reason_reservations: dict[int, tuple[int, int]] = {}
-    rejected_finish_reasons: set[int] = set()
     output_budget = implementation._chat_capture_budget(reserve_output_list=True)
-    finish_reason_budget = implementation._chat_capture_budget()
 
     for _ in range(60_000):
         implementation._record_chat_chunk(
             {"choices": [{"index": 0, "delta": {"content": "x"}}]},
             states,
             finish_reason_states,
-            finish_reason_reservations,
-            rejected_finish_reasons,
             output_budget,
-            finish_reason_budget,
             True,
         )
 
@@ -2872,19 +2868,13 @@ def test_chat_streaming_replaces_default_role_within_exact_budget(
     implementation = cast(Any, telemetry_dev_openai)
     states: dict[int, Any] = {}
     finish_reason_states: dict[int, str] = {}
-    finish_reason_reservations: dict[int, tuple[int, int]] = {}
-    rejected_finish_reasons: set[int] = set()
     output_budget = implementation._chat_capture_budget(reserve_output_list=True)
-    finish_reason_budget = implementation._chat_capture_budget()
 
     implementation._record_chat_chunk(
         {"choices": [{"index": 0, "delta": {}}]},
         states,
         finish_reason_states,
-        finish_reason_reservations,
-        rejected_finish_reasons,
         output_budget,
-        finish_reason_budget,
         True,
     )
     retained_content = "x" * 49_036
@@ -2899,10 +2889,7 @@ def test_chat_streaming_replaces_default_role_within_exact_budget(
         },
         states,
         finish_reason_states,
-        finish_reason_reservations,
-        rejected_finish_reasons,
         output_budget,
-        finish_reason_budget,
         True,
     )
 
@@ -2916,20 +2903,14 @@ def test_chat_streaming_recovers_after_rejecting_role_replacement() -> None:
     implementation = cast(Any, telemetry_dev_openai)
     states: dict[int, Any] = {}
     finish_reason_states: dict[int, str] = {}
-    finish_reason_reservations: dict[int, tuple[int, int]] = {}
-    rejected_finish_reasons: set[int] = set()
     output_budget = small_chat_budget(160, reserve_output_list=True)
-    finish_reason_budget = small_chat_budget(160)
 
     for role in ("x" * 256, "developer"):
         implementation._record_chat_chunk(
             {"choices": [{"index": 0, "delta": {"role": role}}]},
             states,
             finish_reason_states,
-            finish_reason_reservations,
-            rejected_finish_reasons,
             output_budget,
-            finish_reason_budget,
             True,
         )
 
@@ -2959,10 +2940,7 @@ def test_chat_streaming_replaces_retained_scalar_after_additive_truncation() -> 
     implementation = cast(Any, telemetry_dev_openai)
     states: dict[int, Any] = {}
     finish_reason_states: dict[int, str] = {}
-    finish_reason_reservations: dict[int, tuple[int, int]] = {}
-    rejected_finish_reasons: set[int] = set()
     output_budget = small_chat_budget(240, reserve_output_list=True)
-    finish_reason_budget = small_chat_budget(240)
 
     for event in (
         {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "old"}]}}]},
@@ -2981,10 +2959,7 @@ def test_chat_streaming_replaces_retained_scalar_after_additive_truncation() -> 
             event,
             states,
             finish_reason_states,
-            finish_reason_reservations,
-            rejected_finish_reasons,
             output_budget,
-            finish_reason_budget,
             True,
         )
 
@@ -3077,19 +3052,13 @@ def test_chat_streaming_replaces_tool_call_null_content_at_exact_budget() -> Non
     implementation = cast(Any, telemetry_dev_openai)
     states: dict[int, Any] = {}
     finish_reason_states: dict[int, str] = {}
-    finish_reason_reservations: dict[int, tuple[int, int]] = {}
-    rejected_finish_reasons: set[int] = set()
     output_budget = small_chat_budget(256, reserve_output_list=True)
-    finish_reason_budget = implementation._chat_capture_budget()
 
     implementation._record_chat_chunk(
         {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "call"}]}}]},
         states,
         finish_reason_states,
-        finish_reason_reservations,
-        rejected_finish_reasons,
         output_budget,
-        finish_reason_budget,
         True,
     )
     retained_content = "x" * 44
@@ -3097,10 +3066,7 @@ def test_chat_streaming_replaces_tool_call_null_content_at_exact_budget() -> Non
         {"choices": [{"index": 0, "delta": {"content": retained_content}}]},
         states,
         finish_reason_states,
-        finish_reason_reservations,
-        rejected_finish_reasons,
         output_budget,
-        finish_reason_budget,
         True,
     )
 
@@ -3159,16 +3125,12 @@ def test_chat_streaming_marks_failed_null_content_replacement_incomplete() -> No
     implementation = cast(Any, telemetry_dev_openai)
     states: dict[int, Any] = {}
     output_budget = small_chat_budget(512, reserve_output_list=True)
-    finish_reason_budget = small_chat_budget(512)
 
     implementation._record_chat_chunk(
         {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "call"}]}}]},
         states,
         {},
-        {},
-        set(),
         output_budget,
-        finish_reason_budget,
         True,
     )
     assert implementation._chat_message(states[0])["content"] is None
@@ -3177,10 +3139,7 @@ def test_chat_streaming_marks_failed_null_content_replacement_incomplete() -> No
         {"choices": [{"index": 0, "delta": {"content": content}}]},
         states,
         {},
-        {},
-        set(),
         output_budget,
-        finish_reason_budget,
         True,
     )
 
@@ -3226,15 +3185,11 @@ def test_chat_streaming_caps_per_chunk_choice_and_tool_call_inspection() -> None
         ]
     )
     output_budget = implementation._chat_capture_budget(reserve_output_list=True)
-    finish_reason_budget = implementation._chat_capture_budget()
     choice_update = implementation._record_chat_chunk(
         {"choices": choices},
         {},
         {},
-        {},
-        set(),
         output_budget,
-        finish_reason_budget,
         True,
     )
 
@@ -3256,15 +3211,11 @@ def test_chat_streaming_caps_per_chunk_choice_and_tool_call_inspection() -> None
         ]
     )
     output_budget = implementation._chat_capture_budget(reserve_output_list=True)
-    finish_reason_budget = implementation._chat_capture_budget()
     tool_update = implementation._record_chat_chunk(
         {"choices": [{"index": 0, "delta": {"tool_calls": tool_calls}}]},
         {},
         {},
-        {},
-        set(),
         output_budget,
-        finish_reason_budget,
         True,
     )
 
@@ -3279,7 +3230,6 @@ def test_chat_streaming_retains_exact_content_for_all_fragment_accumulators() ->
     implementation = cast(Any, telemetry_dev_openai)
     states: dict[int, Any] = {}
     output_budget = implementation._chat_capture_budget(reserve_output_list=True)
-    finish_reason_budget = implementation._chat_capture_budget()
 
     for _ in range(200):
         implementation._record_chat_chunk(
@@ -3298,10 +3248,7 @@ def test_chat_streaming_retains_exact_content_for_all_fragment_accumulators() ->
             },
             states,
             {},
-            {},
-            set(),
             output_budget,
-            finish_reason_budget,
             True,
         )
 
@@ -3400,72 +3347,6 @@ async def test_chat_streaming_reconstructs_legacy_function_calls_and_custom_tool
     ]
 
 
-def test_chat_streaming_bounds_rejected_finish_reason_indexes() -> None:
-    implementation = cast(Any, telemetry_dev_openai)
-    states: dict[int, Any] = {}
-    finish_reason_states: dict[int, str] = {}
-    finish_reason_reservations: dict[int, tuple[int, int]] = {}
-    rejected_finish_reasons: set[int] = set()
-    output_budget = implementation._chat_capture_budget()
-    # No finish reason fits, so each one is rejected.
-    finish_reason_budget = telemetry_dev.CaptureBudget(0)
-
-    for indexes in (range(1_000), range(1_000, 1_100)):
-        implementation._record_chat_chunk(
-            {
-                "choices": [
-                    {"index": index, "delta": {}, "finish_reason": "stop"} for index in indexes
-                ]
-            },
-            states,
-            finish_reason_states,
-            finish_reason_reservations,
-            rejected_finish_reasons,
-            output_budget,
-            finish_reason_budget,
-            False,
-        )
-
-    assert len(rejected_finish_reasons) == 1_000
-    assert finish_reason_budget.truncated is True
-
-
-def test_chat_streaming_finish_reason_budget_counts_json_escapes() -> None:
-    implementation = cast(Any, telemetry_dev_openai)
-    reservations: dict[int, tuple[int, int]] = {}
-    budget = implementation._chat_capture_budget()
-    reason = '"\\\n'
-
-    assert implementation._replace_finish_reason(0, reason, budget, reservations) is True
-    assert reservations[0] == (98 + len(json.dumps(reason).encode()) - 2, 5)
-
-
-def test_chat_streaming_rejected_replacement_invalidates_retained_finish_reason() -> None:
-    implementation = cast(Any, telemetry_dev_openai)
-    states: dict[int, Any] = {}
-    finish_reason_states: dict[int, str] = {}
-    reservations: dict[int, tuple[int, int]] = {}
-    rejected: set[int] = set()
-    output_budget = implementation._chat_capture_budget()
-    finish_reason_budget = small_chat_budget(130)
-
-    for index, reason in ((0, "x" * 20), (0, "x" * 200), (1, "stop")):
-        implementation._record_chat_chunk(
-            {"choices": [{"index": index, "delta": {}, "finish_reason": reason}]},
-            states,
-            finish_reason_states,
-            reservations,
-            rejected,
-            output_budget,
-            finish_reason_budget,
-            False,
-        )
-
-    assert finish_reason_states == {1: "stop"}
-    assert set(reservations) == {1}
-    assert rejected == {0}
-
-
 def test_chat_streaming_mapping_attribute_error_is_reported_and_marks_capture() -> None:
     implementation = cast(Any, telemetry_dev_openai)
     errors: list[BaseException] = []
@@ -3476,16 +3357,12 @@ def test_chat_streaming_mapping_attribute_error_is_reported_and_marks_capture() 
 
     states: dict[int, Any] = {}
     output_budget = implementation._chat_capture_budget(reserve_output_list=True)
-    finish_reason_budget = implementation._chat_capture_budget()
 
     update = implementation._record_chat_chunk(
         ThrowingMapping(),
         states,
         {},
-        {},
-        set(),
         output_budget,
-        finish_reason_budget,
         True,
         errors.append,
     )
@@ -3612,10 +3489,7 @@ def test_chat_streaming_ignores_inherited_tool_call_fields_and_getters() -> None
     nested = SimpleNamespace(index=3, function=InheritedFunction())
     states: dict[int, Any] = {}
     finish_reason_states: dict[int, str] = {}
-    finish_reason_reservations: dict[int, tuple[int, int]] = {}
-    rejected_finish_reasons: set[int] = set()
     output_budget = implementation._chat_capture_budget(reserve_output_list=True)
-    finish_reason_budget = implementation._chat_capture_budget()
 
     implementation._record_chat_chunk(
         {
@@ -3628,10 +3502,7 @@ def test_chat_streaming_ignores_inherited_tool_call_fields_and_getters() -> None
         },
         states,
         finish_reason_states,
-        finish_reason_reservations,
-        rejected_finish_reasons,
         output_budget,
-        finish_reason_budget,
         True,
     )
 
@@ -5301,7 +5172,7 @@ def test_bounded_responses_capture_repeats_shared_acyclic_values(
 def test_bounded_responses_capture_charges_strings_at_their_escaped_size(value: object) -> None:
     # Control characters cost six bytes each once escaped, one as raw UTF-8.
     _captured, truncated = vars(telemetry_dev_openai)["_bounded_responses_capture"](
-        value, capture_enabled=True, max_bytes=200
+        value, capture_enabled=True, budget=telemetry_dev.CaptureBudget(200)
     )
 
     assert truncated is True

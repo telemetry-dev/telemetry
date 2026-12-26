@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import os
 import re
 import threading
@@ -29,6 +30,10 @@ __version__ = "0.2.10"
 ProviderResolver = Callable[[object | None], str]
 RequestMapper = Callable[[Mapping[str, Any]], tuple[str, dict[str, Any]]]
 ResponseMapper = Callable[[Any], dict[str, Any]]
+WrapperFactory = Callable[
+    [Callable[..., Any], str, RequestMapper, ResponseMapper, ProviderResolver, bool],
+    Callable[..., Any],
+]
 
 _WRAPPED_ATTR = "_telemetry_dev_openai_wrapped"
 _ORIGINAL_ATTR = "_telemetry_dev_openai_original"
@@ -55,7 +60,8 @@ _T = TypeVar("_T")
 _OMIT = object()
 # More choices, tool calls, or finish reasons than this are not kept.
 _CHAT_STREAM_CAPTURE_MAX_ITEMS = 1000
-# Each streamed finish reason is cut to this many characters, as in the other integrations.
+# Each streamed finish reason is cut to this many characters, as in the other integrations. Finish
+# reasons stay outside the stream budget so a terminal one is still exported.
 _FINISH_REASON_MAX_LENGTH = 128
 _TEXT_CHUNK_CHARS = 4096
 _SURROGATES = re.compile("[\ud800-\udfff]")
@@ -80,20 +86,6 @@ def _field_bytes(name: str) -> int:
     return 2 * _BASE_ITEM_BYTES + telemetry_dev.CaptureBudget.json_string_bytes(name)
 
 
-def _structure_cost(shape: object) -> tuple[int, int]:
-    """Measure a retained shape with the core budget instead of copying its cost."""
-    probe = telemetry_dev.CaptureBudget()
-    probe.accept(shape)
-    return probe.bytes_used, probe.items_used
-
-
-_FINISH_REASON_BYTES, _FINISH_REASON_ITEMS = _structure_cost({"finish_reason": "", "index": 0})
-# Finish reasons stay outside the stream budget so a terminal one is still exported. Their own
-# budget fits _CHAT_STREAM_CAPTURE_MAX_ITEMS of the largest records a cut reason can take.
-_FINISH_REASON_BUDGET_BYTES = _CHAT_STREAM_CAPTURE_MAX_ITEMS * (
-    _FINISH_REASON_BYTES
-    + telemetry_dev.CaptureBudget.json_string_bytes("\x00" * _FINISH_REASON_MAX_LENGTH)
-)
 _TOOL_CALLS_FIELD_BYTES = _field_bytes("tool_calls")
 _CONTENT_FIELD_BYTES = _field_bytes("content")
 _FUNCTION_CALL_FIELD_BYTES = _field_bytes("function_call")
@@ -172,10 +164,8 @@ def _sequence_items(value: Any) -> Sequence[Any]:
 def _bounded_responses_capture(
     value: Any,
     capture: Literal["input", "output"] = "output",
-    parent_type: str | None = None,
     *,
     capture_enabled: bool | None = None,
-    max_bytes: int | None = None,
     budget: telemetry_dev.CaptureBudget | None = None,
     report_error: Callable[[BaseException], None] | None = None,
 ) -> tuple[Any | None, bool]:
@@ -187,11 +177,7 @@ def _bounded_responses_capture(
     if not capture_enabled:
         return None, False
     if budget is None:
-        budget = (
-            telemetry_dev.CaptureBudget(max_bytes=max_bytes)
-            if max_bytes is not None
-            else telemetry_dev.CaptureBudget()
-        )
+        budget = telemetry_dev.CaptureBudget()
     ancestors: set[int] = set()
 
     def reserve(byte_count: int) -> None:
@@ -290,7 +276,7 @@ def _bounded_responses_capture(
             ancestors.remove(item_id)
 
     try:
-        return convert(value, parent_type, 0), False
+        return convert(value, None, 0), False
     except _CaptureLimit:
         return None, True
     except Exception as exc:
@@ -377,21 +363,8 @@ def _ending_stream(end: Callable[..., None], release: Callable[[], None]) -> Cal
     return end_stream
 
 
-def _character_bytes(character: str) -> int:
-    code = ord(character)
-    if code <= 0x7F:
-        return 1
-    if code <= 0x7FF:
-        return 2
-    if 0xD800 <= code <= 0xDFFF:
-        return 6
-    if code <= 0xFFFF:
-        return 3
-    return 4
-
-
 def _text_bytes(value: str) -> int:
-    """The bytes _character_bytes charges for ``value``: its UTF-8 width, and 6 per surrogate."""
+    """The UTF-8 width of ``value``, with 6 bytes per surrogate."""
     return len(value.encode("utf-8", "surrogatepass")) + 3 * len(_SURROGATES.findall(value))
 
 
@@ -415,7 +388,7 @@ def _capture_text(value: str, budget: telemetry_dev.CaptureBudget) -> str:
             continue
         retained_characters = start
         for character in chunk:
-            character_bytes = _character_bytes(character)
+            character_bytes = _text_bytes(character)
             if byte_count + character_bytes > remaining:
                 break
             byte_count += character_bytes
@@ -497,26 +470,26 @@ def _chat_request(params: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
     )
 
 
-def _chat_usage(raw: Any) -> dict[str, int | float] | None:
-    prompt_details = _field(raw, "prompt_tokens_details")
-    completion_details = _field(raw, "completion_tokens_details")
-    cached_details = _field(prompt_details, "cached_tokens_details")
+def _token_usage(raw: Any, input_name: str, output_name: str) -> dict[str, int | float] | None:
+    input_details = _field(raw, f"{input_name}_details")
+    output_details = _field(raw, f"{output_name}_details")
+    cached_details = _field(input_details, "cached_tokens_details")
     return _usage(
         {
-            "input_tokens": _number(_field(raw, "prompt_tokens")),
-            "output_tokens": _number(_field(raw, "completion_tokens")),
+            "input_tokens": _number(_field(raw, input_name)),
+            "output_tokens": _number(_field(raw, output_name)),
             "total_tokens": _number(_field(raw, "total_tokens")),
-            "cache_read_input_tokens": _number(_field(prompt_details, "cached_tokens")),
-            "reasoning_output_tokens": _number(_field(completion_details, "reasoning_tokens")),
-            "text_input_tokens": _number(_field(prompt_details, "text_tokens")),
-            "audio_input_tokens": _number(_field(prompt_details, "audio_tokens")),
-            "image_input_tokens": _number(_field(prompt_details, "image_tokens")),
+            "cache_read_input_tokens": _number(_field(input_details, "cached_tokens")),
+            "reasoning_output_tokens": _number(_field(output_details, "reasoning_tokens")),
+            "text_input_tokens": _number(_field(input_details, "text_tokens")),
+            "audio_input_tokens": _number(_field(input_details, "audio_tokens")),
+            "image_input_tokens": _number(_field(input_details, "image_tokens")),
             "text_cache_read_input_tokens": _number(_field(cached_details, "text_tokens")),
             "audio_cache_read_input_tokens": _number(_field(cached_details, "audio_tokens")),
             "image_cache_read_input_tokens": _number(_field(cached_details, "image_tokens")),
-            "text_output_tokens": _number(_field(completion_details, "text_tokens")),
-            "audio_output_tokens": _number(_field(completion_details, "audio_tokens")),
-            "image_output_tokens": _number(_field(completion_details, "image_tokens")),
+            "text_output_tokens": _number(_field(output_details, "text_tokens")),
+            "audio_output_tokens": _number(_field(output_details, "audio_tokens")),
+            "image_output_tokens": _number(_field(output_details, "image_tokens")),
         }
     )
 
@@ -539,7 +512,7 @@ def _chat_response(response: Any) -> dict[str, Any]:
         "response_id": _string(_field(response, "id")),
         "finish_reason": finish_reasons[0] if finish_reasons else None,
         "output": output,
-        "usage": _chat_usage(_field(response, "usage")),
+        "usage": _token_usage(_field(response, "usage"), "prompt_tokens", "completion_tokens"),
         # The core SDK maps finish_reason to a single-element array; multi-choice
         # responses need one entry per choice, via the raw-attribute escape hatch.
         "attributes": (
@@ -577,30 +550,6 @@ def _responses_request(params: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
             "max_tokens": _number(params.get("max_output_tokens")),
             "attributes": attributes or None,
         },
-    )
-
-
-def _responses_usage(raw: Any) -> dict[str, int | float] | None:
-    input_details = _field(raw, "input_tokens_details")
-    output_details = _field(raw, "output_tokens_details")
-    cached_details = _field(input_details, "cached_tokens_details")
-    return _usage(
-        {
-            "input_tokens": _number(_field(raw, "input_tokens")),
-            "output_tokens": _number(_field(raw, "output_tokens")),
-            "total_tokens": _number(_field(raw, "total_tokens")),
-            "cache_read_input_tokens": _number(_field(input_details, "cached_tokens")),
-            "reasoning_output_tokens": _number(_field(output_details, "reasoning_tokens")),
-            "text_input_tokens": _number(_field(input_details, "text_tokens")),
-            "audio_input_tokens": _number(_field(input_details, "audio_tokens")),
-            "image_input_tokens": _number(_field(input_details, "image_tokens")),
-            "text_cache_read_input_tokens": _number(_field(cached_details, "text_tokens")),
-            "audio_cache_read_input_tokens": _number(_field(cached_details, "audio_tokens")),
-            "image_cache_read_input_tokens": _number(_field(cached_details, "image_tokens")),
-            "text_output_tokens": _number(_field(output_details, "text_tokens")),
-            "audio_output_tokens": _number(_field(output_details, "audio_tokens")),
-            "image_output_tokens": _number(_field(output_details, "image_tokens")),
-        }
     )
 
 
@@ -709,12 +658,12 @@ def _batch_response(response: Any) -> dict[str, Any]:
     return {"attributes": attrs or None}
 
 
-def _batch_params(args: tuple[Any, ...], kwargs: Mapping[str, Any]) -> dict[str, Any]:
+def _id_params(args: tuple[Any, ...], kwargs: Mapping[str, Any], name: str) -> dict[str, Any]:
     params = dict(kwargs)
-    if "batch_id" not in params:
+    if name not in params:
         offset = 1 if args and hasattr(args[0], "_client") else 0
         if len(args) > offset:
-            params["batch_id"] = args[offset]
+            params[name] = args[offset]
     return params
 
 
@@ -726,7 +675,7 @@ def _responses_response(
     fields: dict[str, Any] = {
         "response_model": _string(_field(response, "model")),
         "response_id": _string(_field(response, "id")),
-        "usage": _responses_usage(_field(response, "usage")),
+        "usage": _token_usage(_field(response, "usage"), "input_tokens", "output_tokens"),
         "finish_reason": "stop"
         if status == "completed"
         else _string(_field(incomplete_details, "reason")) or status,
@@ -931,27 +880,16 @@ class _ChatChoice:
         return self.refusal_fragments.getvalue()
 
 
+@dataclasses.dataclass
 class _ChatToolCallDelta:
-    def __init__(
-        self,
-        *,
-        index: int | None,
-        tool_id: str | None,
-        tool_type: str | None,
-        function_name: str | None,
-        function_arguments: str | None,
-        custom_name: str | None,
-        custom_input: str | None,
-        read_failed: bool,
-    ) -> None:
-        self.index = index
-        self.tool_id = tool_id
-        self.tool_type = tool_type
-        self.function_name = function_name
-        self.function_arguments = function_arguments
-        self.custom_name = custom_name
-        self.custom_input = custom_input
-        self.read_failed = read_failed
+    index: int | None
+    tool_id: str | None
+    tool_type: str | None
+    function_name: str | None
+    function_arguments: str | None
+    custom_name: str | None
+    custom_input: str | None
+    read_failed: bool
 
 
 def _chat_capture_budget(*, reserve_output_list: bool = False) -> telemetry_dev.CaptureBudget:
@@ -959,38 +897,6 @@ def _chat_capture_budget(*, reserve_output_list: bool = False) -> telemetry_dev.
     if reserve_output_list:
         budget.accept([])
     return budget
-
-
-def _replace_finish_reason(
-    index: int,
-    value: str,
-    budget: telemetry_dev.CaptureBudget,
-    reservations: dict[int, tuple[int, int]],
-) -> bool:
-    held_bytes, held_items = reservations.get(index, (0, 0))
-    base_bytes = budget.bytes_used - held_bytes
-    base_items = budget.items_used - held_items
-    available_bytes = budget.max_bytes - base_bytes - _FINISH_REASON_BYTES
-    if available_bytes < 0 or base_items + _FINISH_REASON_ITEMS > budget.max_items:
-        budget.bytes_used = base_bytes
-        budget.items_used = base_items
-        reservations.pop(index, None)
-        return False
-    value_bytes = telemetry_dev.CaptureBudget.json_string_bytes(value, available_bytes)
-    if value_bytes > available_bytes:
-        budget.bytes_used = base_bytes
-        budget.items_used = base_items
-        reservations.pop(index, None)
-        return False
-    reservation = (_FINISH_REASON_BYTES + value_bytes, _FINISH_REASON_ITEMS)
-    if not _reserve_bytes(budget, base_bytes + reservation[0]):
-        budget.bytes_used = base_bytes
-        budget.items_used = base_items
-        reservations.pop(index, None)
-        return False
-    budget.items_used = base_items + reservation[1]
-    reservations[index] = reservation
-    return True
 
 
 def _reserve_chat_budget(
@@ -1029,10 +935,6 @@ def _capture_chat_string(
         structure_bytes = _field_bytes(field_name)
         structure_items = 2
     available_bytes = budget.max_bytes - budget.bytes_used - structure_bytes
-    if available_bytes < 0:
-        if not recoverable:
-            budget.truncated = True
-        return False
     value_bytes = telemetry_dev.CaptureBudget.json_string_bytes(value, available_bytes)
     if value_bytes > available_bytes:
         if not recoverable:
@@ -1054,8 +956,6 @@ def _replace_chat_scalar(
         held_bytes += telemetry_dev.CaptureBudget.json_string_bytes(current, budget.max_bytes)
     base_bytes = budget.bytes_used - held_bytes
     available_bytes = budget.max_bytes - base_bytes - _BASE_ITEM_BYTES
-    if available_bytes < 0:
-        return False
     value_bytes = telemetry_dev.CaptureBudget.json_string_bytes(value, available_bytes)
     if value_bytes > available_bytes:
         return False
@@ -1067,6 +967,34 @@ def _release_chat_field(field_name: str, value: str, budget: telemetry_dev.Captu
         value, budget.max_bytes
     )
     budget.items_used -= 2
+
+
+def _capture_chat_scalar(
+    target: dict[str, Any],
+    key: str,
+    value: str,
+    unresolved: set[str],
+    unresolved_key: str,
+    budget: telemetry_dev.CaptureBudget,
+) -> bool:
+    """Keep ``value`` in ``target``. If it does not fit, drop the field and mark it unresolved.
+    Return whether ``target`` changed."""
+    current = _string(target.get(key))
+    captured = (
+        _capture_chat_string(value, budget, key, recoverable=True)
+        if current is None
+        else _replace_chat_scalar(current, value, budget)
+    )
+    if captured:
+        target[key] = value
+        unresolved.discard(unresolved_key)
+        return True
+    unresolved.add(unresolved_key)
+    if current is None:
+        return False
+    _release_chat_field(key, current, budget)
+    del target[key]
+    return True
 
 
 def _read_tool_call_delta(
@@ -1106,7 +1034,6 @@ def _capture_tool_call_payload(
     raw_payload = current.get(payload_key)
     had_payload = isinstance(raw_payload, Mapping)
     payload = dict(cast(Mapping[str, Any], raw_payload)) if had_payload else {}
-    unresolved_name = f"{payload_key}.name"
     changed = False
     if not had_payload:
         if not _reserve_chat_budget(budget, _field_bytes(payload_key), 2):
@@ -1114,22 +1041,10 @@ def _capture_tool_call_payload(
         current[payload_key] = payload
         changed = True
     if name is not None:
-        current_name = _string(payload.get("name"))
-        captured = (
-            _capture_chat_string(name, budget, "name", recoverable=True)
-            if current_name is None
-            else _replace_chat_scalar(current_name, name, budget)
+        changed = (
+            _capture_chat_scalar(payload, "name", name, unresolved, f"{payload_key}.name", budget)
+            or changed
         )
-        if captured:
-            payload["name"] = name
-            unresolved.discard(unresolved_name)
-            changed = True
-        else:
-            if current_name is not None:
-                _release_chat_field("name", current_name, budget)
-                payload.pop("name", None)
-                changed = True
-            unresolved.add(unresolved_name)
     if not budget.truncated and value is not None:
         fragments = payload.get(value_key)
         had_value = isinstance(fragments, _DeltaBuffer)
@@ -1190,40 +1105,9 @@ def _capture_tool_call_delta(
         if not _reserve_chat_budget(budget, structure_bytes, structure_items):
             return
 
-    if tool_id is not None:
-        current_id = _string(current.get("id"))
-        captured = (
-            _capture_chat_string(tool_id, budget, "id", recoverable=True)
-            if current_id is None
-            else _replace_chat_scalar(current_id, tool_id, budget)
-        )
-        if captured:
-            current["id"] = tool_id
-            unresolved.discard("id")
-            changed = True
-        else:
-            if current_id is not None:
-                _release_chat_field("id", current_id, budget)
-                current.pop("id", None)
-                changed = True
-            unresolved.add("id")
-    if tool_type is not None:
-        current_type = _string(current.get("type"))
-        captured = (
-            _capture_chat_string(tool_type, budget, "type", recoverable=True)
-            if current_type is None
-            else _replace_chat_scalar(current_type, tool_type, budget)
-        )
-        if captured:
-            current["type"] = tool_type
-            unresolved.discard("type")
-            changed = True
-        else:
-            if current_type is not None:
-                _release_chat_field("type", current_type, budget)
-                current.pop("type", None)
-                changed = True
-            unresolved.add("type")
+    for key, value in (("id", tool_id), ("type", tool_type)):
+        if value is not None:
+            changed = _capture_chat_scalar(current, key, value, unresolved, key, budget) or changed
     changed = (
         _capture_tool_call_payload(
             current,
@@ -1270,20 +1154,9 @@ def _capture_function_call_delta(
             return
         state.function_call = current
     if name is not None:
-        current_name = _string(current.get("name"))
-        captured = (
-            _capture_chat_string(name, budget, "name", recoverable=True)
-            if current_name is None
-            else _replace_chat_scalar(current_name, name, budget)
+        _capture_chat_scalar(
+            current, "name", name, state.unresolved_function_scalars, "name", budget
         )
-        if captured:
-            current["name"] = name
-            state.unresolved_function_scalars.discard("name")
-        else:
-            if current_name is not None:
-                _release_chat_field("name", current_name, budget)
-                current.pop("name", None)
-            state.unresolved_function_scalars.add("name")
     if not budget.truncated and arguments is not None:
         fragments = current.get("arguments")
         had_arguments = isinstance(fragments, _DeltaBuffer)
@@ -1303,15 +1176,13 @@ def _record_chat_chunk(
     chunk: Any,
     states: dict[int, _ChatChoice],
     finish_reason_states: dict[int, str],
-    finish_reason_reservations: dict[int, tuple[int, int]],
-    rejected_finish_reasons: set[int],
     output_budget: telemetry_dev.CaptureBudget,
-    finish_reason_budget: telemetry_dev.CaptureBudget,
     capture_output: bool,
     report_error: Callable[[BaseException], None] | None = None,
     unterminated_choices: set[int] | None = None,
 ) -> dict[str, Any]:
     chunk_has_output = False
+    finish_reasons_truncated = False
     field_read_failed = [False]
     choices = _own_field(chunk, "choices", output_budget, field_read_failed, report_error)
     choice_items = _sequence_items(choices)
@@ -1351,47 +1222,27 @@ def _record_chat_chunk(
             bool(content) or bool(refusal) or bool(audio_data) or bool(legacy_arguments)
         )
         finish_reason = _string(
-            _own_field(
-                choice,
-                "finish_reason",
-                finish_reason_budget,
-                field_read_failed,
-                report_error,
-            )
+            _own_field(choice, "finish_reason", None, field_read_failed, report_error)
         )
         if finish_reason is not None:
             finish_reason = finish_reason[:_FINISH_REASON_MAX_LENGTH]
             if unterminated_choices is not None:
                 unterminated_choices.discard(choice_index)
-            if _replace_finish_reason(
-                choice_index,
-                finish_reason,
-                finish_reason_budget,
-                finish_reason_reservations,
+            if (
+                choice_index in finish_reason_states
+                or len(finish_reason_states) < _CHAT_STREAM_CAPTURE_MAX_ITEMS
             ):
                 finish_reason_states[choice_index] = finish_reason
-                rejected_finish_reasons.discard(choice_index)
             else:
-                finish_reason_states.pop(choice_index, None)
-                if (
-                    choice_index in rejected_finish_reasons
-                    or len(rejected_finish_reasons) < _CHAT_STREAM_CAPTURE_MAX_ITEMS
-                ):
-                    rejected_finish_reasons.add(choice_index)
-                else:
-                    finish_reason_budget.truncated = True
-        elif (
-            unterminated_choices is not None
-            and choice_index not in finish_reason_states
-            and choice_index not in rejected_finish_reasons
-        ):
+                finish_reasons_truncated = True
+        elif unterminated_choices is not None and choice_index not in finish_reason_states:
             if (
                 choice_index in unterminated_choices
                 or len(unterminated_choices) < _CHAT_STREAM_CAPTURE_MAX_ITEMS
             ):
                 unterminated_choices.add(choice_index)
             else:
-                finish_reason_budget.truncated = True
+                finish_reasons_truncated = True
         had_state = choice_index in states
         retained_state = states.get(choice_index) if capture_output else None
         if retained_state is not None and finish_reason is not None:
@@ -1496,19 +1347,23 @@ def _record_chat_chunk(
         chunk_has_output = True
         if capture_output:
             output_budget.truncated = True
-        finish_reason_budget.truncated = True
+        finish_reasons_truncated = True
 
     response_id = _string(_own_field(chunk, "id", None, field_read_failed, report_error))
     response_model = _string(_own_field(chunk, "model", None, field_read_failed, report_error))
-    usage = _chat_usage(_own_field(chunk, "usage", None, field_read_failed, report_error))
+    usage = _token_usage(
+        _own_field(chunk, "usage", None, field_read_failed, report_error),
+        "prompt_tokens",
+        "completion_tokens",
+    )
     if field_read_failed[0]:
         output_budget.truncated = True
-        finish_reason_budget.truncated = True
     return {
         "response_id": response_id,
         "response_model": response_model,
         "usage": usage,
         "has_output": chunk_has_output,
+        "finish_reasons_truncated": finish_reasons_truncated,
     }
 
 
@@ -1695,10 +1550,6 @@ def _hook_response_close(inner: Any, finish: Callable[[], None]) -> None:
         response.aclose = _aclose_hook
 
 
-def _chat_span_capture_policy(handle: telemetry_dev.SpanHandle) -> tuple[bool, bool]:
-    return handle.capture_output, handle.capture_masked
-
-
 def _chat_span_reporter(
     handle: telemetry_dev.SpanHandle,
 ) -> Callable[[BaseException], None]:
@@ -1725,8 +1576,7 @@ def _end_mapped_response(
 ) -> None:
     try:
         if mapper is _text_media_response:
-            capture_output, _ = _chat_span_capture_policy(handle)
-            fields = _text_media_response(response, capture_output=capture_output)
+            fields = _text_media_response(response, capture_output=handle.capture_output)
         else:
             fields = mapper(response)
     except Exception as exc:
@@ -1748,15 +1598,12 @@ class _InstrumentedStream:
         self._handle = handle
         self._injected_usage = injected_usage
         self._started_at = started_at
-        (
-            self._capture_output,
-            self._mask_output_when_incomplete,
-        ) = _chat_span_capture_policy(handle)
+        self._capture_output = handle.capture_output
+        self._mask_output_when_incomplete = handle.capture_masked
         self._report_error = _chat_span_reporter(handle)
         self._states: dict[int, _ChatChoice] = {}
         self._finish_reason_states: dict[int, str] = {}
-        self._finish_reason_reservations: dict[int, tuple[int, int]] = {}
-        self._rejected_finish_reasons: set[int] = set()
+        self._finish_reasons_truncated = False
         self._unterminated_choices: set[int] = set()
         self._usage: dict[str, int | float] | None = None
         self._saw_first = False
@@ -1766,7 +1613,6 @@ class _InstrumentedStream:
         self._budget = _chat_capture_budget(reserve_output_list=self._capture_output)
         # Bound to the budget, not self, so the callback adds no reference cycle.
         self._end = _ending_stream(_end_once(handle), partial(_release_budget, self._budget))
-        self._finish_reason_budget = telemetry_dev.CaptureBudget(_FINISH_REASON_BUDGET_BYTES)
         _hook_response_close(inner, self._on_response_close)
 
     def _iterate(self) -> Iterator[Any]:
@@ -1835,10 +1681,7 @@ class _InstrumentedStream:
             and not (
                 self._mask_output_when_incomplete and (self._budget.truncated or output_incomplete)
             ),
-            self._budget.truncated
-            or output_incomplete
-            or self._finish_reason_budget.truncated
-            or bool(self._rejected_finish_reasons),
+            self._budget.truncated or output_incomplete or self._finish_reasons_truncated,
         )
 
     def _finish(self) -> None:
@@ -1862,7 +1705,6 @@ class _InstrumentedStream:
             self._record(chunk, received_at)
         except Exception as exc:
             self._budget.truncated = True
-            self._finish_reason_budget.truncated = True
             self._report_error(exc)
 
     def _is_synthetic_usage(self, chunk: Any) -> bool:
@@ -1870,7 +1712,6 @@ class _InstrumentedStream:
             return _synthetic_usage_chunk(chunk)
         except Exception as exc:
             self._budget.truncated = True
-            self._finish_reason_budget.truncated = True
             self._report_error(exc)
             return False
 
@@ -1879,14 +1720,13 @@ class _InstrumentedStream:
             chunk,
             self._states,
             self._finish_reason_states,
-            self._finish_reason_reservations,
-            self._rejected_finish_reasons,
             self._budget,
-            self._finish_reason_budget,
             self._capture_output,
             self._report_error,
             self._unterminated_choices,
         )
+        if update["finish_reasons_truncated"]:
+            self._finish_reasons_truncated = True
         if update["has_output"]:
             self._handle.record_output_chunk(received_at * 1000)
         if not self._saw_first:
@@ -1912,15 +1752,12 @@ class _InstrumentedAsyncStream:
         self._handle = handle
         self._injected_usage = injected_usage
         self._started_at = started_at
-        (
-            self._capture_output,
-            self._mask_output_when_incomplete,
-        ) = _chat_span_capture_policy(handle)
+        self._capture_output = handle.capture_output
+        self._mask_output_when_incomplete = handle.capture_masked
         self._report_error = _chat_span_reporter(handle)
         self._states: dict[int, _ChatChoice] = {}
         self._finish_reason_states: dict[int, str] = {}
-        self._finish_reason_reservations: dict[int, tuple[int, int]] = {}
-        self._rejected_finish_reasons: set[int] = set()
+        self._finish_reasons_truncated = False
         self._unterminated_choices: set[int] = set()
         self._usage: dict[str, int | float] | None = None
         self._saw_first = False
@@ -1930,7 +1767,6 @@ class _InstrumentedAsyncStream:
         self._budget = _chat_capture_budget(reserve_output_list=self._capture_output)
         # Bound to the budget, not self, so the callback adds no reference cycle.
         self._end = _ending_stream(_end_once(handle), partial(_release_budget, self._budget))
-        self._finish_reason_budget = telemetry_dev.CaptureBudget(_FINISH_REASON_BUDGET_BYTES)
         _hook_response_close(inner, self._on_response_close)
 
     async def _aiterate(self) -> AsyncIterator[Any]:
@@ -2002,10 +1838,7 @@ class _InstrumentedAsyncStream:
             and not (
                 self._mask_output_when_incomplete and (self._budget.truncated or output_incomplete)
             ),
-            self._budget.truncated
-            or output_incomplete
-            or self._finish_reason_budget.truncated
-            or bool(self._rejected_finish_reasons),
+            self._budget.truncated or output_incomplete or self._finish_reasons_truncated,
         )
 
     def _finish(self) -> None:
@@ -2031,7 +1864,6 @@ class _InstrumentedAsyncStream:
             self._record(chunk, received_at)
         except Exception as exc:
             self._budget.truncated = True
-            self._finish_reason_budget.truncated = True
             self._report_error(exc)
 
     def _is_synthetic_usage(self, chunk: Any) -> bool:
@@ -2039,7 +1871,6 @@ class _InstrumentedAsyncStream:
             return _synthetic_usage_chunk(chunk)
         except Exception as exc:
             self._budget.truncated = True
-            self._finish_reason_budget.truncated = True
             self._report_error(exc)
             return False
 
@@ -2048,14 +1879,13 @@ class _InstrumentedAsyncStream:
             chunk,
             self._states,
             self._finish_reason_states,
-            self._finish_reason_reservations,
-            self._rejected_finish_reasons,
             self._budget,
-            self._finish_reason_budget,
             self._capture_output,
             self._report_error,
             self._unterminated_choices,
         )
+        if update["finish_reasons_truncated"]:
+            self._finish_reasons_truncated = True
         if update["has_output"]:
             self._handle.record_output_chunk(received_at * 1000)
         if not self._saw_first:
@@ -2078,7 +1908,7 @@ def _mark_responses_capture_incomplete(fields: dict[str, Any], mask_output: bool
         fields.pop("output", None)
 
 
-class _InstrumentedResponsesStream:
+class _ResponsesStreamBase:
     def __init__(self, inner: Any, handle: telemetry_dev.SpanHandle, started_at: float) -> None:
         self._inner = inner
         self._handle = handle
@@ -2088,19 +1918,99 @@ class _InstrumentedResponsesStream:
             _end_once(handle), partial(_release_budget, self._output_budget)
         )
         self._ended = False
-        (
-            self._capture_output,
-            self._mask_output_when_incomplete,
-        ) = _chat_span_capture_policy(handle)
+        self._capture_output = handle.capture_output
+        self._mask_output_when_incomplete = handle.capture_masked
         self._report_error = _chat_span_reporter(handle)
         self._started_at = started_at
         self._saw_first = False
         self._saw_terminal_snapshot = False
         self._partial: dict[str, Any] = {}
         self._retained_output: Any | None = None
-        self._consume: Iterator[Any] | None = None
         self._in_next = False
         _hook_response_close(inner, self._on_response_close)
+
+    def _finish(self) -> None:
+        if not self._saw_terminal_snapshot:
+            _mark_responses_capture_incomplete(self._partial, self._mask_output_when_incomplete)
+        self._end(**self._partial)
+
+    def _on_response_close(self) -> None:
+        # Mid-iteration closes are part of error/exhaustion unwinding inside next() or
+        # __anext__(); those paths must win the end race to record the right status.
+        if not self._in_next:
+            self._finish()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def _end(self, **fields: Any) -> None:
+        # The span has ended and the stream budget no longer counts bytes, so later events are
+        # not kept.
+        self._ended = True
+        self._end_stream(**fields)
+
+    def _record(self, event: Any, received_at: float) -> None:
+        if self._ended:
+            return
+        if _response_event_has_output(event):
+            self._handle.record_output_chunk(received_at * 1000)
+        if not self._saw_first:
+            self._saw_first = True
+            self._handle.update(
+                time_to_first_chunk_ms=(time.perf_counter() - self._started_at) * 1000
+            )
+        event_type = _field(event, "type")
+        response = _field(event, "response")
+        if response is not None:
+            # Streams keep error out of the partial: their end paths pass an
+            # explicit error= kwarg, which must not collide with mapped fields.
+            fields = _responses_response(response, include_error=False, include_output=False)
+            raw_output = _field(response, "output")
+            output = None
+            truncated = False
+            if raw_output is not None:
+                measured = telemetry_dev.CaptureBudget(self._output_budget.max_bytes)
+                output, truncated = _bounded_responses_capture(
+                    raw_output,
+                    capture_enabled=self._capture_output,
+                    budget=measured,
+                    report_error=self._report_error,
+                )
+                # A snapshot that fits replaces the output kept so far. Until one fits, the
+                # stream keeps the cut one, so it holds that one's bytes.
+                keeps = output and (
+                    not truncated
+                    or (self._retained_output is None and not self._mask_output_when_incomplete)
+                )
+                if keeps and not _reserve_bytes(self._output_budget, measured.bytes_used):
+                    # Another stream took the room after this one measured.
+                    output, truncated = None, True
+                elif keeps and not truncated:
+                    self._retained_output = output
+            self._partial = fields
+            if self._retained_output is not None and not (
+                truncated and self._mask_output_when_incomplete
+            ):
+                self._partial["output"] = self._retained_output
+            elif output is not None:
+                self._partial["output"] = output
+            if truncated:
+                _mark_responses_capture_incomplete(self._partial, self._mask_output_when_incomplete)
+            if event_type in {"response.completed", "response.failed", "response.incomplete"}:
+                self._saw_terminal_snapshot = True
+        if event_type in ("response.completed", "response.incomplete"):
+            self._finish()
+        elif event_type == "response.failed":
+            if not self._saw_terminal_snapshot:
+                _mark_responses_capture_incomplete(self._partial, self._mask_output_when_incomplete)
+            self._end(**self._partial, error=_response_failed_error(response))
+        elif event_type == "error":
+            _mark_responses_capture_incomplete(self._partial, self._mask_output_when_incomplete)
+            self._end(**self._partial, error=_response_stream_error(event))
+
+
+class _InstrumentedResponsesStream(_ResponsesStreamBase):
+    _consume: Iterator[Any] | None = None
 
     def _iterate(self) -> Iterator[Any]:
         try:
@@ -2155,122 +2065,15 @@ class _InstrumentedResponsesStream:
             self._end(**self._partial, error=exc)
         self.close()
 
-    def _finish(self) -> None:
-        if not self._saw_terminal_snapshot:
-            _mark_responses_capture_incomplete(self._partial, self._mask_output_when_incomplete)
-        self._end(**self._partial)
-
-    def _on_response_close(self) -> None:
-        # Mid-iteration closes are part of error/exhaustion unwinding inside
-        # next(); those paths must win the end race to record the right status.
-        if not self._in_next:
-            self._finish()
-
     def close(self) -> None:
         self._finish()
         close = getattr(self._inner, "close", None)
         if close is not None:
             close()
 
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._inner, name)
 
-    def _end(self, **fields: Any) -> None:
-        # The span has ended and the stream budget no longer counts bytes, so later events are
-        # not kept.
-        self._ended = True
-        self._end_stream(**fields)
-
-    def _record(self, event: Any, received_at: float) -> None:
-        if self._ended:
-            return
-        if _response_event_has_output(event):
-            self._handle.record_output_chunk(received_at * 1000)
-        if not self._saw_first:
-            self._saw_first = True
-            self._handle.update(
-                time_to_first_chunk_ms=(time.perf_counter() - self._started_at) * 1000
-            )
-        event_type = _field(event, "type")
-        response = _field(event, "response")
-        if response is not None:
-            # Streams keep error out of the partial: their end paths pass an
-            # explicit error= kwarg, which must not collide with mapped fields.
-            fields = _responses_response(response, include_error=False, include_output=False)
-            raw_output = _field(response, "output")
-            output = None
-            truncated = False
-            if raw_output is not None:
-                # The snapshot replaces the output kept so far.
-                measured = telemetry_dev.CaptureBudget(self._output_budget.max_bytes)
-                output, truncated = _bounded_responses_capture(
-                    raw_output,
-                    capture_enabled=self._capture_output,
-                    budget=measured,
-                    report_error=self._report_error,
-                )
-                # A snapshot that fits replaces the output kept so far. Until one fits, the
-                # stream keeps the cut one, so it holds that one's bytes.
-                keeps = output and (
-                    not truncated
-                    or (self._retained_output is None and not self._mask_output_when_incomplete)
-                )
-                if keeps and not _reserve_bytes(self._output_budget, measured.bytes_used):
-                    # Another stream took the room after this one measured.
-                    output, truncated = None, True
-                elif keeps and not truncated:
-                    self._retained_output = output
-            self._partial = fields
-            if self._retained_output is not None and not (
-                truncated and self._mask_output_when_incomplete
-            ):
-                self._partial["output"] = self._retained_output
-            elif output is not None:
-                self._partial["output"] = output
-            if truncated:
-                _mark_responses_capture_incomplete(self._partial, self._mask_output_when_incomplete)
-            if event_type in {"response.completed", "response.failed", "response.incomplete"}:
-                self._saw_terminal_snapshot = True
-        if event_type == "response.completed":
-            if not self._saw_terminal_snapshot:
-                _mark_responses_capture_incomplete(self._partial, self._mask_output_when_incomplete)
-            self._end(**self._partial)
-        elif event_type == "response.failed":
-            if not self._saw_terminal_snapshot:
-                _mark_responses_capture_incomplete(self._partial, self._mask_output_when_incomplete)
-            self._end(**self._partial, error=_response_failed_error(response))
-        elif event_type == "response.incomplete":
-            if not self._saw_terminal_snapshot:
-                _mark_responses_capture_incomplete(self._partial, self._mask_output_when_incomplete)
-            self._end(**self._partial)
-        elif event_type == "error":
-            _mark_responses_capture_incomplete(self._partial, self._mask_output_when_incomplete)
-            self._end(**self._partial, error=_response_stream_error(event))
-
-
-class _InstrumentedAsyncResponsesStream:
-    def __init__(self, inner: Any, handle: telemetry_dev.SpanHandle, started_at: float) -> None:
-        self._inner = inner
-        self._handle = handle
-        self._output_budget = _stream_budget()
-        # Bound to the budget, not self, so the callback adds no reference cycle.
-        self._end_stream = _ending_stream(
-            _end_once(handle), partial(_release_budget, self._output_budget)
-        )
-        self._ended = False
-        (
-            self._capture_output,
-            self._mask_output_when_incomplete,
-        ) = _chat_span_capture_policy(handle)
-        self._report_error = _chat_span_reporter(handle)
-        self._started_at = started_at
-        self._saw_first = False
-        self._saw_terminal_snapshot = False
-        self._partial: dict[str, Any] = {}
-        self._retained_output: Any | None = None
-        self._consume: AsyncIterator[Any] | None = None
-        self._in_next = False
-        _hook_response_close(inner, self._on_response_close)
+class _InstrumentedAsyncResponsesStream(_ResponsesStreamBase):
+    _consume: AsyncIterator[Any] | None = None
 
     async def _aiterate(self) -> AsyncIterator[Any]:
         try:
@@ -2328,17 +2131,6 @@ class _InstrumentedAsyncResponsesStream:
             self._end(**self._partial, error=exc)
         await self.close()
 
-    def _finish(self) -> None:
-        if not self._saw_terminal_snapshot:
-            _mark_responses_capture_incomplete(self._partial, self._mask_output_when_incomplete)
-        self._end(**self._partial)
-
-    def _on_response_close(self) -> None:
-        # Mid-iteration closes are part of error/exhaustion unwinding inside
-        # __anext__(); those paths must win the end race to record the right status.
-        if not self._in_next:
-            self._finish()
-
     async def close(self) -> None:
         self._finish()
         close = getattr(self._inner, "close", None)
@@ -2346,81 +2138,6 @@ class _InstrumentedAsyncResponsesStream:
             result = close()
             if hasattr(result, "__await__"):
                 await cast(Awaitable[Any], result)
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._inner, name)
-
-    def _end(self, **fields: Any) -> None:
-        # The span has ended and the stream budget no longer counts bytes, so later events are
-        # not kept.
-        self._ended = True
-        self._end_stream(**fields)
-
-    def _record(self, event: Any, received_at: float) -> None:
-        if self._ended:
-            return
-        if _response_event_has_output(event):
-            self._handle.record_output_chunk(received_at * 1000)
-        if not self._saw_first:
-            self._saw_first = True
-            self._handle.update(
-                time_to_first_chunk_ms=(time.perf_counter() - self._started_at) * 1000
-            )
-        event_type = _field(event, "type")
-        response = _field(event, "response")
-        if response is not None:
-            # Streams keep error out of the partial: their end paths pass an
-            # explicit error= kwarg, which must not collide with mapped fields.
-            fields = _responses_response(response, include_error=False, include_output=False)
-            raw_output = _field(response, "output")
-            output = None
-            truncated = False
-            if raw_output is not None:
-                # The snapshot replaces the output kept so far.
-                measured = telemetry_dev.CaptureBudget(self._output_budget.max_bytes)
-                output, truncated = _bounded_responses_capture(
-                    raw_output,
-                    capture_enabled=self._capture_output,
-                    budget=measured,
-                    report_error=self._report_error,
-                )
-                # A snapshot that fits replaces the output kept so far. Until one fits, the
-                # stream keeps the cut one, so it holds that one's bytes.
-                keeps = output and (
-                    not truncated
-                    or (self._retained_output is None and not self._mask_output_when_incomplete)
-                )
-                if keeps and not _reserve_bytes(self._output_budget, measured.bytes_used):
-                    # Another stream took the room after this one measured.
-                    output, truncated = None, True
-                elif keeps and not truncated:
-                    self._retained_output = output
-            self._partial = fields
-            if self._retained_output is not None and not (
-                truncated and self._mask_output_when_incomplete
-            ):
-                self._partial["output"] = self._retained_output
-            elif output is not None:
-                self._partial["output"] = output
-            if truncated:
-                _mark_responses_capture_incomplete(self._partial, self._mask_output_when_incomplete)
-            if event_type in {"response.completed", "response.failed", "response.incomplete"}:
-                self._saw_terminal_snapshot = True
-        if event_type == "response.completed":
-            if not self._saw_terminal_snapshot:
-                _mark_responses_capture_incomplete(self._partial, self._mask_output_when_incomplete)
-            self._end(**self._partial)
-        elif event_type == "response.failed":
-            if not self._saw_terminal_snapshot:
-                _mark_responses_capture_incomplete(self._partial, self._mask_output_when_incomplete)
-            self._end(**self._partial, error=_response_failed_error(response))
-        elif event_type == "response.incomplete":
-            if not self._saw_terminal_snapshot:
-                _mark_responses_capture_incomplete(self._partial, self._mask_output_when_incomplete)
-            self._end(**self._partial)
-        elif event_type == "error":
-            _mark_responses_capture_incomplete(self._partial, self._mask_output_when_incomplete)
-            self._end(**self._partial, error=_response_stream_error(event))
 
 
 def _media_stream_event_fields(
@@ -2520,17 +2237,15 @@ _MEDIA_TERMINAL_EVENTS = frozenset(
 )
 
 
-class _InstrumentedMediaStream:
+class _MediaStreamBase:
     def __init__(
         self, inner: Any, handle: telemetry_dev.SpanHandle, response_mapper: ResponseMapper
     ) -> None:
         self._inner = inner
         self._fields: dict[str, Any] = {}
         self._response_mapper = response_mapper
-        (
-            self._capture_output,
-            self._mask_output_when_incomplete,
-        ) = _chat_span_capture_policy(handle)
+        self._capture_output = handle.capture_output
+        self._mask_output_when_incomplete = handle.capture_masked
         self._budget = _stream_budget()
         # Bound to the budget, not self, so the callback adds no reference cycle.
         self._end_stream = _ending_stream(_end_once(handle), partial(_release_budget, self._budget))
@@ -2540,46 +2255,6 @@ class _InstrumentedMediaStream:
         self._saw_terminal = False
         self._report_error = _chat_span_reporter(handle)
         self._mapping_failed = False
-
-    def __iter__(self) -> _InstrumentedMediaStream:
-        return self
-
-    def __enter__(self) -> _InstrumentedMediaStream:
-        enter = getattr(self._inner, "__enter__", None)
-        if callable(enter):
-            enter()
-        return self
-
-    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
-        exit_method = getattr(self._inner, "__exit__", None)
-        if exc is not None:
-            self._end(**self._finish_fields(), error=exc)
-        try:
-            if callable(exit_method):
-                suppressed = bool(exit_method(exc_type, exc, tb))
-            else:
-                close = getattr(self._inner, "close", None)
-                if callable(close):
-                    close()
-                suppressed = False
-        except BaseException as exit_error:
-            self._end(**self._finish_fields(), error=exit_error)
-            raise
-        else:
-            self._end(**self._finish_fields())
-            return suppressed
-
-    def __next__(self) -> Any:
-        try:
-            event = next(self._inner)
-        except StopIteration:
-            self.close()
-            raise
-        except BaseException as exc:
-            self._end(**self._finish_fields(), error=exc)
-            raise
-        self._record_safely(event)
-        return event
 
     def _record_safely(self, event: Any) -> None:
         try:
@@ -2638,37 +2313,59 @@ class _InstrumentedMediaStream:
             not self._saw_terminal or self._mapping_failed,
         )
 
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+class _InstrumentedMediaStream(_MediaStreamBase):
+    def __iter__(self) -> _InstrumentedMediaStream:
+        return self
+
+    def __enter__(self) -> _InstrumentedMediaStream:
+        enter = getattr(self._inner, "__enter__", None)
+        if callable(enter):
+            enter()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        exit_method = getattr(self._inner, "__exit__", None)
+        if exc is not None:
+            self._end(**self._finish_fields(), error=exc)
+        try:
+            if callable(exit_method):
+                suppressed = bool(exit_method(exc_type, exc, tb))
+            else:
+                close = getattr(self._inner, "close", None)
+                if callable(close):
+                    close()
+                suppressed = False
+        except BaseException as exit_error:
+            self._end(**self._finish_fields(), error=exit_error)
+            raise
+        else:
+            self._end(**self._finish_fields())
+            return suppressed
+
+    def __next__(self) -> Any:
+        try:
+            event = next(self._inner)
+        except StopIteration:
+            self.close()
+            raise
+        except BaseException as exc:
+            self._end(**self._finish_fields(), error=exc)
+            raise
+        self._record_safely(event)
+        return event
+
     def close(self) -> None:
         self._end(**self._finish_fields())
         close = getattr(self._inner, "close", None)
         if callable(close):
             close()
 
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._inner, name)
 
-
-class _InstrumentedAsyncMediaStream:
-    def __init__(
-        self, inner: Any, handle: telemetry_dev.SpanHandle, response_mapper: ResponseMapper
-    ) -> None:
-        self._inner = inner
-        self._fields: dict[str, Any] = {}
-        self._response_mapper = response_mapper
-        (
-            self._capture_output,
-            self._mask_output_when_incomplete,
-        ) = _chat_span_capture_policy(handle)
-        self._budget = _stream_budget()
-        # Bound to the budget, not self, so the callback adds no reference cycle.
-        self._end_stream = _ending_stream(_end_once(handle), partial(_release_budget, self._budget))
-        self._ended = False
-        self._text_fragments = _DeltaBuffer()
-        self._saw_delta = False
-        self._saw_terminal = False
-        self._report_error = _chat_span_reporter(handle)
-        self._mapping_failed = False
-
+class _InstrumentedAsyncMediaStream(_MediaStreamBase):
     def __aiter__(self) -> _InstrumentedAsyncMediaStream:
         return self
 
@@ -2716,63 +2413,6 @@ class _InstrumentedAsyncMediaStream:
         self._record_safely(event)
         return event
 
-    def _record_safely(self, event: Any) -> None:
-        try:
-            self._record(event)
-        except Exception as exc:
-            self._report_error(exc)
-            self._mapping_failed = True
-            failure = _media_event_failure(event)
-            if failure is not None:
-                self._end(**self._finish_fields(), error=failure)
-
-    def _end(self, **fields: Any) -> None:
-        # The span has ended and the stream budget no longer counts bytes, so later events are
-        # not kept.
-        self._ended = True
-        self._end_stream(**fields)
-
-    def _record(self, event: Any) -> None:
-        if self._ended:
-            return
-        event_type = _string(_field(event, "type")) or ""
-        if event_type in _MEDIA_TERMINAL_EVENTS:
-            self._saw_terminal = True
-        mapped = _media_stream_event_fields(
-            event,
-            self._response_mapper,
-            self._capture_output,
-            self._budget,
-        )
-        if "output" in mapped:
-            self._fields = _clean_fields(mapped)
-        else:
-            self._fields.update(_clean_fields(mapped))
-        if self._capture_output and self._response_mapper is _text_media_response:
-            text: str | None = None
-            if event_type == "transcript.text.delta":
-                self._saw_delta = True
-                text = _string(_field(event, "delta"))
-            elif event_type == "transcript.text.segment" and not self._saw_delta:
-                text = _string(_field(event, "text"))
-            if text:
-                captured = _capture_text(text, self._budget)
-                if captured:
-                    self._text_fragments.write(captured)
-        if event_type in _MEDIA_TERMINAL_EVENTS:
-            error = _media_stream_error(event, event_type)
-            self._end(**self._finish_fields(), **({"error": error} if error is not None else {}))
-
-    def _finish_fields(self) -> dict[str, Any]:
-        return _media_stream_end_fields(
-            self._fields,
-            self._response_mapper,
-            self._text_fragments,
-            self._budget,
-            self._mask_output_when_incomplete,
-            not self._saw_terminal or self._mapping_failed,
-        )
-
     async def close(self) -> None:
         self._end(**self._finish_fields())
         close = getattr(self._inner, "close", None)
@@ -2780,9 +2420,6 @@ class _InstrumentedAsyncMediaStream:
             result = close()
             if hasattr(result, "__await__"):
                 await cast(Awaitable[Any], result)
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._inner, name)
 
 
 def _inject_chat_usage(kwargs: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
@@ -2822,7 +2459,8 @@ def _wrap_sync(
         injected = False
         if operation == "chat" and streaming and inject_usage:
             call_kwargs, injected = _inject_chat_usage(call_kwargs)
-        handle, end, started_at = _start_span(call_kwargs, request_mapper, provider(resource))
+        params = _id_params(args, call_kwargs, "batch_id") if operation == "batch" else call_kwargs
+        handle, end, started_at = _start_span(params, request_mapper, provider(resource))
         try:
             result = original(*args, **call_kwargs)
         except BaseException as exc:
@@ -2858,7 +2496,8 @@ def _wrap_async(
         injected = False
         if operation == "chat" and streaming and inject_usage:
             call_kwargs, injected = _inject_chat_usage(call_kwargs)
-        handle, end, started_at = _start_span(call_kwargs, request_mapper, provider(resource))
+        params = _id_params(args, call_kwargs, "batch_id") if operation == "batch" else call_kwargs
+        handle, end, started_at = _start_span(params, request_mapper, provider(resource))
         try:
             result = await original(*args, **call_kwargs)
         except BaseException as exc:
@@ -2878,82 +2517,11 @@ def _wrap_async(
     return wrapper
 
 
-def _wrap_sync_batch(
-    original: Callable[..., Any],
-    operation: str,
-    request_mapper: RequestMapper,
-    response_mapper: ResponseMapper,
-    provider: ProviderResolver,
-    inject_usage: bool,
-) -> Callable[..., Any]:
-    del operation, inject_usage
-
-    @wraps(original)
-    def wrapper(*args: Any, **kwargs: Any) -> Any:
-        resource = args[0] if args and hasattr(args[0], "_client") else None
-        handle, end, _started_at = _start_span(
-            _batch_params(args, kwargs), request_mapper, provider(resource)
-        )
-        try:
-            result = original(*args, **kwargs)
-        except BaseException as exc:
-            end(error=exc)
-            raise
-        _end_mapped_response(handle, end, response_mapper, result)
-        return result
-
-    setattr(wrapper, _WRAPPED_ATTR, True)
-    setattr(wrapper, _ORIGINAL_ATTR, original)
-    return wrapper
-
-
-def _wrap_async_batch(
-    original: Callable[..., Any],
-    operation: str,
-    request_mapper: RequestMapper,
-    response_mapper: ResponseMapper,
-    provider: ProviderResolver,
-    inject_usage: bool,
-) -> Callable[..., Any]:
-    del operation, inject_usage
-
-    @wraps(original)
-    async def wrapper(*args: Any, **kwargs: Any) -> Any:
-        resource = args[0] if args and hasattr(args[0], "_client") else None
-        handle, end, _started_at = _start_span(
-            _batch_params(args, kwargs), request_mapper, provider(resource)
-        )
-        try:
-            result = await original(*args, **kwargs)
-        except BaseException as exc:
-            end(error=exc)
-            raise
-        _end_mapped_response(handle, end, response_mapper, result)
-        return result
-
-    setattr(wrapper, _WRAPPED_ATTR, True)
-    setattr(wrapper, _ORIGINAL_ATTR, original)
-    return wrapper
-
-
 def _responses_retrieve_request(params: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
     return (
         "chat unknown",
-        _clean_fields(
-            {
-                "type": "generation",
-                "response_id": _string(params.get("response_id")),
-            }
-        ),
+        {"type": "generation", "response_id": _string(params.get("response_id"))},
     )
-
-
-def _retrieve_response_id(args: tuple[Any, ...], kwargs: Mapping[str, Any]) -> Any:
-    if "response_id" in kwargs:
-        return kwargs["response_id"]
-    if args and hasattr(args[0], "_client"):
-        return args[1] if len(args) > 1 else None
-    return args[0] if args else None
 
 
 def _wrap_sync_retrieve(
@@ -2971,7 +2539,7 @@ def _wrap_sync_retrieve(
         if kwargs.get("stream") is not True:
             return original(*args, **kwargs)
         resource = args[0] if args and hasattr(args[0], "_client") else None
-        params = {**kwargs, "response_id": _retrieve_response_id(args, kwargs)}
+        params = _id_params(args, kwargs, "response_id")
         handle, end, started_at = _start_span(params, request_mapper, provider(resource))
         try:
             result = original(*args, **kwargs)
@@ -3000,7 +2568,7 @@ def _wrap_async_retrieve(
         if kwargs.get("stream") is not True:
             return await original(*args, **kwargs)
         resource = args[0] if args and hasattr(args[0], "_client") else None
-        params = {**kwargs, "response_id": _retrieve_response_id(args, kwargs)}
+        params = _id_params(args, kwargs, "response_id")
         handle, end, started_at = _start_span(params, request_mapper, provider(resource))
         try:
             result = await original(*args, **kwargs)
@@ -3017,10 +2585,7 @@ def _wrap_async_retrieve(
 def _patch_instance(
     resource: object,
     method: str,
-    wrapper_factory: Callable[
-        [Callable[..., Any], str, RequestMapper, ResponseMapper, ProviderResolver, bool],
-        Callable[..., Any],
-    ],
+    wrapper_factory: WrapperFactory,
     operation: str,
     request_mapper: RequestMapper,
     response_mapper: ResponseMapper,
@@ -3052,10 +2617,7 @@ def _patch_instance(
 def _patch_class(
     cls: type[Any],
     method: str,
-    wrapper_factory: Callable[
-        [Callable[..., Any], str, RequestMapper, ResponseMapper, ProviderResolver, bool],
-        Callable[..., Any],
-    ],
+    wrapper_factory: WrapperFactory,
     operation: str,
     request_mapper: RequestMapper,
     response_mapper: ResponseMapper,
@@ -3076,109 +2638,81 @@ def _patch_class(
     setattr(cls, method, wrapped)
 
 
+def _patch_methods(
+    patch: Callable[[Any, str, WrapperFactory, str, RequestMapper, ResponseMapper, bool], None],
+    async_mode: bool,
+    inject_usage: bool,
+    *,
+    completions: Any,
+    responses: Any,
+    embeddings: Any,
+    images: Any,
+    speech: Any,
+    transcriptions: Any,
+    translations: Any,
+    batches: Any,
+) -> None:
+    wrap = _wrap_async if async_mode else _wrap_sync
+    wrap_retrieve = _wrap_async_retrieve if async_mode else _wrap_sync_retrieve
+    image_request = _media_request("image", "image")
+    for target, method, factory, operation, request_mapper, response_mapper in (
+        (completions, "create", wrap, "chat", _chat_request, _chat_response),
+        (completions, "parse", wrap, "chat", _chat_request, _chat_response),
+        (responses, "create", wrap, "responses", _responses_request, _responses_response),
+        (responses, "parse", wrap, "responses", _responses_request, _responses_response),
+        (
+            responses,
+            "retrieve",
+            wrap_retrieve,
+            "responses",
+            _responses_retrieve_request,
+            _responses_response,
+        ),
+        (embeddings, "create", wrap, "embeddings", _embeddings_request, _embeddings_response),
+        (images, "generate", wrap, "media", image_request, _media_response),
+        (images, "edit", wrap, "media", image_request, _media_response),
+        (images, "create_variation", wrap, "media", image_request, _media_response),
+        (speech, "create", wrap, "media", _media_request("speech", "speech"), _media_response),
+        (
+            transcriptions,
+            "create",
+            wrap,
+            "media",
+            _media_request("transcription", "text"),
+            _text_media_response,
+        ),
+        (
+            translations,
+            "create",
+            wrap,
+            "media",
+            _media_request("translation", "text"),
+            _text_media_response,
+        ),
+        (batches, "create", wrap, "batch", _batch_request("create"), _batch_response),
+        (batches, "retrieve", wrap, "batch", _batch_request("retrieve"), _batch_response),
+        (batches, "cancel", wrap, "batch", _batch_request("cancel"), _batch_response),
+    ):
+        patch(target, method, factory, operation, request_mapper, response_mapper, inject_usage)
+
+
 def wrap_openai(client: _T, *, inject_stream_usage: bool = False) -> _T:
     if getattr(client, _WRAPPED_ATTR, False):
         return client
     dynamic_client = cast(Any, client)
-    async_client = isinstance(client, openai.AsyncOpenAI)
-    wrapper_factory = _wrap_async if async_client else _wrap_sync
-    _patch_instance(
-        client.chat.completions,  # type: ignore[attr-defined]
-        "create",
-        wrapper_factory,
-        "chat",
-        _chat_request,
-        _chat_response,
+    _patch_methods(
+        _patch_instance,
+        isinstance(client, openai.AsyncOpenAI),
         inject_stream_usage,
+        completions=dynamic_client.chat.completions,
+        responses=dynamic_client.responses,
+        embeddings=dynamic_client.embeddings,
+        images=dynamic_client.images,
+        speech=dynamic_client.audio.speech,
+        transcriptions=dynamic_client.audio.transcriptions,
+        translations=dynamic_client.audio.translations,
+        batches=dynamic_client.batches,
     )
-    _patch_instance(
-        client.chat.completions,  # type: ignore[attr-defined]
-        "parse",
-        wrapper_factory,
-        "chat",
-        _chat_request,
-        _chat_response,
-        inject_stream_usage,
-    )
-    _patch_instance(
-        client.responses,  # type: ignore[attr-defined]
-        "create",
-        wrapper_factory,
-        "responses",
-        _responses_request,
-        _responses_response,
-        inject_stream_usage,
-    )
-    _patch_instance(
-        client.responses,  # type: ignore[attr-defined]
-        "retrieve",
-        _wrap_async_retrieve if async_client else _wrap_sync_retrieve,
-        "responses",
-        _responses_retrieve_request,
-        _responses_response,
-        inject_stream_usage,
-    )
-    _patch_instance(
-        client.responses,  # type: ignore[attr-defined]
-        "parse",
-        wrapper_factory,
-        "responses",
-        _responses_request,
-        _responses_response,
-        inject_stream_usage,
-    )
-    _patch_instance(
-        client.embeddings,  # type: ignore[attr-defined]
-        "create",
-        wrapper_factory,
-        "embeddings",
-        _embeddings_request,
-        _embeddings_response,
-        inject_stream_usage,
-    )
-    for method in ("generate", "edit", "create_variation"):
-        _patch_instance(
-            dynamic_client.images,
-            method,
-            wrapper_factory,
-            "media",
-            _media_request("image", "image"),
-            _media_response,
-            False,
-        )  # type: ignore[attr-defined]
-    _patch_instance(
-        dynamic_client.audio.speech,
-        "create",
-        wrapper_factory,
-        "media",
-        _media_request("speech", "speech"),
-        _media_response,
-        False,
-    )  # type: ignore[attr-defined]
-    for resource, endpoint in (
-        (dynamic_client.audio.transcriptions, "transcription"),
-        (dynamic_client.audio.translations, "translation"),
-    ):
-        _patch_instance(
-            resource,
-            "create",
-            wrapper_factory,
-            "media",
-            _media_request(endpoint, "text"),
-            _text_media_response,
-            False,
-        )
-    batch_wrapper = _wrap_async_batch if async_client else _wrap_sync_batch
-    for method in ("create", "retrieve", "cancel"):
-        _patch_instance(
-            dynamic_client.batches,
-            method,
-            batch_wrapper,
-            "batch",
-            _batch_request(method),
-            _batch_response,
-            False,
-        )
     setattr(client, _WRAPPED_ATTR, True)
     return client
 
@@ -3188,93 +2722,32 @@ def instrument_openai(*, inject_stream_usage: bool = False) -> None:
     with _install_lock:
         if _installed:
             return
-        for cls, wrapper_factory in (
-            (Completions, _wrap_sync),
-            (AsyncCompletions, _wrap_async),
-        ):
-            for method in ("create", "parse"):
-                _patch_class(
-                    cls,
-                    method,
-                    wrapper_factory,
-                    "chat",
-                    _chat_request,
-                    _chat_response,
-                    inject_stream_usage,
-                )
-        for cls, wrapper_factory, retrieve_factory in (
-            (Responses, _wrap_sync, _wrap_sync_retrieve),
-            (AsyncResponses, _wrap_async, _wrap_async_retrieve),
-        ):
-            for method, factory, request_mapper in (
-                ("create", wrapper_factory, _responses_request),
-                ("retrieve", retrieve_factory, _responses_retrieve_request),
-                ("parse", wrapper_factory, _responses_request),
-            ):
-                _patch_class(
-                    cls,
-                    method,
-                    factory,
-                    "responses",
-                    request_mapper,
-                    _responses_response,
-                    inject_stream_usage,
-                )
-        for cls, wrapper_factory in (
-            (Embeddings, _wrap_sync),
-            (AsyncEmbeddings, _wrap_async),
-        ):
-            _patch_class(
-                cls,
-                "create",
-                wrapper_factory,
-                "embeddings",
-                _embeddings_request,
-                _embeddings_response,
-                inject_stream_usage,
-            )
-        for cls, wrapper_factory in ((Images, _wrap_sync), (AsyncImages, _wrap_async)):
-            for method in ("generate", "edit", "create_variation"):
-                _patch_class(
-                    cls,
-                    method,
-                    wrapper_factory,
-                    "media",
-                    _media_request("image", "image"),
-                    _media_response,
-                    False,
-                )
-        for cls, wrapper_factory, endpoint, output_type in (
-            (Speech, _wrap_sync, "speech", "speech"),
-            (AsyncSpeech, _wrap_async, "speech", "speech"),
-            (Transcriptions, _wrap_sync, "transcription", "text"),
-            (AsyncTranscriptions, _wrap_async, "transcription", "text"),
-            (Translations, _wrap_sync, "translation", "text"),
-            (AsyncTranslations, _wrap_async, "translation", "text"),
-        ):
-            _patch_class(
-                cls,
-                "create",
-                wrapper_factory,
-                "media",
-                _media_request(endpoint, output_type),
-                _text_media_response if output_type == "text" else _media_response,
-                False,
-            )
-        for cls, wrapper_factory in (
-            (Batches, _wrap_sync_batch),
-            (AsyncBatches, _wrap_async_batch),
-        ):
-            for method in ("create", "retrieve", "cancel"):
-                _patch_class(
-                    cls,
-                    method,
-                    wrapper_factory,
-                    "batch",
-                    _batch_request(method),
-                    _batch_response,
-                    False,
-                )
+        _patch_methods(
+            _patch_class,
+            False,
+            inject_stream_usage,
+            completions=Completions,
+            responses=Responses,
+            embeddings=Embeddings,
+            images=Images,
+            speech=Speech,
+            transcriptions=Transcriptions,
+            translations=Translations,
+            batches=Batches,
+        )
+        _patch_methods(
+            _patch_class,
+            True,
+            inject_stream_usage,
+            completions=AsyncCompletions,
+            responses=AsyncResponses,
+            embeddings=AsyncEmbeddings,
+            images=AsyncImages,
+            speech=AsyncSpeech,
+            transcriptions=AsyncTranscriptions,
+            translations=AsyncTranslations,
+            batches=AsyncBatches,
+        )
         _installed = True
 
 
