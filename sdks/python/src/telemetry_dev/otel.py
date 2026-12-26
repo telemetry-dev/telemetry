@@ -59,7 +59,6 @@ def _otlp_span_exporter(
     base_url: str | None,
     timeout: float,
     failures: ExportFailures,
-    on_error: Callable[[BaseException], None] | None = None,
 ) -> ReportingSpanExporter | None:
     config = resolve_config(api_key=api_key, base_url=base_url)
     if config.api_key is None:
@@ -84,7 +83,6 @@ def _otlp_span_exporter(
             session=session,
         ),
         failures,
-        on_error,
         capture=capture,
         probe=capture_probe(capture, session, endpoint, headers, timeout, "resourceSpans"),
     )
@@ -157,7 +155,7 @@ class TelemetrySpanProcessor(SpanProcessor):
 
         if span_exporter is None:
             exporter = _otlp_span_exporter(
-                config.api_key, config.base_url, _EXPORTER_TIMEOUT_S, failures, on_error
+                config.api_key, config.base_url, _EXPORTER_TIMEOUT_S, failures
             )
             if exporter is None:
                 return
