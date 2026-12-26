@@ -4,9 +4,10 @@ import {
   type PushMetricExporter,
   type ResourceMetrics,
 } from "@opentelemetry/sdk-metrics";
-import { InMemorySpanExporter } from "@opentelemetry/sdk-trace-base";
+import { InMemorySpanExporter, type ReadableSpan } from "@opentelemetry/sdk-trace-base";
+import { expect } from "vitest";
 
-import { type ClientOverrides, init, type TelemetryClient } from "../src/client.ts";
+import { type ClientOverrides, flush, init, type TelemetryClient } from "../src/client.ts";
 import type { TelemetryOptions } from "../src/config.ts";
 
 export interface Setup {
@@ -33,6 +34,46 @@ export function setup(options?: TelemetryOptions, overrides?: ClientOverrides): 
   );
 
   return { client, spans, logs };
+}
+
+export async function finishedSpans(
+  exporter: InMemorySpanExporter,
+  expectedCount: number,
+): Promise<ReadableSpan[]> {
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    await flush();
+    const spans = exporter.getFinishedSpans();
+
+    if (spans.length === expectedCount) return spans;
+
+    if (spans.length > expectedCount) expect(spans).toHaveLength(expectedCount);
+    await Promise.resolve();
+  }
+
+  expect(exporter.getFinishedSpans()).toHaveLength(expectedCount);
+
+  return exporter.getFinishedSpans();
+}
+
+export async function exportedSpan(exporter: InMemorySpanExporter): Promise<ReadableSpan> {
+  const spans = await finishedSpans(exporter, 1);
+
+  return spans[0]!;
+}
+
+export function jsonAttr<T>(span: ReadableSpan, key: string): T {
+  const value = span.attributes[key];
+  expect(String(value)).toBe(value);
+
+  return JSON.parse(String(value)) as T;
+}
+
+export async function collectStream(stream: AsyncIterable<unknown>): Promise<unknown[]> {
+  const chunks: unknown[] = [];
+
+  for await (const chunk of stream) chunks.push(chunk);
+
+  return chunks;
 }
 
 /**
