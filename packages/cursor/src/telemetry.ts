@@ -8,13 +8,8 @@ import {
 } from "@telemetry-dev/sdk";
 
 import { ensureInit, type ClientOverrides, type TelemetryDevCursorOptions } from "./config.ts";
+import { asRecord, readString, type JsonRecord, type JsonValue } from "./json.ts";
 import { createTitleLookup } from "./titles.ts";
-
-type JsonValue = string | number | boolean | null | undefined | Date | JsonValue[] | JsonRecord;
-
-interface JsonRecord {
-  [key: string]: JsonValue;
-}
 
 /** Hook events forwarded to the daemon; see `install.ts` for the hooks.json wiring. */
 export const HOOK_EVENTS = [
@@ -89,18 +84,6 @@ interface TaskWait {
   type?: string;
   task?: string;
   claimedBy?: string;
-}
-
-function asRecord<T>(value: T): JsonRecord | undefined {
-  return value !== null && !(value instanceof Function) && Object(value) === value
-    ? (value as JsonRecord)
-    : undefined;
-}
-
-function readString<T>(value: T): string | undefined {
-  const raw: unknown = value;
-
-  return String(raw) === raw ? raw : undefined;
 }
 
 function str(record: JsonRecord, key: string): string | undefined {

@@ -19,13 +19,8 @@ import { setTimeout as sleep } from "node:timers/promises";
 
 import { configPath, readConfigFile } from "./config.ts";
 import { socketPath, tryLock, unlock } from "./daemon.ts";
+import type { JsonRecord } from "./json.ts";
 import { HOOK_EVENTS } from "./telemetry.ts";
-
-type JsonValue = string | number | boolean | null | undefined | JsonValue[] | JsonRecord;
-
-interface JsonRecord {
-  [key: string]: JsonValue;
-}
 
 interface HookEntry extends JsonRecord {
   command: string;
@@ -295,7 +290,6 @@ function writeHooks<T>(path: string, value: T): void {
 /** Writes a temp file and renames it, so that a crash never leaves a cut file. */
 function writeJsonFile<T>(path: string, value: T, mode: number): void {
   const dir = dirname(path);
-  mkdirSync(dir, { recursive: true });
   const current = lstatSync(path, { throwIfNoEntry: false });
 
   if (current && !current.isFile()) {

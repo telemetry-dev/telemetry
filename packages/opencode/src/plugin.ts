@@ -71,17 +71,13 @@ type PendingTool = {
 function stringField(record: JsonObject | undefined, key: string): string | undefined {
   const value = record?.[key];
 
-  if (value instanceof Object) return undefined;
-  const parsed = String(value);
-
-  return parsed === value && parsed.length > 0 ? parsed : undefined;
+  return typeof value === "string" && value.length > 0 ? value : undefined;
 }
 
 function numberField(record: JsonObject | undefined, key: string): number | undefined {
   const value = record?.[key];
-  const parsed = Number(value);
 
-  return parsed === value && Number.isFinite(parsed) ? parsed : undefined;
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
 }
 
 type AppLog = (options: { body: object }) => Promise<unknown>;
@@ -205,7 +201,7 @@ export function telemetryDevPlugin(
     const { agentName: configuredAgentName, ...sdkOptions } = mergedOptions;
 
     const agentName =
-      String(configuredAgentName) === configuredAgentName && configuredAgentName.length > 0
+      typeof configuredAgentName === "string" && configuredAgentName.length > 0
         ? configuredAgentName
         : "opencode";
 
@@ -214,11 +210,7 @@ export function telemetryDevPlugin(
     const onError = sdkOptions.onError ?? opencodeLog(input);
     const logLevel = sdkOptions.logLevel ?? "silent";
 
-    try {
-      ensureInit({ ...sdkOptions, logLevel, onError }, overrides);
-    } catch (error) {
-      reportError(onError, error);
-    }
+    ensureInit({ ...sdkOptions, logLevel, onError }, overrides);
 
     const agentSpans = new Map<string, SpanHandle>();
     /** Open assistant-message chat spans, keyed by messageID. */
@@ -262,6 +254,19 @@ export function telemetryDevPlugin(
       });
     }
 
+    function startToolSpan(call: PendingTool, output?: JsonValue): SpanHandle {
+      return startSpan(`execute_tool ${call.tool}`, {
+        type: "tool",
+        parent: chatBySession.get(call.sessionID) ?? agentSpans.get(call.sessionID),
+        startTime: call.startedAt,
+        toolName: call.tool,
+        toolCallId: call.callID,
+        input: call.args,
+        output,
+        attributes: conversationAttributes(call.sessionID),
+      });
+    }
+
     /** Closes a session's open chat spans when the session settles without completing them. */
     function endOpenChats(sessionID: string, failure?: SessionFailure): void {
       for (const [messageID, open] of openChats) {
@@ -287,16 +292,7 @@ export function telemetryDevPlugin(
         if (pending.sessionID !== sessionID) continue;
         pendingTools.delete(key);
 
-        const span = startSpan(`execute_tool ${pending.tool}`, {
-          type: "tool",
-          parent: chatBySession.get(sessionID) ?? agentSpans.get(sessionID),
-          startTime: pending.startedAt,
-          toolName: pending.tool,
-          toolCallId: pending.callID,
-          input: pending.args,
-          attributes: conversationAttributes(sessionID),
-        });
-
+        const span = startToolSpan(pending);
         span.end({ error: sessionError(span, failure) });
       }
     }
@@ -454,14 +450,12 @@ export function telemetryDevPlugin(
               if (partID) toolCallByPart.get(sessionID)?.delete(partID);
               const timing = asJsonObject(state?.time);
 
-              const span = startSpan(`execute_tool ${tool}`, {
-                type: "tool",
-                parent: chatBySession.get(sessionID) ?? agentSpans.get(sessionID),
-                startTime: pending.startedAt ?? numberField(timing, "start"),
-                toolName: tool,
-                toolCallId: callID,
-                input: state?.input,
-                attributes: conversationAttributes(sessionID),
+              const span = startToolSpan({
+                sessionID,
+                callID,
+                tool,
+                args: state?.input,
+                startedAt: pending.startedAt,
               });
 
               span.end({
@@ -577,22 +571,16 @@ export function telemetryDevPlugin(
           const mappedCallID = toolCallByPart.get(input.sessionID)?.get(input.callID);
           toolCallByPart.get(input.sessionID)?.delete(input.callID);
 
-          const span = startSpan(`execute_tool ${input.tool}`, {
-            type: "tool",
-            parent: chatBySession.get(input.sessionID) ?? agentSpans.get(input.sessionID),
-            startTime: pending?.startedAt ?? Date.now(),
-            toolName: input.tool,
-            toolCallId: pending?.callID ?? mappedCallID ?? input.callID,
-            input: input.args ?? pending?.args,
-            output: {
-              title: output.title,
-              output: output.output,
-              metadata: output.metadata,
+          startToolSpan(
+            {
+              sessionID: input.sessionID,
+              callID: pending?.callID ?? mappedCallID ?? input.callID,
+              tool: input.tool,
+              args: input.args ?? pending?.args,
+              startedAt: pending?.startedAt ?? Date.now(),
             },
-            attributes: conversationAttributes(input.sessionID),
-          });
-
-          span.end();
+            { title: output.title, output: output.output, metadata: output.metadata },
+          ).end();
         } catch (error) {
           reportError(onError, error);
         }
@@ -617,17 +605,9 @@ export function telemetryDevPlugin(
           // deferred session.error instead of ending spans as merely incomplete.
           for (const [sessionID, failure] of pendingErrors) endPendingTools(sessionID, failure);
 
-          for (const [messageID, open] of openChats) {
-            const failure = pendingErrors.get(open.sessionID);
-            open.span.end({
-              systemInstructions: systemFor(open),
-              error: sessionError(open.span, failure),
-              finishReason: failure ? undefined : "incomplete",
-            });
-            openChats.delete(messageID);
+          for (const { sessionID } of openChats.values()) {
+            endOpenChats(sessionID, pendingErrors.get(sessionID));
           }
-
-          chatBySession.clear();
 
           for (const [sessionID, span] of agentSpans) {
             const failure = pendingErrors.get(sessionID);

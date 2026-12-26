@@ -7,7 +7,7 @@ import {
   type SpanExportPolicy,
 } from "eve/instrumentation/otel";
 
-import { isAiScope } from "./config.ts";
+import { isAiScope, reportError } from "./config.ts";
 
 type RuntimeContext = ReturnType<NonNullable<OtelIntegrationOptions["runtimeContext"]>>;
 
@@ -36,14 +36,6 @@ export interface TelemetryDevOtelIntegrationOptions extends Omit<
    * the `user.id` this integration adds.
    */
   runtimeContext?: (input: InstrumentationModelStartedInput) => RuntimeContext;
-}
-
-function reportError(onError: ((error: Error) => void) | undefined, error: unknown): void {
-  try {
-    onError?.(error instanceof Error ? error : new Error(String(error)));
-  } catch {
-    // instrumentation callbacks must never fail an Eve turn.
-  }
 }
 
 /**

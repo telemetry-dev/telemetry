@@ -14,7 +14,10 @@ import { afterEach, expect, test, vi } from "vitest";
 import { wrapEveClient } from "../src/client.ts";
 import { resetForTesting } from "../src/config.ts";
 import { telemetryDevHook } from "../src/hook.ts";
-import { telemetryDevOtelIntegration } from "../src/otel.ts";
+import {
+  telemetryDevOtelIntegration,
+  type TelemetryDevOtelIntegrationOptions,
+} from "../src/otel.ts";
 
 interface Exporters extends ClientOverrides {
   logs: InMemoryLogRecordExporter;
@@ -128,16 +131,12 @@ test("server integration merges the caller's runtime context over user.id and su
   expect(errors).toEqual(["bad context"]);
 });
 
-test.each([
-  { name: "default", options: {}, exported: ["invoke_agent support", "ai.streamText", "sdk-span"] },
-  {
-    name: "custom",
-    options: { spanFilter: (span: ReadableSpan) => span.instrumentationScope.name === "workflow" },
-    exported: ["step.execute"],
-  },
-])("server integration exports spans by the $name filter", async ({ options, exported }) => {
-  const sent: string[] = [];
-  const bodies: string[] = [];
+/** The requests that telemetry.dev receives for the spans that `record` starts. */
+async function exportedBy(
+  options: TelemetryDevOtelIntegrationOptions,
+  record: (provider: BasicTracerProvider) => void,
+): Promise<Array<{ url: string; body: string }>> {
+  const requests: Array<{ url: string; body: string }> = [];
 
   const integration = telemetryDevOtelIntegration({
     apiKey: "td_live_test",
@@ -146,8 +145,10 @@ test.each([
     metrics: false,
     fetch: async (input, init) => {
       if (!new Headers(init?.headers).has("x-telemetry-dev-capture-probe")) {
-        sent.push(requestUrl(input));
-        bodies.push(Buffer.from(init?.body as Uint8Array).toString("latin1"));
+        requests.push({
+          url: requestUrl(input),
+          body: Buffer.from(init?.body as Uint8Array).toString("latin1"),
+        });
       }
 
       return new Response(null, { status: 200 });
@@ -160,21 +161,40 @@ test.each([
   });
 
   try {
-    provider.getTracer("eve.agent").startSpan("invoke_agent support").end();
-    provider.getTracer("gen_ai").startSpan("ai.streamText").end();
-    provider.getTracer("@telemetry-dev/sdk").startSpan("sdk-span").end();
-    provider.getTracer("workflow").startSpan("step.execute").end();
-    provider.getTracer("eve.channel").startSpan("POST /eve/v1/session").end();
+    record(provider);
     await provider.forceFlush();
   } finally {
     await provider.shutdown();
   }
 
+  return requests;
+}
+
+test.each([
+  { name: "default", options: {}, exported: ["invoke_agent support", "ai.streamText", "sdk-span"] },
+  {
+    name: "custom",
+    options: { spanFilter: (span: ReadableSpan) => span.instrumentationScope.name === "workflow" },
+    exported: ["step.execute"],
+  },
+])("server integration exports spans by the $name filter", async ({ options, exported }) => {
+  const requests = await exportedBy(options, (provider) => {
+    provider.getTracer("eve.agent").startSpan("invoke_agent support").end();
+    provider.getTracer("gen_ai").startSpan("ai.streamText").end();
+    provider.getTracer("@telemetry-dev/sdk").startSpan("sdk-span").end();
+    provider.getTracer("workflow").startSpan("step.execute").end();
+    provider.getTracer("eve.channel").startSpan("POST /eve/v1/session").end();
+  });
+
   // Each exported span is one immediate export request; span names are plain strings in the
   // protobuf body.
-  expect(sent).toEqual(Array(exported.length).fill("https://ingest.test/v1/traces"));
+  expect(requests.map((request) => request.url)).toEqual(
+    Array(exported.length).fill("https://ingest.test/v1/traces"),
+  );
   const names = ["invoke_agent support", "ai.streamText", "sdk-span", "step.execute", "POST /eve"];
-  expect(names.filter((name) => bodies.some((body) => body.includes(name)))).toEqual(exported);
+  expect(names.filter((name) => requests.some(({ body }) => body.includes(name)))).toEqual(
+    exported,
+  );
 });
 
 test.each([
@@ -183,30 +203,7 @@ test.each([
 ])(
   "server integration still removes content that the 0.x $name switch turned off",
   async ({ option }) => {
-    const bodies: string[] = [];
-
-    const integration = telemetryDevOtelIntegration({
-      apiKey: "td_live_test",
-      baseUrl: "https://ingest.test",
-      exportMode: "immediate",
-      metrics: false,
-      ...option,
-      fetch: async (_input, init) => {
-        if (!new Headers(init?.headers).has("x-telemetry-dev-capture-probe")) {
-          bodies.push(Buffer.from(init?.body as Uint8Array).toString("latin1"));
-        }
-
-        return new Response(null, { status: 200 });
-      },
-    });
-
-    const provider = new BasicTracerProvider({
-      spanProcessors: integration.spanProcessors.filter(
-        (processor) => typeof processor !== "string",
-      ),
-    });
-
-    try {
+    const requests = await exportedBy(option, (provider) => {
       provider
         .getTracer("eve.agent")
         .startSpan("invoke_agent support", {
@@ -216,14 +213,11 @@ test.each([
           },
         })
         .end();
-      await provider.forceFlush();
-    } finally {
-      await provider.shutdown();
-    }
+    });
 
-    expect(bodies).toHaveLength(1);
-    expect(bodies[0]).not.toContain("the prompt");
-    expect(bodies[0]).toContain("the reply");
+    expect(requests).toHaveLength(1);
+    expect(requests[0]!.body).not.toContain("the prompt");
+    expect(requests[0]!.body).toContain("the reply");
   },
 );
 
@@ -500,6 +494,11 @@ function settled(
   ];
 }
 
+const completedTurn = (id: string, turnId: string) => ({
+  id,
+  lines: turnLines(id, turnId, settled(id, turnId, { outcome: "completed" }, "handled")),
+});
+
 const content = (runId: string, text: string, phase: string, finishReason = "stop"): Line[] => [
   {
     progress: {
@@ -691,14 +690,7 @@ test("wrapped client traces each turn of an idle-created session, and respond() 
   const { posts } = stubEve([
     { id: "d0", lines: [] },
     { id: "d1", lines: turnLines("d1", "turn_0", [waiting]) },
-    {
-      id: "d2",
-      lines: turnLines(
-        "d2",
-        "turn_1",
-        settled("d2", "turn_1", { outcome: "completed" }, "handled"),
-      ),
-    },
+    completedTurn("d2", "turn_1"),
   ]);
   const exporters = makeExporters();
 
@@ -907,16 +899,7 @@ test("wrapped client records a turn's structured result as its output", async ()
 
 test("wrapped client does not read the session when telemetry has no API key", async () => {
   vi.stubEnv("TELEMETRY_DEV_API_KEY", "");
-  stubEve([
-    {
-      id: "d1",
-      lines: turnLines(
-        "d1",
-        "turn_0",
-        settled("d1", "turn_0", { outcome: "completed" }, "handled"),
-      ),
-    },
-  ]);
+  stubEve([completedTurn("d1", "turn_0")]);
   const client = wrapEveClient(new Client({ baseUrl: "https://eve.test" }), telemetryOptions());
 
   await client.sessions.create({ message: "hi" });
@@ -955,24 +938,7 @@ test("wrapped client reads a turn with the request's own headers", async () => {
 });
 
 test("wrapped client starts each turn's read where its last read of the session stopped", async () => {
-  const { reads } = stubEve([
-    {
-      id: "d1",
-      lines: turnLines(
-        "d1",
-        "turn_0",
-        settled("d1", "turn_0", { outcome: "completed" }, "handled"),
-      ),
-    },
-    {
-      id: "d2",
-      lines: turnLines(
-        "d2",
-        "turn_1",
-        settled("d2", "turn_1", { outcome: "completed" }, "handled"),
-      ),
-    },
-  ]);
+  const { reads } = stubEve([completedTurn("d1", "turn_0"), completedTurn("d2", "turn_1")]);
   const exporters = makeExporters();
 
   // The caller never reads, so its own cursor stays at the start of the session.
@@ -989,24 +955,7 @@ test("wrapped client starts each turn's read where its last read of the session 
 });
 
 test("wrapped client traces the turns eve's SessionStore sends after the first", async () => {
-  const { posts } = stubEve([
-    {
-      id: "d1",
-      lines: turnLines(
-        "d1",
-        "turn_0",
-        settled("d1", "turn_0", { outcome: "completed" }, "handled"),
-      ),
-    },
-    {
-      id: "d2",
-      lines: turnLines(
-        "d2",
-        "turn_1",
-        settled("d2", "turn_1", { outcome: "completed" }, "handled"),
-      ),
-    },
-  ]);
+  const { posts } = stubEve([completedTurn("d1", "turn_0"), completedTurn("d2", "turn_1")]);
   const exporters = makeExporters();
   const store = new SessionStore({ client: wrapClient(exporters) });
 
@@ -1028,21 +977,7 @@ test.each([
   },
   {
     name: "a read the server rejects",
-    stub: () =>
-      stubEve(
-        [
-          {
-            id: "d1",
-            lines: turnLines(
-              "d1",
-              "turn_0",
-              settled("d1", "turn_0", { outcome: "completed" }, "handled"),
-            ),
-          },
-        ],
-        202,
-        "Bearer only-this",
-      ),
+    stub: () => stubEve([completedTurn("d1", "turn_0")], 202, "Bearer only-this"),
     code: "stream_failed",
   },
 ])("wrapped client names $name", async ({ stub, code }) => {

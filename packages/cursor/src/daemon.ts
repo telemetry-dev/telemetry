@@ -18,13 +18,8 @@ import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 
 import { fileConfig } from "./config.ts";
+import { readString, type JsonRecord } from "./json.ts";
 import { createCursorTelemetry, type CursorTelemetry } from "./telemetry.ts";
-
-type JsonValue = string | number | boolean | null | undefined | JsonValue[] | JsonRecord;
-
-interface JsonRecord {
-  [key: string]: JsonValue;
-}
 
 /** Exit after this long without events once every turn has settled. */
 const IDLE_MS = 15 * 60 * 1000;
@@ -239,29 +234,21 @@ export function tryLock(path: string, ownerMustExit = false): string | undefined
   mkdirSync(pending, { mode: 0o700 });
   writeFileSync(join(pending, owner), "", { flag: "wx", mode: 0o600 });
 
-  try {
+  const claim = (): boolean => {
     try {
       renameSync(pending, lock);
 
-      return owner;
+      return true;
     } catch (error) {
-      const code = errorCode(error);
-
-      if (!lockHeld(code)) throw error;
-    }
-
-    if (!clearStaleLock(lock, ownerMustExit)) return undefined;
-
-    try {
-      renameSync(pending, lock);
-
-      return owner;
-    } catch (error) {
-      const code = errorCode(error);
-
-      if (lockHeld(code)) return undefined;
+      if (lockHeld(errorCode(error))) return false;
       throw error;
     }
+  };
+
+  try {
+    const claimed = claim() || (clearStaleLock(lock, ownerMustExit) && claim());
+
+    return claimed ? owner : undefined;
   } finally {
     rmSync(pending, { recursive: true, force: true });
   }
@@ -280,8 +267,6 @@ function clearStaleLock(lock: string, ownerMustExit: boolean): boolean {
 
   if (entries.length === 1) {
     const entry = entries[0];
-
-    if (!entry) return false;
     const held = join(lock, entry);
     let mtimeMs: number;
 
@@ -351,11 +336,8 @@ export function unlock(path: string, owner: string): void {
   }
 }
 
-function errorCode<T>(error: T): string | undefined {
-  if (error === null || error instanceof Function || Object(error) !== error) return undefined;
-  const value = error as T & { code?: JsonValue };
-
-  return "code" in value ? readString(value.code) : undefined;
+function errorCode(error: unknown): string | undefined {
+  return error instanceof Error && "code" in error ? readString(error.code) : undefined;
 }
 
 function bind(server: Server, path: string): Promise<void> {
@@ -448,10 +430,4 @@ function replayed(event: JsonRecord, seenIds: Set<string>): boolean {
   }
 
   return false;
-}
-
-function readString<T>(value: T): string | undefined {
-  const raw: unknown = value;
-
-  return String(raw) === raw ? raw : undefined;
 }

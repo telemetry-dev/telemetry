@@ -63,8 +63,6 @@ type JsonValue =
   | JsonValue[]
   | { [key: string]: JsonValue };
 
-type Attrs = { [key: string]: JsonValue };
-
 type JsonRecord = { [key: string]: JsonValue };
 
 function asRecord(value: JsonValue): JsonRecord | undefined {
@@ -76,27 +74,13 @@ function asRecord(value: JsonValue): JsonRecord | undefined {
 function stringField(record: JsonRecord | undefined, key: string): string | undefined {
   const value = record?.[key];
 
-  if (value === undefined || value === null || value.constructor !== String || value === "")
-    return undefined;
-
-  return value as string;
+  return typeof value === "string" && value !== "" ? value : undefined;
 }
 
 function numberField(record: JsonRecord | undefined, key: string): number | undefined {
   const value = record?.[key];
 
-  if (value === undefined || value === null || value.constructor !== Number) return undefined;
-  const number = value as number;
-
-  return Number.isFinite(number) ? number : undefined;
-}
-
-function booleanField(record: JsonRecord | undefined, key: string): boolean | undefined {
-  const value = record?.[key];
-
-  if (value === undefined || value === null || value.constructor !== Boolean) return undefined;
-
-  return value as boolean;
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
 }
 
 function reportError(onError: ((error: Error) => void) | undefined, cause: unknown): void {
@@ -120,16 +104,8 @@ function textContent(content: JsonValue): string | undefined {
 
   for (const block of content) {
     const record = asRecord(block);
-    const text = record?.text;
 
-    if (
-      record?.type === "text" &&
-      text !== undefined &&
-      text !== null &&
-      text.constructor === String
-    ) {
-      parts.push(text as string);
-    }
+    if (record?.type === "text" && typeof record.text === "string") parts.push(record.text);
   }
 
   return parts.length > 0 ? parts.join("\n") : undefined;
@@ -199,23 +175,14 @@ export function telemetryDevExtension(
       ((error: Error) => pi.logger?.error("telemetry.dev error", { error: inspect(error) }));
     const logLevel = sdkOptions.logLevel ?? "silent";
 
-    try {
-      ensureInit({ ...sdkOptions, logLevel, onError }, overrides);
-    } catch (error) {
-      reportError(onError, error);
-    }
+    ensureInit({ ...sdkOptions, logLevel, onError }, overrides);
 
     /** Calls through `pi` so the host's `on` keeps its `this` binding. */
     function register<E extends JsonValue>(
       event: string,
       handler: (event: E, ctx: TelemetryDevExtensionContext) => void | Promise<void>,
     ): void {
-      const registerEvent = pi.on.bind(pi) as (
-        event: string,
-        handler: (event: E, ctx: TelemetryDevExtensionContext) => void | Promise<void>,
-      ) => void;
-
-      registerEvent(event, handler);
+      pi.on(event as never, handler as never);
     }
 
     let agentSpan: SpanHandle | undefined;
@@ -230,7 +197,7 @@ export function telemetryDevExtension(
       return {
         "gen_ai.conversation.id": sessionId(ctx),
         "gen_ai.agent.name": agentName,
-      } satisfies Attrs;
+      } satisfies JsonRecord;
     }
 
     function emit(
@@ -238,7 +205,7 @@ export function telemetryDevExtension(
       ctx: TelemetryDevExtensionContext,
       level: LogLevel,
       message: string,
-      attributes: Attrs = {},
+      attributes: JsonRecord = {},
     ): void {
       log(message, { level, eventName, attributes: { ...baseAttributes(ctx), ...attributes } });
     }
@@ -267,25 +234,19 @@ export function telemetryDevExtension(
 
     function on<E extends JsonValue>(
       event: string,
-      handler: (event: E, ctx: TelemetryDevExtensionContext) => void | Promise<void>,
+      handler: (event: E, ctx: TelemetryDevExtensionContext) => void,
     ): void {
       register<E>(event, (payload, ctx) => {
         try {
-          return handler(payload, ctx);
+          handler(payload, ctx);
         } catch (error) {
           reportError(onError, error);
-
-          return undefined;
         }
       });
     }
 
-    register("before_agent_start", (event: { prompt?: JsonValue }) => {
-      try {
-        pendingPrompt = stringField(event, "prompt");
-      } catch (error) {
-        reportError(onError, error);
-      }
+    on("before_agent_start", (event: { prompt?: JsonValue }) => {
+      pendingPrompt = stringField(event, "prompt");
     });
 
     on("agent_start", (_event, ctx) => {
@@ -326,13 +287,9 @@ export function telemetryDevExtension(
       }
 
       const messages = Array.isArray(event.messages) ? event.messages : [];
-      let lastAssistant: JsonRecord | undefined;
-
-      for (const message of messages) {
-        const record = asRecord(message);
-
-        if (record?.role === "assistant") lastAssistant = record;
-      }
+      const lastAssistant = messages
+        .map(asRecord)
+        .findLast((message) => message?.role === "assistant");
 
       if (lastAssistant) {
         const eventMessageKey = assistantMessageKey(lastAssistant);
@@ -494,8 +451,7 @@ export function telemetryDevExtension(
         },
         ctx,
       ) => {
-        const record = asRecord(event);
-        const errorMessage = stringField(record, "errorMessage");
+        const errorMessage = stringField(asRecord(event), "errorMessage");
         emit(
           "auto_compaction_end",
           ctx,
@@ -503,8 +459,8 @@ export function telemetryDevExtension(
           errorMessage ? `Auto-compaction failed: ${errorMessage}` : "Auto-compaction completed",
           {
             "omp.compaction.action": event.action,
-            "omp.compaction.aborted": booleanField(record, "aborted"),
-            "omp.compaction.skipped": booleanField(record, "skipped"),
+            "omp.compaction.aborted": event.aborted,
+            "omp.compaction.skipped": event.skipped,
           },
         );
       },

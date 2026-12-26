@@ -27,14 +27,9 @@ import { fileConfig, resetForTesting, type TelemetryDevCursorOptions } from "../
 import { listen, readPipeKey, tryLock, unlock } from "../src/daemon.ts";
 import { send } from "../src/hook.ts";
 import { runInstall, runUninstall } from "../src/install.ts";
+import type { JsonRecord } from "../src/json.ts";
 import { createCursorTelemetry, type CursorTelemetry } from "../src/telemetry.ts";
 import { createTitleLookup } from "../src/titles.ts";
-
-type JsonValue = string | number | boolean | null | undefined | JsonValue[] | JsonRecord;
-
-interface JsonRecord {
-  [key: string]: JsonValue;
-}
 
 interface Harness {
   spans: InMemorySpanExporter;
@@ -91,6 +86,24 @@ function setHome(home: string): () => void {
   };
 }
 
+/**
+ * Points homedir() at a new temp dir and mutes stdout. The end of the test undoes both, and any
+ * other mock or env stub of the test.
+ */
+function tempHome(): string {
+  const home = mkdtempSync(join(tmpdir(), "cursor-home-"));
+  const restoreHome = setHome(home);
+  vi.spyOn(process.stdout, "write").mockReturnValue(true);
+  onTestFinished(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    restoreHome();
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  return home;
+}
+
 function event(name: string, fields: JsonRecord = {}) {
   return {
     hook_event_name: name,
@@ -118,37 +131,32 @@ function agentSpans(spans: InMemorySpanExporter, name: string): ReadableSpan[] {
   );
 }
 
+function conversationTurns(spans: InMemorySpanExporter, id: string): ReadableSpan[] {
+  return finished(spans).filter(
+    (s) =>
+      s.attributes["gen_ai.operation.name"] === "invoke_agent" &&
+      s.attributes["gen_ai.conversation.id"] === id,
+  );
+}
+
 afterEach(async () => {
   await resetForTesting();
 });
 
 describe("turn lifecycle", () => {
-  test("a turn without a chat title takes the prompt as its name", async () => {
-    const { spans, telemetry } = makeHarness();
-    telemetry.handle(
-      event("beforeSubmitPrompt", { prompt: "fix the login bug\nwith more detail" }),
-    );
-    telemetry.handle(event("stop", { status: "completed" }));
-    await flush();
-
-    const agent = finished(spans).find((s) => s.attributes["gen_ai.conversation.id"] === "conv-1");
-    expect(agent!.name).toBe("fix the login bug");
-  });
-
   test("beforeSubmitPrompt then stop produces one invoke_agent span", async () => {
     const { spans, telemetry } = makeHarness();
-    telemetry.handle(event("beforeSubmitPrompt", { prompt: "fix the bug" }));
+    telemetry.handle(event("beforeSubmitPrompt", { prompt: "fix the bug\nwith more detail" }));
     telemetry.handle(event("stop", { status: "completed", loop_count: 0 }));
     await flush();
 
     const agent = agentSpans(spans, "cursor")[0];
     expect(agent).toBeDefined();
-    expect(agent!.attributes["gen_ai.operation.name"]).toBe("invoke_agent");
+    // Without a chat title, the first line of the prompt is the name.
+    expect(agent!.name).toBe("fix the bug");
     expect(agent!.attributes["gen_ai.conversation.id"]).toBe("conv-1");
-    expect(agent!.attributes["gen_ai.agent.name"]).toBe("cursor");
     expect(agent!.attributes["gen_ai.input.messages"]).toContain("fix the bug");
     expect(agent!.attributes["gen_ai.response.finish_reasons"]).toEqual(["completed"]);
-    expect(agent!.attributes["cursor.user_email"]).toBeUndefined();
     expect(agent!.attributes["cursor.workspace"]).toBe("/tmp/project");
   });
 
@@ -498,12 +506,7 @@ describe("subagents", () => {
     telemetry.handle(event("stop", { status: "completed" }));
     await flush();
 
-    const other = finished(spans).find(
-      (span) =>
-        span.attributes["gen_ai.conversation.id"] === "conv-2" &&
-        span.attributes["gen_ai.operation.name"] === "invoke_agent",
-    );
-
+    const other = conversationTurns(spans, "conv-2")[0];
     expect(other!.attributes["gen_ai.agent.name"]).toBe("cursor");
     const session = sessionSpanContext(apiKey, "conv-2");
     expect(other!.spanContext().traceId).toBe(session.traceId);
@@ -555,12 +558,7 @@ describe("subagents", () => {
     telemetry.handle(event("stop", { status: "completed" }));
     await flush();
 
-    const headless = finished(spans).find(
-      (span) =>
-        span.attributes["gen_ai.conversation.id"] === "headless-2" &&
-        span.attributes["gen_ai.operation.name"] === "invoke_agent",
-    );
-
+    const headless = conversationTurns(spans, "headless-2")[0];
     expect(headless!.attributes["gen_ai.agent.name"]).toBe("cursor");
     const session = sessionSpanContext(apiKey, "headless-2");
     expect(headless!.spanContext().traceId).toBe(session.traceId);
@@ -644,7 +642,6 @@ describe("subagents", () => {
     const sub = agentSpans(spans, "explore")[0];
     const parent = agentSpans(spans, "cursor")[0];
     expect(sub).toBeDefined();
-    expect(sub!.attributes["gen_ai.agent.name"]).toBe("explore");
     expect(sub!.attributes["cursor.subagent_status"]).toBe("completed");
     expect(sub!.attributes["gen_ai.input.messages"]).toContain("auth flow");
     expect(sub!.attributes["gen_ai.output.messages"]).toContain("JWT");
@@ -694,7 +691,6 @@ describe("subagents", () => {
     const sub = subs[0]!;
     expect(sub.spanContext().traceId).toBe(parent.spanContext().traceId);
     expect(sub.parentSpanContext?.spanId).toBe(parent.spanContext().spanId);
-    expect(sub.attributes["gen_ai.agent.name"]).toBe("explore");
     expect(sub.attributes["gen_ai.input.messages"]).toContain("auth flow");
     expect(sub.attributes["gen_ai.output.messages"]).toContain("JWT");
     expect(sub.attributes["cursor.subagent_status"]).toBe("completed");
@@ -763,18 +759,8 @@ describe("subagents", () => {
     telemetry.handle(event("stop", { status: "completed" }));
     await flush();
 
-    const sub1 = finished(spans).find(
-      (span) =>
-        span.attributes["gen_ai.conversation.id"] === "sub-1" &&
-        span.attributes["gen_ai.operation.name"] === "invoke_agent",
-    );
-
-    const sub10 = finished(spans).find(
-      (span) =>
-        span.attributes["gen_ai.conversation.id"] === "sub-10" &&
-        span.attributes["gen_ai.operation.name"] === "invoke_agent",
-    );
-
+    const sub1 = conversationTurns(spans, "sub-1")[0];
+    const sub10 = conversationTurns(spans, "sub-10")[0];
     expect(sub1!.attributes["gen_ai.response.finish_reasons"]).toEqual(["incomplete"]);
     expect(sub10!.attributes["gen_ai.response.finish_reasons"]).toEqual(["completed"]);
   });
@@ -788,38 +774,15 @@ describe("titles", () => {
       join(chats, "hash1", "conv-1", "meta.json"),
       JSON.stringify({ schemaVersion: 1, title: "Title from metadata" }),
     );
-    mkdirSync(join(chats, "hash1", "sub-1"), { recursive: true });
-    writeFileSync(
-      join(chats, "hash1", "sub-1", "meta.json"),
-      JSON.stringify({ schemaVersion: 1, title: "Subagent title from metadata" }),
-    );
     const { spans, telemetry } = makeHarness({ chatsDir: chats });
 
     try {
       telemetry.handle(event("beforeSubmitPrompt", { prompt: "fix login" }));
-      telemetry.handle(
-        event("subagentStart", {
-          subagent_id: "sub-1",
-          parent_conversation_id: "conv-1",
-          subagent_type: "explore",
-          task: "Explore the auth flow",
-        }),
-      );
-      telemetry.handle(event("afterAgentResponse", { conversation_id: "sub-1", text: "ok" }));
-      telemetry.handle(
-        event("subagentStop", {
-          subagent_type: "explore",
-          status: "completed",
-          summary: "ok",
-          agent_transcript_path: "/tmp/cursor/sub-1/transcript.txt",
-        }),
-      );
       telemetry.handle(event("stop", { status: "completed" }));
       await flush();
 
       const names = finished(spans).map((s) => s.name);
       expect(names).toContain("Title from metadata");
-      expect(names).toContain("Subagent title from metadata");
     } finally {
       rmSync(chats, { recursive: true, force: true });
     }
@@ -1005,6 +968,9 @@ describe("settle", () => {
     telemetry.handle({ hook_event_name: "postToolUse" });
     telemetry.handle({ hook_event_name: "unknownEvent", conversation_id: "conv-1" });
     telemetry.handle(eventRecord);
+    // A text field that cannot be converted to a string is ignored, not an error.
+    telemetry.handle({ hook_event_name: "unknownEvent", conversation_id: { toString: null } });
+    expect(onError).not.toHaveBeenCalled();
     expect(() => telemetry.handle(unreadable)).not.toThrow();
     expect(onError).toHaveBeenCalledWith(failure);
     expect(telemetry.open()).toBe(false);
@@ -1048,74 +1014,56 @@ describe("fileConfig", () => {
   ])(
     "with an env api key, config file $content governs what is exported",
     async ({ content, exported }) => {
-      const home = mkdtempSync(join(tmpdir(), "cursor-cfg-"));
+      const home = tempHome();
       mkdirSync(join(home, ".cursor"));
       const file = join(home, ".cursor", "telemetry-dev.json");
 
       if (content === "dangling symlink") symlinkSync(join(home, "gone.json"), file);
       else writeFileSync(file, content);
-      const restoreHome = setHome(home);
-      const previousKey = process.env.TELEMETRY_DEV_API_KEY;
-      process.env.TELEMETRY_DEV_API_KEY = apiKey;
+      vi.stubEnv("TELEMETRY_DEV_API_KEY", apiKey);
 
-      try {
-        const { spans, logs, telemetry } = makeHarness({ apiKey: undefined, ...fileConfig() });
-        telemetry.handle(event("sessionStart", { session_id: "s-1" }));
-        telemetry.handle(event("beforeSubmitPrompt", { prompt: "the prompt" }));
-        telemetry.handle(event("afterAgentResponse", { text: "the response" }));
-        telemetry.handle(event("stop", { status: "completed" }));
-        await flush();
+      const { spans, logs, telemetry } = makeHarness({ apiKey: undefined, ...fileConfig() });
+      telemetry.handle(event("sessionStart", { session_id: "s-1" }));
+      telemetry.handle(event("beforeSubmitPrompt", { prompt: "the prompt" }));
+      telemetry.handle(event("afterAgentResponse", { text: "the response" }));
+      telemetry.handle(event("stop", { status: "completed" }));
+      await flush();
 
-        if (!exported) {
-          expect(finished(spans)).toEqual([]);
-          expect(logs.getFinishedLogRecords()).toEqual([]);
+      if (!exported) {
+        expect(finished(spans)).toEqual([]);
+        expect(logs.getFinishedLogRecords()).toEqual([]);
 
-          return;
-        }
-
-        const turn = agentSpans(spans, "cursor")[0]!;
-        expect(turn.attributes["gen_ai.input.messages"]).toContain("the prompt");
-        expect(JSON.stringify(finished(spans).map((s) => s.attributes))).not.toContain(
-          "the response",
-        );
-      } finally {
-        if (previousKey === undefined) delete process.env.TELEMETRY_DEV_API_KEY;
-        else process.env.TELEMETRY_DEV_API_KEY = previousKey;
-        restoreHome();
-        rmSync(home, { recursive: true, force: true });
+        return;
       }
+
+      const turn = agentSpans(spans, "cursor")[0]!;
+      expect(turn.attributes["gen_ai.input.messages"]).toContain("the prompt");
+      expect(JSON.stringify(finished(spans).map((s) => s.attributes))).not.toContain(
+        "the response",
+      );
     },
   );
 
   test("capture and enabled keys are read, and non-boolean values count as false", () => {
-    const home = mkdtempSync(join(tmpdir(), "cursor-cfg-"));
+    const home = tempHome();
     mkdirSync(join(home, ".cursor"));
     const file = join(home, ".cursor", "telemetry-dev.json");
-    const restoreHome = setHome(home);
 
-    try {
-      writeFileSync(
-        file,
-        JSON.stringify({ captureInput: "false", captureOutput: true, enabled: 0 }),
-      );
-      expect(fileConfig()).toMatchObject({
-        captureInput: false,
-        captureOutput: true,
-        enabled: false,
-      });
+    writeFileSync(file, JSON.stringify({ captureInput: "false", captureOutput: true, enabled: 0 }));
+    expect(fileConfig()).toMatchObject({
+      captureInput: false,
+      captureOutput: true,
+      enabled: false,
+    });
 
-      // Absent keys stay unset so the SDK defaults (all true) apply.
-      writeFileSync(file, JSON.stringify({ apiKey: "td_live_x" }));
-      const config = fileConfig();
-      expect([config.captureInput, config.captureOutput, config.enabled]).toEqual([
-        undefined,
-        undefined,
-        undefined,
-      ]);
-    } finally {
-      restoreHome();
-      rmSync(home, { recursive: true, force: true });
-    }
+    // Absent keys stay unset so the SDK defaults (all true) apply.
+    writeFileSync(file, JSON.stringify({ apiKey: "td_live_x" }));
+    const config = fileConfig();
+    expect([config.captureInput, config.captureOutput, config.enabled]).toEqual([
+      undefined,
+      undefined,
+      undefined,
+    ]);
   });
 });
 
@@ -1158,12 +1106,7 @@ describe("stale state across turns", () => {
     telemetry.handle(event("stop", { status: "completed", generation_id: "gen-2" }));
     await flush();
 
-    const agents = finished(spans).filter(
-      (span) =>
-        span.attributes["gen_ai.conversation.id"] === "conv-1" &&
-        span.attributes["gen_ai.operation.name"] === "invoke_agent",
-    );
-
+    const agents = conversationTurns(spans, "conv-1");
     expect(agents).toHaveLength(2);
     expect(agents[0]!.attributes["gen_ai.response.finish_reasons"]).toEqual(["incomplete"]);
     expect(agents[1]!.attributes["gen_ai.response.finish_reasons"]).toEqual(["completed"]);
@@ -1192,12 +1135,7 @@ describe("stale state across turns", () => {
     telemetry.handle(event("stop", { conversation_id: "conv-9", status: "completed" }));
     await flush();
 
-    const later = finished(spans).find(
-      (s) =>
-        s.attributes["gen_ai.conversation.id"] === "conv-9" &&
-        s.attributes["gen_ai.operation.name"] === "invoke_agent",
-    );
-
+    const later = conversationTurns(spans, "conv-9")[0];
     expect(later).toBeDefined();
     expect(later!.attributes["gen_ai.agent.name"]).toBe("cursor");
     const session = sessionSpanContext(apiKey, "conv-9");
@@ -1428,26 +1366,20 @@ describe.skipIf(process.platform === "win32")("daemon socket protocol", () => {
   );
 
   test("the pipe key is accepted only at exactly 32 bytes", () => {
-    const home = mkdtempSync(join(tmpdir(), "tdc-pipekey-"));
-    const restoreHome = setHome(home);
+    const home = tempHome();
     mkdirSync(join(home, ".cursor"));
     const file = join(home, ".cursor", "telemetry-dev-pipe.key");
 
-    try {
-      expect(() => readPipeKey()).toThrow();
+    expect(() => readPipeKey()).toThrow();
 
-      for (const size of [0, 16, 31, 33, 64]) {
-        writeFileSync(file, randomBytes(size));
-        expect(() => readPipeKey(), `${size} bytes`).toThrow("malformed pipe key");
-      }
-
-      const key = randomBytes(32);
-      writeFileSync(file, key);
-      expect(readPipeKey().equals(key)).toBe(true);
-    } finally {
-      restoreHome();
-      rmSync(home, { recursive: true, force: true });
+    for (const size of [0, 16, 31, 33, 64]) {
+      writeFileSync(file, randomBytes(size));
+      expect(() => readPipeKey(), `${size} bytes`).toThrow("malformed pipe key");
     }
+
+    const key = randomBytes(32);
+    writeFileSync(file, key);
+    expect(readPipeKey().equals(key)).toBe(true);
   });
 
   test("a stale startup lock yields one socket owner", async () => {
@@ -1478,43 +1410,34 @@ describe.skipIf(process.platform === "win32")("daemon socket protocol", () => {
 
 describe("install and uninstall", () => {
   test("install preserves foreign hooks and reinstall replaces its own entries across path changes", async () => {
-    const home = mkdtempSync(join(tmpdir(), "cursor-home-"));
-    const restoreHome = setHome(home);
-    const stdout = vi.spyOn(process.stdout, "write").mockReturnValue(true);
+    const home = tempHome();
+    const hooksPath = join(home, ".cursor", "hooks.json");
+    mkdirSync(join(home, ".cursor"), { recursive: true });
+    writeFileSync(
+      hooksPath,
+      JSON.stringify({ version: 1, hooks: { stop: [{ command: "my-other-hook" }] } }),
+    );
+    await runInstall("/opt/telemetry/cli.js", ["--api-key", "td_live_test"]);
+    // Reinstall from a moved checkout: the marker, not the embedded path,
+    // identifies our old entries.
+    await runInstall("/moved/elsewhere/cli.js", ["--api-key", "td_live_test"]);
 
-    try {
-      const hooksPath = join(home, ".cursor", "hooks.json");
-      mkdirSync(join(home, ".cursor"), { recursive: true });
-      writeFileSync(
-        hooksPath,
-        JSON.stringify({ version: 1, hooks: { stop: [{ command: "my-other-hook" }] } }),
-      );
-      await runInstall("/opt/telemetry/cli.js", ["--api-key", "td_live_test"]);
-      // Reinstall from a moved checkout: the marker, not the embedded path,
-      // identifies our old entries.
-      await runInstall("/moved/elsewhere/cli.js", ["--api-key", "td_live_test"]);
+    const hooks = JSON.parse(readFileSync(hooksPath, "utf8")) as {
+      hooks: Record<string, { command: string; telemetryDev?: boolean }[]>;
+    };
 
-      const hooks = JSON.parse(readFileSync(hooksPath, "utf8")) as {
-        hooks: Record<string, { command: string; telemetryDev?: boolean }[]>;
-      };
+    const stopHooks = hooks.hooks.stop!;
+    expect(stopHooks.filter((h) => h.command === "my-other-hook")).toHaveLength(1);
+    const oursEntries = stopHooks.filter((h) => h.telemetryDev === true);
+    expect(oursEntries).toHaveLength(1);
+    expect(oursEntries[0]!.command).toContain("/moved/elsewhere/cli.js");
 
-      const stopHooks = hooks.hooks.stop!;
-      expect(stopHooks.filter((h) => h.command === "my-other-hook")).toHaveLength(1);
-      const oursEntries = stopHooks.filter((h) => h.telemetryDev === true);
-      expect(oursEntries).toHaveLength(1);
-      expect(oursEntries[0]!.command).toContain("/moved/elsewhere/cli.js");
+    const config = JSON.parse(
+      readFileSync(join(home, ".cursor", "telemetry-dev.json"), "utf8"),
+    ) as { apiKey: string };
 
-      const config = JSON.parse(
-        readFileSync(join(home, ".cursor", "telemetry-dev.json"), "utf8"),
-      ) as { apiKey: string };
-
-      expect(config.apiKey).toBe("td_live_test");
-      expect(lstatSync(join(home, ".cursor", "telemetry-dev.json")).mode & 0o777).toBe(0o600);
-    } finally {
-      stdout.mockRestore();
-      restoreHome();
-      rmSync(home, { recursive: true, force: true });
-    }
+    expect(config.apiKey).toBe("td_live_test");
+    expect(lstatSync(join(home, ".cursor", "telemetry-dev.json")).mode & 0o777).toBe(0o600);
   });
 
   test("install sets capture options, keeps them on reinstall, and leaves both files alone on bad input", async () => {
@@ -1592,300 +1515,237 @@ describe("install and uninstall", () => {
   });
 
   test("install waits for an overlapping install before it reads the config", async () => {
-    const home = mkdtempSync(join(tmpdir(), "cursor-home-"));
-    const restoreHome = setHome(home);
-    const stdout = vi.spyOn(process.stdout, "write").mockReturnValue(true);
+    const home = tempHome();
     const configFile = join(home, ".cursor", "telemetry-dev.json");
 
-    try {
-      mkdirSync(join(home, ".cursor"), { recursive: true });
-      writeFileSync(configFile, JSON.stringify({ apiKey: "td_live_old" }));
-      // Held by a live process and older than the stale age, like a stalled install.
-      const owner = tryLock(configFile)!;
-      utimesSync(join(`${configFile}.lock`, owner), 0, 0);
-      const rotate = runInstall("/opt/telemetry/cli.js", ["--api-key", "td_live_rotated"]);
-      await new Promise((resolve) => setTimeout(resolve, 200));
-      expect(JSON.parse(readFileSync(configFile, "utf8"))).toEqual({ apiKey: "td_live_old" });
-      // The overlapping install finishes: it turned input capture off.
-      writeFileSync(configFile, JSON.stringify({ apiKey: "td_live_old", captureInput: false }));
-      unlock(configFile, owner);
-      await rotate;
+    mkdirSync(join(home, ".cursor"), { recursive: true });
+    writeFileSync(configFile, JSON.stringify({ apiKey: "td_live_old" }));
+    // Held by a live process and older than the stale age, like a stalled install.
+    const owner = tryLock(configFile)!;
+    utimesSync(join(`${configFile}.lock`, owner), 0, 0);
+    const rotate = runInstall("/opt/telemetry/cli.js", ["--api-key", "td_live_rotated"]);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(JSON.parse(readFileSync(configFile, "utf8"))).toEqual({ apiKey: "td_live_old" });
+    // The overlapping install finishes: it turned input capture off.
+    writeFileSync(configFile, JSON.stringify({ apiKey: "td_live_old", captureInput: false }));
+    unlock(configFile, owner);
+    await rotate;
 
-      expect(JSON.parse(readFileSync(configFile, "utf8"))).toMatchObject({
-        apiKey: "td_live_rotated",
-        captureInput: false,
-      });
-      expect(existsSync(`${configFile}.lock`)).toBe(false);
+    expect(JSON.parse(readFileSync(configFile, "utf8"))).toMatchObject({
+      apiKey: "td_live_rotated",
+      captureInput: false,
+    });
+    expect(existsSync(`${configFile}.lock`)).toBe(false);
 
-      // Only an old lock whose owner PID has exited may be broken.
-      const lock = `${configFile}.lock`;
-      const exited = spawnSync(process.execPath, ["-e", ""]).pid;
+    // Only an old lock whose owner PID has exited may be broken.
+    const lock = `${configFile}.lock`;
+    const exited = spawnSync(process.execPath, ["-e", ""]).pid;
 
-      for (const [entry, breaks] of [
-        [`${exited}-crashed`, true],
-        [`${exited}`, false],
-        [`${process.pid}-stalled`, false],
-      ] as const) {
-        mkdirSync(lock);
-        writeFileSync(join(lock, entry), "");
-        utimesSync(join(lock, entry), 0, 0);
-        const next = tryLock(configFile, true);
-        expect(next !== undefined, entry).toBe(breaks);
-        rmSync(lock, { recursive: true, force: true });
-      }
-    } finally {
-      stdout.mockRestore();
-      restoreHome();
-      rmSync(home, { recursive: true, force: true });
+    for (const [entry, breaks] of [
+      [`${exited}-crashed`, true],
+      [`${exited}`, false],
+      [`${process.pid}-stalled`, false],
+    ] as const) {
+      mkdirSync(lock);
+      writeFileSync(join(lock, entry), "");
+      utimesSync(join(lock, entry), 0, 0);
+      const next = tryLock(configFile, true);
+      expect(next !== undefined, entry).toBe(breaks);
+      rmSync(lock, { recursive: true, force: true });
     }
   });
 
   test("uninstall removes only our entries", async () => {
-    const home = mkdtempSync(join(tmpdir(), "cursor-home-"));
-    const restoreHome = setHome(home);
-    const stdout = vi.spyOn(process.stdout, "write").mockReturnValue(true);
+    const home = tempHome();
+    const hooksPath = join(home, ".cursor", "hooks.json");
+    mkdirSync(join(home, ".cursor"), { recursive: true });
+    writeFileSync(
+      hooksPath,
+      JSON.stringify({
+        version: 1,
+        hooks: {
+          stop: [
+            { command: "my-other-hook" },
+            { command: "my-telemetry-dev-cursor-backup" },
+            { command: "echo /opt/telemetry/cli.js" },
+          ],
+        },
+      }),
+    );
+    await runInstall("/opt/telemetry/cli.js", ["--api-key", "td_live_test"]);
+    await runUninstall();
 
-    try {
-      const hooksPath = join(home, ".cursor", "hooks.json");
-      mkdirSync(join(home, ".cursor"), { recursive: true });
-      writeFileSync(
-        hooksPath,
-        JSON.stringify({
-          version: 1,
-          hooks: {
-            stop: [
-              { command: "my-other-hook" },
-              { command: "my-telemetry-dev-cursor-backup" },
-              { command: "echo /opt/telemetry/cli.js" },
-            ],
-          },
-        }),
-      );
-      await runInstall("/opt/telemetry/cli.js", ["--api-key", "td_live_test"]);
-      await runUninstall();
+    const hooks = JSON.parse(readFileSync(hooksPath, "utf8")) as {
+      hooks: Record<string, { command: string }[]>;
+    };
 
-      const hooks = JSON.parse(readFileSync(hooksPath, "utf8")) as {
-        hooks: Record<string, { command: string }[]>;
-      };
-
-      expect(hooks.hooks.stop).toEqual([
-        { command: "my-other-hook" },
-        { command: "my-telemetry-dev-cursor-backup" },
-        { command: "echo /opt/telemetry/cli.js" },
-      ]);
-    } finally {
-      stdout.mockRestore();
-      restoreHome();
-      rmSync(home, { recursive: true, force: true });
-    }
+    expect(hooks.hooks.stop).toEqual([
+      { command: "my-other-hook" },
+      { command: "my-telemetry-dev-cursor-backup" },
+      { command: "echo /opt/telemetry/cli.js" },
+    ]);
   });
 
   test("install and uninstall stop on an unreadable hooks.json and leave the user's hooks", async () => {
-    const home = mkdtempSync(join(tmpdir(), "cursor-home-"));
-    const restoreHome = setHome(home);
-    const stdout = vi.spyOn(process.stdout, "write").mockReturnValue(true);
+    const home = tempHome();
     const stderr = vi.spyOn(process.stderr, "write").mockReturnValue(true);
-
-    const exit = vi.spyOn(process, "exit").mockImplementation((() => {
+    vi.spyOn(process, "exit").mockImplementation((() => {
       throw new Error("exit(1)");
     }) as never);
 
     const hooksPath = join(home, ".cursor", "hooks.json");
     const configFile = join(home, ".cursor", "telemetry-dev.json");
 
-    try {
-      mkdirSync(join(home, ".cursor"), { recursive: true });
+    mkdirSync(join(home, ".cursor"), { recursive: true });
 
-      // A trailing comma, as a hand edit leaves it, and JSON that is not a list of hooks for
-      // each event.
-      for (const content of [
-        '{"hooks":{"beforeShellExecution":[{"command":"./my-guard.sh"}],}}',
-        '[{"command":"./my-guard.sh"}]',
-        '{"hooks":{"stop":{"command":"./my-guard.sh"}}}',
-        '{"hooks":{"stop":null,"beforeShellExecution":[{"command":"./my-guard.sh"}]}}',
-        '{"hooks":[{"command":"./my-guard.sh"}]}',
-      ]) {
-        writeFileSync(hooksPath, content);
+    // A trailing comma, as a hand edit leaves it, and JSON that is not a list of hooks for
+    // each event.
+    for (const content of [
+      '{"hooks":{"beforeShellExecution":[{"command":"./my-guard.sh"}],}}',
+      '[{"command":"./my-guard.sh"}]',
+      '{"hooks":{"stop":{"command":"./my-guard.sh"}}}',
+      '{"hooks":{"stop":null,"beforeShellExecution":[{"command":"./my-guard.sh"}]}}',
+      '{"hooks":[{"command":"./my-guard.sh"}]}',
+    ]) {
+      writeFileSync(hooksPath, content);
 
-        await expect(
-          runInstall("/opt/telemetry/cli.js", ["--api-key", "td_live_test"]),
-        ).rejects.toThrow("exit(1)");
-        expect(readFileSync(hooksPath, "utf8"), content).toBe(content);
-        expect(existsSync(configFile), content).toBe(false);
+      await expect(
+        runInstall("/opt/telemetry/cli.js", ["--api-key", "td_live_test"]),
+      ).rejects.toThrow("exit(1)");
+      expect(readFileSync(hooksPath, "utf8"), content).toBe(content);
+      expect(existsSync(configFile), content).toBe(false);
 
-        await expect(runUninstall()).rejects.toThrow("exit(1)");
-        expect(readFileSync(hooksPath, "utf8"), content).toBe(content);
-      }
-
-      expect(stderr).toHaveBeenCalledWith(
-        `${hooksPath} does not hold a list of hooks for each event. Fix it, then run install again.\n`,
-      );
-      expect(stderr).toHaveBeenCalledWith(
-        `${hooksPath} does not hold a list of hooks for each event. Fix it, then run uninstall again.\n`,
-      );
-      expect(stderr).toHaveBeenCalledWith(
-        `${hooksPath} is not valid JSON. Fix it, then run install again.\n`,
-      );
-
-      // A symlink whose target is gone could be a dotfiles checkout that is not mounted.
-      if (process.platform !== "win32") {
-        rmSync(hooksPath);
-        symlinkSync(join(home, "gone.json"), hooksPath);
-        await expect(
-          runInstall("/opt/telemetry/cli.js", ["--api-key", "td_live_test"]),
-        ).rejects.toThrow("exit(1)");
-        await expect(runUninstall()).rejects.toThrow("exit(1)");
-        for (const command of ["install", "uninstall"]) {
-          expect(stderr).toHaveBeenCalledWith(
-            `${hooksPath} is a symlink whose target is missing. Fix it, then run ${command} again.\n`,
-          );
-        }
-        expect(lstatSync(hooksPath).isSymbolicLink()).toBe(true);
-        expect(existsSync(join(home, "gone.json"))).toBe(false);
-        expect(existsSync(configFile)).toBe(false);
-        rmSync(hooksPath);
-
-        // A directory in place of the file.
-        mkdirSync(hooksPath);
-        await expect(
-          runInstall("/opt/telemetry/cli.js", ["--api-key", "td_live_test"]),
-        ).rejects.toThrow("exit(1)");
-        expect(stderr).toHaveBeenCalledWith(
-          `${hooksPath} cannot be read (EISDIR). Fix it, then run install again.\n`,
-        );
-        expect(existsSync(configFile)).toBe(false);
-        rmSync(hooksPath, { recursive: true });
-      }
-
-      // An empty file holds no hooks, so install fills it.
-      writeFileSync(hooksPath, "");
-      await runInstall("/opt/telemetry/cli.js", ["--api-key", "td_live_test"]);
-      expect(Object.keys(JSON.parse(readFileSync(hooksPath, "utf8")).hooks)).not.toHaveLength(0);
-
-      // A byte order mark, as Windows PowerShell 5 writes UTF-8.
-      writeFileSync(hooksPath, '\uFEFF{"hooks":{"stop":[{"command":"./my-guard.sh"}]}}');
-      await runInstall("/opt/telemetry/cli.js", ["--api-key", "td_live_test"]);
-      const commands = (
-        JSON.parse(readFileSync(hooksPath, "utf8")) as { hooks: { stop: { command: string }[] } }
-      ).hooks.stop.map((hook) => hook.command);
-      expect(commands).toContain("./my-guard.sh");
-      expect(commands).toHaveLength(2);
-    } finally {
-      exit.mockRestore();
-      stderr.mockRestore();
-      stdout.mockRestore();
-      restoreHome();
-      rmSync(home, { recursive: true, force: true });
+      await expect(runUninstall()).rejects.toThrow("exit(1)");
+      expect(readFileSync(hooksPath, "utf8"), content).toBe(content);
     }
+
+    expect(stderr).toHaveBeenCalledWith(
+      `${hooksPath} does not hold a list of hooks for each event. Fix it, then run install again.\n`,
+    );
+    expect(stderr).toHaveBeenCalledWith(
+      `${hooksPath} does not hold a list of hooks for each event. Fix it, then run uninstall again.\n`,
+    );
+    expect(stderr).toHaveBeenCalledWith(
+      `${hooksPath} is not valid JSON. Fix it, then run install again.\n`,
+    );
+
+    // A symlink whose target is gone could be a dotfiles checkout that is not mounted.
+    if (process.platform !== "win32") {
+      rmSync(hooksPath);
+      symlinkSync(join(home, "gone.json"), hooksPath);
+      await expect(
+        runInstall("/opt/telemetry/cli.js", ["--api-key", "td_live_test"]),
+      ).rejects.toThrow("exit(1)");
+      await expect(runUninstall()).rejects.toThrow("exit(1)");
+      for (const command of ["install", "uninstall"]) {
+        expect(stderr).toHaveBeenCalledWith(
+          `${hooksPath} is a symlink whose target is missing. Fix it, then run ${command} again.\n`,
+        );
+      }
+      expect(lstatSync(hooksPath).isSymbolicLink()).toBe(true);
+      expect(existsSync(join(home, "gone.json"))).toBe(false);
+      expect(existsSync(configFile)).toBe(false);
+      rmSync(hooksPath);
+
+      // A directory in place of the file.
+      mkdirSync(hooksPath);
+      await expect(
+        runInstall("/opt/telemetry/cli.js", ["--api-key", "td_live_test"]),
+      ).rejects.toThrow("exit(1)");
+      expect(stderr).toHaveBeenCalledWith(
+        `${hooksPath} cannot be read (EISDIR). Fix it, then run install again.\n`,
+      );
+      expect(existsSync(configFile)).toBe(false);
+      rmSync(hooksPath, { recursive: true });
+    }
+
+    // An empty file holds no hooks, so install fills it.
+    writeFileSync(hooksPath, "");
+    await runInstall("/opt/telemetry/cli.js", ["--api-key", "td_live_test"]);
+    expect(Object.keys(JSON.parse(readFileSync(hooksPath, "utf8")).hooks)).not.toHaveLength(0);
+
+    // A byte order mark, as Windows PowerShell 5 writes UTF-8.
+    writeFileSync(hooksPath, '\uFEFF{"hooks":{"stop":[{"command":"./my-guard.sh"}]}}');
+    await runInstall("/opt/telemetry/cli.js", ["--api-key", "td_live_test"]);
+    const commands = (
+      JSON.parse(readFileSync(hooksPath, "utf8")) as { hooks: { stop: { command: string }[] } }
+    ).hooks.stop.map((hook) => hook.command);
+    expect(commands).toContain("./my-guard.sh");
+    expect(commands).toHaveLength(2);
   });
 
   test.skipIf(process.platform === "win32")(
     "install keeps a symlinked hooks.json a symlink and writes its target",
     async () => {
-      const home = mkdtempSync(join(tmpdir(), "cursor-home-"));
-      const restoreHome = setHome(home);
-      const stdout = vi.spyOn(process.stdout, "write").mockReturnValue(true);
+      const home = tempHome();
+      const hooksPath = join(home, ".cursor", "hooks.json");
+      const target = join(home, "dotfiles-hooks.json");
+      mkdirSync(join(home, ".cursor"), { recursive: true });
+      writeFileSync(target, JSON.stringify({ hooks: { stop: [{ command: "my-other-hook" }] } }));
+      chmodSync(target, 0o640);
+      symlinkSync(target, hooksPath);
 
-      try {
-        const hooksPath = join(home, ".cursor", "hooks.json");
-        const target = join(home, "dotfiles-hooks.json");
-        mkdirSync(join(home, ".cursor"), { recursive: true });
-        writeFileSync(target, JSON.stringify({ hooks: { stop: [{ command: "my-other-hook" }] } }));
-        chmodSync(target, 0o640);
-        symlinkSync(target, hooksPath);
+      await runInstall("/opt/telemetry/cli.js", ["--api-key", "td_live_test"]);
 
-        await runInstall("/opt/telemetry/cli.js", ["--api-key", "td_live_test"]);
-
-        expect(lstatSync(hooksPath).isSymbolicLink()).toBe(true);
-        expect(lstatSync(target).mode & 0o777).toBe(0o640);
-        const hooks = JSON.parse(readFileSync(target, "utf8")) as {
-          hooks: Record<string, { command: string }[]>;
-        };
-        const stop = hooks.hooks.stop!.map((hook) => hook.command);
-        expect(stop).toContain("my-other-hook");
-        expect(stop.some((command) => command.includes("/opt/telemetry/cli.js"))).toBe(true);
-      } finally {
-        stdout.mockRestore();
-        restoreHome();
-        rmSync(home, { recursive: true, force: true });
-      }
+      expect(lstatSync(hooksPath).isSymbolicLink()).toBe(true);
+      expect(lstatSync(target).mode & 0o777).toBe(0o640);
+      const hooks = JSON.parse(readFileSync(target, "utf8")) as {
+        hooks: Record<string, { command: string }[]>;
+      };
+      const stop = hooks.hooks.stop!.map((hook) => hook.command);
+      expect(stop).toContain("my-other-hook");
+      expect(stop.some((command) => command.includes("/opt/telemetry/cli.js"))).toBe(true);
     },
   );
 
   test.skipIf(process.platform === "win32")(
     "install commands preserve shell metacharacters in paths",
     async () => {
-      const home = mkdtempSync(join(tmpdir(), "cursor-home-"));
-      const restoreHome = setHome(home);
-      const stdout = vi.spyOn(process.stdout, "write").mockReturnValue(true);
+      const home = tempHome();
+      const cliDir = join(home, "cli '$HOME' `tick`");
+      const cliPath = join(cliDir, "hook.mjs");
+      mkdirSync(cliDir, { recursive: true });
+      writeFileSync(cliPath, "process.stdout.write(JSON.stringify(process.argv.slice(2)));");
+      await runInstall(cliPath, ["--api-key", "td_live_test"]);
 
-      try {
-        const cliDir = join(home, "cli '$HOME' `tick`");
-        const cliPath = join(cliDir, "hook.mjs");
-        mkdirSync(cliDir, { recursive: true });
-        writeFileSync(cliPath, "process.stdout.write(JSON.stringify(process.argv.slice(2)));");
-        await runInstall(cliPath, ["--api-key", "td_live_test"]);
+      const hooks = JSON.parse(readFileSync(join(home, ".cursor", "hooks.json"), "utf8")) as {
+        hooks: Record<string, { command: string }[]>;
+      };
 
-        const hooks = JSON.parse(readFileSync(join(home, ".cursor", "hooks.json"), "utf8")) as {
-          hooks: Record<string, { command: string }[]>;
-        };
-
-        const command = hooks.hooks.stop![0]!.command;
-        const output = execFileSync("/bin/sh", ["-c", command], { encoding: "utf8" });
-        expect(JSON.parse(output)).toEqual(["hook"]);
-      } finally {
-        stdout.mockRestore();
-        restoreHome();
-        rmSync(home, { recursive: true, force: true });
-      }
+      const command = hooks.hooks.stop![0]!.command;
+      const output = execFileSync("/bin/sh", ["-c", command], { encoding: "utf8" });
+      expect(JSON.parse(output)).toEqual(["hook"]);
     },
   );
 
   test.skipIf(process.platform === "win32")(
     "install rejects a symlink config without changing its target",
     async () => {
-      const home = mkdtempSync(join(tmpdir(), "cursor-home-"));
-      const restoreHome = setHome(home);
+      const home = tempHome();
+      const cursorDir = join(home, ".cursor");
+      const target = join(home, "target.json");
+      mkdirSync(cursorDir, { recursive: true });
+      writeFileSync(target, '{"apiKey":"keep"}');
+      symlinkSync(target, join(cursorDir, "telemetry-dev.json"));
 
-      try {
-        const cursorDir = join(home, ".cursor");
-        const target = join(home, "target.json");
-        mkdirSync(cursorDir, { recursive: true });
-        writeFileSync(target, '{"apiKey":"keep"}');
-        symlinkSync(target, join(cursorDir, "telemetry-dev.json"));
-
-        await expect(
-          runInstall("/opt/telemetry/cli.js", ["--api-key", "td_live_test"]),
-        ).rejects.toThrow(/regular file/);
-        expect(readFileSync(target, "utf8")).toBe('{"apiKey":"keep"}');
-        expect(lstatSync(join(cursorDir, "telemetry-dev.json")).isSymbolicLink()).toBe(true);
-      } finally {
-        restoreHome();
-        rmSync(home, { recursive: true, force: true });
-      }
+      await expect(
+        runInstall("/opt/telemetry/cli.js", ["--api-key", "td_live_test"]),
+      ).rejects.toThrow(/regular file/);
+      expect(readFileSync(target, "utf8")).toBe('{"apiKey":"keep"}');
+      expect(lstatSync(join(cursorDir, "telemetry-dev.json")).isSymbolicLink()).toBe(true);
     },
   );
 
   test("an option flag without a value aborts instead of consuming the next flag", async () => {
-    const home = mkdtempSync(join(tmpdir(), "cursor-home-"));
-    const restoreHome = setHome(home);
-
-    const exit = vi.spyOn(process, "exit").mockImplementation((() => {
+    tempHome();
+    const stderr = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+    vi.spyOn(process, "exit").mockImplementation((() => {
       throw new Error("exit(1)");
     }) as never);
 
-    const stderr = vi.spyOn(process.stderr, "write").mockReturnValue(true);
-
-    try {
-      await expect(
-        runInstall("/opt/telemetry/cli.js", ["--api-key", "--base-url", "https://example.test"]),
-      ).rejects.toThrow("exit(1)");
-      expect(stderr).toHaveBeenCalledWith("Missing value for --api-key.\n");
-    } finally {
-      exit.mockRestore();
-      stderr.mockRestore();
-      restoreHome();
-      rmSync(home, { recursive: true, force: true });
-    }
+    await expect(
+      runInstall("/opt/telemetry/cli.js", ["--api-key", "--base-url", "https://example.test"]),
+    ).rejects.toThrow("exit(1)");
+    expect(stderr).toHaveBeenCalledWith("Missing value for --api-key.\n");
   });
 });

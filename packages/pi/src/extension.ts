@@ -76,12 +76,6 @@ function numberField(record: JsonRecord | undefined, key: string): number | unde
   return value?.constructor === Number && Number.isFinite(value) ? value : undefined;
 }
 
-function booleanField(record: JsonRecord | undefined, key: string): boolean | undefined {
-  const value = record?.[key];
-
-  return value?.constructor === Boolean ? value : undefined;
-}
-
 function reportError(onError: Function | undefined, cause: unknown): void {
   try {
     onError?.call(undefined, cause);
@@ -159,11 +153,7 @@ export function telemetryDevExtension(
   const logLevel = sdkOptions.logLevel ?? "silent";
 
   return (pi) => {
-    try {
-      ensureInit({ ...sdkOptions, logLevel, onError }, overrides);
-    } catch (error) {
-      reportError(onError, error);
-    }
+    ensureInit({ ...sdkOptions, logLevel, onError }, overrides);
 
     /** Calls through `pi` so the host's `on` keeps its `this` binding. */
     function register<Event>(
@@ -218,10 +208,11 @@ export function telemetryDevExtension(
       chatSpanByToolCall.clear();
     }
 
-    function endAgentSpan(fields: Parameters<SpanHandle["end"]>[0]): void {
+    function endAgentSpan(): void {
       endDanglingToolSpans();
-      agentSpan?.end(fields);
+      agentSpan?.end(lastRunResult ?? { finishReason: "incomplete" });
       agentSpan = undefined;
+      lastRunResult = undefined;
     }
 
     function endSessionSpan(): void {
@@ -242,16 +233,12 @@ export function telemetryDevExtension(
       });
     }
 
-    register("before_agent_start", (event: { prompt?: JsonValue; images?: JsonValue[] }) => {
-      try {
-        const prompt = event.prompt?.constructor === String ? event.prompt : undefined;
-        pendingPrompt =
-          Array.isArray(event.images) && event.images.length > 0
-            ? [{ type: "text", text: prompt ?? "" }, ...event.images]
-            : prompt;
-      } catch (error) {
-        reportError(onError, error);
-      }
+    on("before_agent_start", (event: { prompt?: JsonValue; images?: JsonValue[] }) => {
+      const prompt = event.prompt?.constructor === String ? event.prompt : undefined;
+      pendingPrompt =
+        Array.isArray(event.images) && event.images.length > 0
+          ? [{ type: "text", text: prompt ?? "" }, ...event.images]
+          : prompt;
     });
 
     // All context handlers and host conversion run before this hook.
@@ -303,8 +290,7 @@ export function telemetryDevExtension(
     });
 
     on("agent_settled", (_event, _ctx) => {
-      endAgentSpan(lastRunResult ?? { finishReason: "incomplete" });
-      lastRunResult = undefined;
+      endAgentSpan();
       void flush();
     });
 
@@ -421,7 +407,7 @@ export function telemetryDevExtension(
 
     on("session_compact", (event: { reason: string; fromExtension: boolean }, ctx) => {
       emit("session_compact", ctx, "info", "Session compacted", {
-        "pi.compaction.from_extension": booleanField(asRecord(event), "fromExtension"),
+        "pi.compaction.from_extension": event.fromExtension,
         "pi.compaction.reason": event.reason,
       });
     });
@@ -441,11 +427,7 @@ export function telemetryDevExtension(
       "session_shutdown",
       async (event: { reason?: string }, ctx: TelemetryDevExtensionContext) => {
         try {
-          if (agentSpan || toolSpans.size > 0) {
-            endAgentSpan(lastRunResult ?? { finishReason: "incomplete" });
-            lastRunResult = undefined;
-          }
-
+          endAgentSpan();
           endSessionSpan();
           emit("session_shutdown", ctx, "info", "Session shutdown", {
             "pi.session.reason": event.reason,
