@@ -2696,40 +2696,6 @@ ADVISOR_ITERATION: dict[str, Any] = {
 }
 
 
-@pytest.mark.parametrize(("served_index", "expected"), [(1_001, "claude-opus-4-8"), (None, None)])
-def test_fallback_inspection_reads_only_the_bounded_tail(
-    served_index: int | None, expected: str | None
-) -> None:
-    class HostileIterations(list[dict[str, Any]]):
-        def __iter__(self) -> Iterator[dict[str, Any]]:
-            raise AssertionError("inspected an iteration outside the bounded tail")
-
-        def __reversed__(self) -> Iterator[dict[str, Any]]:
-            raise AssertionError("inspected an iteration outside the bounded tail")
-
-        def __getitem__(self, index: Any) -> Any:
-            # A slice copies the whole sequence, so a full scan of the copy would go unseen.
-            if isinstance(index, slice):
-                raise AssertionError("sliced the iterations")
-            if isinstance(index, int) and index < 1_001:
-                raise AssertionError("inspected an iteration outside the bounded tail")
-            return super().__getitem__(index)
-
-    implementation = cast(Any, telemetry_dev_anthropic)
-    values = [DECLINED_ITERATION] * 2_001
-    if served_index is not None:
-        values[served_index] = SERVED_ITERATION
-    values[2_000] = ADVISOR_ITERATION
-    iterations = HostileIterations(values)
-    state = implementation._StreamState()
-
-    model = implementation._fallback_serving_model({"iterations": iterations}, state)
-
-    assert model == expected
-    assert state.metadata_truncated is True
-    assert state.budget.truncated is False
-
-
 def test_fallback_metadata_overflow_preserves_complete_masked_output(make: Any) -> None:
     def mask(value: Any, _context: telemetry_dev.MaskContext) -> Any:
         return value
@@ -3620,8 +3586,7 @@ def test_replacement_budget_invariants_hold_for_random_streams(make: Any) -> Non
             fits = measure(candidate) <= state.budget.max_bytes - others
             compaction = delta["type"] == "compaction_delta"
             assert (state.blocks.get(index) == candidate) == fits
-            output = telemetry_dev_anthropic._stream_output(state)  # pyright: ignore[reportPrivateUsage]
-            emitted: list[Any] = output[0]["content"] if output else []
+            emitted = telemetry_dev_anthropic._stream_blocks(state)  # pyright: ignore[reportPrivateUsage]
             assert len(emitted) == len(state.blocks)
             if fits:
                 continue
@@ -3982,8 +3947,8 @@ def test_signature_at_a_tool_index_reserves_the_raw_tool_input_it_keeps(
     retained = signed if fits else start
     assert state.budget.bytes_used == (expected.bytes_used if fits else held)
     assert state.budget.truncated is False
-    assert telemetry_dev_anthropic._stream_output(state) == [  # pyright: ignore[reportPrivateUsage]
-        {"role": "assistant", "content": [{**retained, "input": {"query": "q" * 200}}]}
+    assert telemetry_dev_anthropic._stream_blocks(state) == [  # pyright: ignore[reportPrivateUsage]
+        {**retained, "input": {"query": "q" * 200}}
     ]
 
 
@@ -4009,8 +3974,8 @@ def test_dropped_compaction_at_a_tool_index_leaves_no_tool_input_for_later_block
         state,
     )
 
-    assert telemetry_dev_anthropic._stream_output(state) == [  # pyright: ignore[reportPrivateUsage]
-        {"role": "assistant", "content": [{"type": "text", "text": "Hi"}]}
+    assert telemetry_dev_anthropic._stream_blocks(state) == [  # pyright: ignore[reportPrivateUsage]
+        {"type": "text", "text": "Hi"}
     ]
 
 
@@ -4396,11 +4361,13 @@ def test_iterations_usage_reads_only_the_bounded_tail() -> None:
     implementation = cast(Any, telemetry_dev_anthropic)
     values = [FIRST_TURN] * 2_001
     values[1_001] = COMPACTION_ITERATION
+    values[1_002] = SERVED_ITERATION
 
     iterations = implementation._iterations_usage({"iterations": HostileIterations(values)})
 
     assert iterations.compaction["output_tokens"] == 7
     assert iterations.compaction_one_hour_cache_creation_tokens == 3
+    assert iterations.fallback_model == "claude-opus-4-8"
     # Executor iterations past the bound go unseen, so their sum isn't kept.
     assert iterations.executor_one_hour_cache_creation_tokens is None
     assert iterations.truncated is True

@@ -359,13 +359,14 @@ class _IterationsUsage:
         self.advisor_model: str | None = None
         self.compaction_one_hour_cache_creation_tokens: int | float | None = None
         self.executor_one_hour_cache_creation_tokens: int | float | None = None
+        self.fallback_model: str | None = None
         self.truncated = truncated
 
 
 def _iterations_usage(usage: Any) -> _IterationsUsage | None:
     # The top-level usage fields sum the executor iterations (message and fallback_message) and
-    # leave out compaction, so compaction is added from here. Like the fallback lookup, only the
-    # bounded tail of usage.iterations is read.
+    # leave out compaction, so compaction is added from here. Only the bounded tail of
+    # usage.iterations is read.
     value = _field(usage, "iterations")
     if not isinstance(value, Sequence) or isinstance(value, str | bytes | bytearray):
         return None
@@ -402,6 +403,8 @@ def _iterations_usage(usage: Any) -> _IterationsUsage | None:
             result.executor_one_hour_cache_creation_tokens = _add_tokens(
                 result.executor_one_hour_cache_creation_tokens, one_hour
             )
+            if entry_type == "fallback_message":
+                result.fallback_model = _string(_field(entry, "model"))
     if not executor_split_complete:
         result.executor_one_hour_cache_creation_tokens = None
     # An aggregate must not be priced at one model's rates when its identity is ambiguous.
@@ -606,7 +609,6 @@ class _StreamState:
         self.finish_reason: str | None = None
         self.response_model: str | None = None
         self.container_id: str | None = None
-        self.metadata_truncated = False
         self.budget = _stream_budget()
         self.block_reservations: dict[int, tuple[int, int]] = {}
         self.unresolved_replacements: set[int] = set()
@@ -849,18 +851,8 @@ def _finalize_block(index: int, block: Mapping[str, Any], state: _StreamState) -
     return finalized
 
 
-def _stream_output(state: _StreamState) -> list[dict[str, Any]] | None:
-    if not state.blocks:
-        return None
-    return [
-        {
-            "role": "assistant",
-            "content": [
-                _finalize_block(index, block, state)
-                for index, block in sorted(state.blocks.items())
-            ],
-        }
-    ]
+def _stream_blocks(state: _StreamState) -> list[dict[str, Any]]:
+    return [_finalize_block(index, block, state) for index, block in sorted(state.blocks.items())]
 
 
 def _json_cost(value: Any) -> tuple[int, int] | None:
@@ -915,12 +907,9 @@ def _stream_partial(
 ) -> dict[str, Any]:
     for tool_index in list(state.tool_json):
         _settle_tool_input(tool_index, state)
-    output = _stream_output(state) if state.capture_output else None
-    output_truncated = False
-    if output is not None:
-        output, output_truncated = _bounded_stream_output(
-            output[0]["content"], state.budget.max_bytes, state.budget.max_items
-        )
+    output, output_truncated = _bounded_stream_output(
+        _stream_blocks(state), state.budget.max_bytes, state.budget.max_items
+    )
     output_incomplete = bool(
         state.budget.truncated
         or output_truncated
@@ -928,7 +917,6 @@ def _stream_partial(
         or state.unresolved_replacements
         or state.unresolved_encrypted_content
     )
-    capture_incomplete = output_incomplete or state.metadata_truncated
     iterations = state.iterations
     fields: dict[str, Any] = {
         "output": None if mask_output_when_incomplete and output_incomplete else output,
@@ -948,7 +936,7 @@ def _stream_partial(
         _add_tokens(
             one_hour, iterations.compaction_one_hour_cache_creation_tokens if iterations else None
         ),
-        capture_incomplete or (iterations is not None and iterations.truncated),
+        output_incomplete or (iterations is not None and iterations.truncated),
         iterations,
     )
     if attributes:
@@ -1024,11 +1012,7 @@ def _record_content_block_start(event: Any, state: _StreamState) -> None:
         }
         return
     if block_type in {"tool_use", "server_tool_use", "mcp_tool_use"}:
-        state.blocks[block_index] = (
-            content_block if isinstance(content_block, dict) else {"type": block_type}
-        )
         state.tool_json[block_index] = ""
-        return
     if block_type == "thinking":
         state.blocks[block_index] = {
             "type": "thinking",
@@ -1091,28 +1075,34 @@ def _can_reserve_replacement(index: int, state: _StreamState, recover_unseen: bo
 def _reserve_replacement(
     index: int, block: dict[str, Any], state: _StreamState, *, recover_unseen: bool
 ) -> bool:
-    budget = state.budget
     if not _can_reserve_replacement(index, state, recover_unseen):
         return False
+    if not _charge_replacement(index, block, state):
+        _reject_replacement(index, state, recover_unseen=recover_unseen)
+        return False
+    state.unresolved_replacements.discard(index)
+    return True
+
+
+def _charge_replacement(index: int, block: dict[str, Any], state: _StreamState) -> bool:
+    """Charge ``block`` and its raw tool input in place of what ``index`` holds, if they fit."""
+    budget = state.budget
     held_bytes, held_items = state.block_reservations.get(index, (0, 0))
     base_bytes = budget.bytes_used - held_bytes
     base_items = budget.items_used - held_items
     raw_input = state.tool_json.get(index)
-    retained = block if raw_input is None else (block, raw_input)
     candidate = telemetry_dev.CaptureBudget(budget.max_bytes, budget.max_items)
     candidate.bytes_used = base_bytes
     candidate.items_used = base_items
-    if not candidate.accept(retained):
-        _reject_replacement(index, state, recover_unseen=recover_unseen)
+    if not candidate.accept(block if raw_input is None else (block, raw_input)):
         return False
-    measured_bytes = candidate.bytes_used - base_bytes
-    measured_items = candidate.items_used - base_items
-    if not _reserve_bytes(budget, base_bytes + measured_bytes):
-        _reject_replacement(index, state, recover_unseen=recover_unseen)
+    if not _reserve_bytes(budget, candidate.bytes_used):
         return False
-    budget.items_used = base_items + measured_items
-    state.block_reservations[index] = (measured_bytes, measured_items)
-    state.unresolved_replacements.discard(index)
+    budget.items_used = candidate.items_used
+    state.block_reservations[index] = (
+        candidate.bytes_used - base_bytes,
+        candidate.items_used - base_items,
+    )
     return True
 
 
@@ -1157,20 +1147,7 @@ def _drop_stale_signature(index: int, state: _StreamState) -> None:
     if block is None or "signature" not in block:
         return
     stripped = {key: value for key, value in block.items() if key != "signature"}
-    held_bytes, held_items = state.block_reservations.get(index, (0, 0))
-    base_bytes = state.budget.bytes_used - held_bytes
-    base_items = state.budget.items_used - held_items
-    measured: tuple[int, int] | None = None
-    raw_input = state.tool_json.get(index)
-    retained = stripped if raw_input is None else (stripped, raw_input)
-    candidate = telemetry_dev.CaptureBudget(state.budget.max_bytes, state.budget.max_items)
-    candidate.bytes_used = base_bytes
-    candidate.items_used = base_items
-    if candidate.accept(retained):
-        measured = (candidate.bytes_used - base_bytes, candidate.items_used - base_items)
-    if measured is not None and _reserve_bytes(state.budget, base_bytes + measured[0]):
-        state.budget.items_used = base_items + measured[1]
-        state.block_reservations[index] = measured
+    _charge_replacement(index, stripped, state)
     state.blocks[index] = stripped
     state.unresolved_replacements.add(index)
 
@@ -1232,13 +1209,9 @@ def _record_content_block_delta(event: Any, state: _StreamState) -> None:
             if delta_type == "compaction_delta" and _field_present(delta, "encrypted_content"):
                 state.unresolved_encrypted_content.discard(block_index)
         else:
-            if delta_type == "compaction_delta" and "encrypted_content" in replaced:
-                _mark_unresolved_encrypted_content(block_index, state)
-                _drop_stale_compaction(block_index, state)
-            elif delta_type == "compaction_delta":
-                _drop_stale_compaction(block_index, state)
-            else:
-                _drop_stale_signature(block_index, state)
+            _drop_rejected_replacement(
+                block_index, delta_type, "encrypted_content" in replaced, state
+            )
         return
     appended_field = _APPENDED_DELTA_FIELDS.get(delta_type or "")
     if appended_field is not None:
@@ -1261,21 +1234,6 @@ def _record_content_block_delta(event: Any, state: _StreamState) -> None:
             block.setdefault("citations", []).append(citation)
     elif delta_type == "thinking_delta":
         _append_string(block_index, block, "thinking", _field(delta, "thinking"), state)
-
-
-def _fallback_serving_model(usage: Any, state: _StreamState) -> str | None:
-    value = _field(usage, "iterations")
-    if not isinstance(value, Sequence) or isinstance(value, str | bytes | bytearray):
-        return None
-    iterations = cast(Sequence[Any], value)
-    if len(iterations) > _STREAM_CAPTURE_MAX_ITEMS:
-        state.metadata_truncated = True
-    first_index = max(0, len(iterations) - _STREAM_CAPTURE_MAX_ITEMS)
-    for index in range(len(iterations) - 1, first_index - 1, -1):
-        entry = iterations[index]
-        if _string(_field(entry, "type")) == "fallback_message":
-            return _string(_field(entry, "model"))
-    return None
 
 
 def _record_one_hour_cache_creation(usage: Any, state: _StreamState) -> None:
@@ -1308,12 +1266,10 @@ def _record_stream_event(event: Any, state: _StreamState) -> dict[str, Any]:
         state.container_id = _string(_field(_field(delta, "container"), "id")) or state.container_id
         state.usage = _merge_usage(state.usage, _messages_usage(_field(event, "usage")))
         _record_one_hour_cache_creation(_field(event, "usage"), state)
-        state.response_model = (
-            _fallback_serving_model(_field(event, "usage"), state) or state.response_model
-        )
         iterations = _iterations_usage(_field(event, "usage"))
         if iterations is not None:
             state.iterations = iterations
+            state.response_model = iterations.fallback_model or state.response_model
     elif event_type == "content_block_stop":
         stop_index = _field(event, "index")
         if isinstance(stop_index, int):
@@ -1435,7 +1391,9 @@ def _end_mapped_response(handle: telemetry_dev.SpanHandle, response: Any) -> Non
     handle.end(**_clean_fields(fields))
 
 
-class _InstrumentedStream:
+class _StreamProxy:
+    """What the sync and async stream proxies share: all that does not await."""
+
     def __init__(self, inner: Any, handle: telemetry_dev.SpanHandle, started_at: float) -> None:
         self._inner = inner
         self._handle = handle
@@ -1444,7 +1402,19 @@ class _InstrumentedStream:
         self._state = _StreamState(handle.capture_output)
         self._report_error = _stream_span_reporter(handle)
         self._saw_first = False
-        self._consume: Iterator[Any] | None = None
+
+    def _record(self, event: Any, received_at: float) -> None:
+        try:
+            update = _record_stream_event(event, self._state)
+            has_output = _stream_event_has_output(event)
+        except Exception as exc:
+            self._state.budget.truncated = True
+            self._report_error(exc)
+            update = {}
+            has_output = False
+        if has_output:
+            self._handle.record_output_chunk(received_at * 1000)
+        self._update_first(update)
 
     def _update_first(self, update: Mapping[str, Any]) -> None:
         if self._saw_first:
@@ -1468,6 +1438,13 @@ class _InstrumentedStream:
         finally:
             _release_budget(self._state.budget)
 
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+class _InstrumentedStream(_StreamProxy):
+    _consume: Iterator[Any] | None = None
+
     def _iterate(self) -> Iterator[Any]:
         try:
             while True:
@@ -1479,17 +1456,7 @@ class _InstrumentedStream:
                 except BaseException as exc:
                     self.finish(exc)
                     raise
-                try:
-                    update = _record_stream_event(event, self._state)
-                    has_output = _stream_event_has_output(event)
-                except Exception as exc:
-                    self._state.budget.truncated = True
-                    self._report_error(exc)
-                    update = {}
-                    has_output = False
-                if has_output:
-                    self._handle.record_output_chunk(received_at * 1000)
-                self._update_first(update)
+                self._record(event, received_at)
                 yield event
         finally:
             self.close()
@@ -1521,42 +1488,9 @@ class _InstrumentedStream:
         if close is not None:
             close()
 
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._inner, name)
 
-
-class _InstrumentedAsyncStream:
-    def __init__(self, inner: Any, handle: telemetry_dev.SpanHandle, started_at: float) -> None:
-        self._inner = inner
-        self._handle = handle
-        self._started_at = started_at
-        self._mask_output_when_incomplete = handle.capture_masked
-        self._state = _StreamState(handle.capture_output)
-        self._report_error = _stream_span_reporter(handle)
-        self._saw_first = False
-        self._consume: AsyncIterator[Any] | None = None
-
-    def _update_first(self, update: Mapping[str, Any]) -> None:
-        if self._saw_first:
-            return
-        self._saw_first = True
-        self._handle.update(
-            time_to_first_chunk_ms=(time.perf_counter() - self._started_at) * 1000,
-            response_id=update.get("response_id"),
-            response_model=update.get("response_model"),
-        )
-
-    def finish(self, error: BaseException | None = None) -> None:
-        # The output is read before the release, which fixes the stream's bound.
-        try:
-            fields = _stream_partial(
-                self._state, mask_output_when_incomplete=self._mask_output_when_incomplete
-            )
-            if error is not None:
-                fields["error"] = error
-            self._handle.end(**_clean_fields(fields))
-        finally:
-            _release_budget(self._state.budget)
+class _InstrumentedAsyncStream(_StreamProxy):
+    _consume: AsyncIterator[Any] | None = None
 
     async def _aiterate(self) -> AsyncIterator[Any]:
         try:
@@ -1569,17 +1503,7 @@ class _InstrumentedAsyncStream:
                 except BaseException as exc:
                     self.finish(exc)
                     raise
-                try:
-                    update = _record_stream_event(event, self._state)
-                    has_output = _stream_event_has_output(event)
-                except Exception as exc:
-                    self._state.budget.truncated = True
-                    self._report_error(exc)
-                    update = {}
-                    has_output = False
-                if has_output:
-                    self._handle.record_output_chunk(received_at * 1000)
-                self._update_first(update)
+                self._record(event, received_at)
                 yield event
         finally:
             await self.close()
@@ -1616,11 +1540,8 @@ class _InstrumentedAsyncStream:
             if hasattr(result, "__await__"):
                 await result
 
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._inner, name)
 
-
-class _InstrumentedMessageStreamManager:
+class _StreamManagerProxy:
     def __init__(
         self, inner: Any, name: str, fields: Mapping[str, Any], messages: object, provider: str
     ) -> None:
@@ -1629,7 +1550,13 @@ class _InstrumentedMessageStreamManager:
         self._fields = fields
         self._messages = messages
         self._provider = provider
-        self._proxy: _InstrumentedStream | None = None
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+class _InstrumentedMessageStreamManager(_StreamManagerProxy):
+    _proxy: _InstrumentedStream | None = None
 
     def __enter__(self) -> Any:
         handle = telemetry_dev.start_span(
@@ -1659,20 +1586,9 @@ class _InstrumentedMessageStreamManager:
             self._proxy.finish()
         return result
 
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._inner, name)
 
-
-class _InstrumentedAsyncMessageStreamManager:
-    def __init__(
-        self, inner: Any, name: str, fields: Mapping[str, Any], messages: object, provider: str
-    ) -> None:
-        self._inner = inner
-        self._name = name
-        self._fields = fields
-        self._messages = messages
-        self._provider = provider
-        self._proxy: _InstrumentedAsyncStream | None = None
+class _InstrumentedAsyncMessageStreamManager(_StreamManagerProxy):
+    _proxy: _InstrumentedAsyncStream | None = None
 
     async def __aenter__(self) -> Any:
         handle = telemetry_dev.start_span(
@@ -1704,9 +1620,6 @@ class _InstrumentedAsyncMessageStreamManager:
         if exc is None and self._proxy is not None:
             self._proxy.finish()
         return result
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._inner, name)
 
 
 def _start_span(
@@ -1770,8 +1683,10 @@ def _wrap_async(original: Callable[..., Any], provider: ProviderResolver) -> Cal
     return wrapper
 
 
-def _wrap_stream_manager_sync(
-    original: Callable[..., Any], provider: ProviderResolver
+def _wrap_stream_manager(
+    original: Callable[..., Any],
+    provider: ProviderResolver,
+    manager_class: type[_StreamManagerProxy],
 ) -> Callable[..., Any]:
     @wraps(original)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
@@ -1780,28 +1695,7 @@ def _wrap_stream_manager_sync(
         name, fields = _messages_request(call_kwargs)
         messages = _sent_params(kwargs).get("messages")
         manager = original(*args, **call_kwargs)
-        return _InstrumentedMessageStreamManager(
-            manager, name, fields, messages, provider(resource)
-        )
-
-    setattr(wrapper, _WRAPPED_ATTR, True)
-    setattr(wrapper, _ORIGINAL_ATTR, original)
-    return wrapper
-
-
-def _wrap_stream_manager_async(
-    original: Callable[..., Any], provider: ProviderResolver
-) -> Callable[..., Any]:
-    @wraps(original)
-    def wrapper(*args: Any, **kwargs: Any) -> Any:
-        resource = args[0] if args else None
-        call_kwargs = _normalize_request_params(kwargs)
-        name, fields = _messages_request(call_kwargs)
-        messages = _sent_params(kwargs).get("messages")
-        manager = original(*args, **call_kwargs)
-        return _InstrumentedAsyncMessageStreamManager(
-            manager, name, fields, messages, provider(resource)
-        )
+        return manager_class(manager, name, fields, messages, provider(resource))
 
     setattr(wrapper, _WRAPPED_ATTR, True)
     setattr(wrapper, _ORIGINAL_ATTR, original)
@@ -1821,10 +1715,14 @@ def _wrap_method(
     original: Callable[..., Any], name: str, async_resource: bool, provider: ProviderResolver
 ) -> Callable[..., Any]:
     if name == "stream":
-        factory = _wrap_stream_manager_async if async_resource else _wrap_stream_manager_sync
-    else:
-        factory = _wrap_async if async_resource else _wrap_sync
-    return factory(original, provider)
+        manager_class = (
+            _InstrumentedAsyncMessageStreamManager
+            if async_resource
+            else _InstrumentedMessageStreamManager
+        )
+        return _wrap_stream_manager(original, provider, manager_class)
+    wrap = _wrap_async if async_resource else _wrap_sync
+    return wrap(original, provider)
 
 
 def _patch_instance_method(
