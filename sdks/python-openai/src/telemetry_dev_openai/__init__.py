@@ -59,7 +59,8 @@ _T = TypeVar("_T")
 _OMIT = object()
 # More choices, tool calls, or finish reasons than this are not kept.
 _CHAT_STREAM_CAPTURE_MAX_ITEMS = 1000
-# Each streamed finish reason is cut to this many characters, as in the other integrations.
+# Each streamed finish reason is cut to this many characters, as in the other integrations. Finish
+# reasons stay outside the stream budget so a terminal one is still exported.
 _FINISH_REASON_MAX_LENGTH = 128
 _TEXT_CHUNK_CHARS = 4096
 _SURROGATES = re.compile("[\ud800-\udfff]")
@@ -84,20 +85,6 @@ def _field_bytes(name: str) -> int:
     return 2 * _BASE_ITEM_BYTES + telemetry_dev.CaptureBudget.json_string_bytes(name)
 
 
-def _structure_cost(shape: object) -> tuple[int, int]:
-    """Measure a retained shape with the core budget instead of copying its cost."""
-    probe = telemetry_dev.CaptureBudget()
-    probe.accept(shape)
-    return probe.bytes_used, probe.items_used
-
-
-_FINISH_REASON_BYTES, _FINISH_REASON_ITEMS = _structure_cost({"finish_reason": "", "index": 0})
-# Finish reasons stay outside the stream budget so a terminal one is still exported. Their own
-# budget fits _CHAT_STREAM_CAPTURE_MAX_ITEMS of the largest records a cut reason can take.
-_FINISH_REASON_BUDGET_BYTES = _CHAT_STREAM_CAPTURE_MAX_ITEMS * (
-    _FINISH_REASON_BYTES
-    + telemetry_dev.CaptureBudget.json_string_bytes("\x00" * _FINISH_REASON_MAX_LENGTH)
-)
 _TOOL_CALLS_FIELD_BYTES = _field_bytes("tool_calls")
 _CONTENT_FIELD_BYTES = _field_bytes("content")
 _FUNCTION_CALL_FIELD_BYTES = _field_bytes("function_call")
@@ -965,38 +952,6 @@ def _chat_capture_budget(*, reserve_output_list: bool = False) -> telemetry_dev.
     return budget
 
 
-def _replace_finish_reason(
-    index: int,
-    value: str,
-    budget: telemetry_dev.CaptureBudget,
-    reservations: dict[int, tuple[int, int]],
-) -> bool:
-    held_bytes, held_items = reservations.get(index, (0, 0))
-    base_bytes = budget.bytes_used - held_bytes
-    base_items = budget.items_used - held_items
-    available_bytes = budget.max_bytes - base_bytes - _FINISH_REASON_BYTES
-    if available_bytes < 0 or base_items + _FINISH_REASON_ITEMS > budget.max_items:
-        budget.bytes_used = base_bytes
-        budget.items_used = base_items
-        reservations.pop(index, None)
-        return False
-    value_bytes = telemetry_dev.CaptureBudget.json_string_bytes(value, available_bytes)
-    if value_bytes > available_bytes:
-        budget.bytes_used = base_bytes
-        budget.items_used = base_items
-        reservations.pop(index, None)
-        return False
-    reservation = (_FINISH_REASON_BYTES + value_bytes, _FINISH_REASON_ITEMS)
-    if not _reserve_bytes(budget, base_bytes + reservation[0]):
-        budget.bytes_used = base_bytes
-        budget.items_used = base_items
-        reservations.pop(index, None)
-        return False
-    budget.items_used = base_items + reservation[1]
-    reservations[index] = reservation
-    return True
-
-
 def _reserve_chat_budget(
     budget: telemetry_dev.CaptureBudget,
     byte_count: int,
@@ -1307,15 +1262,13 @@ def _record_chat_chunk(
     chunk: Any,
     states: dict[int, _ChatChoice],
     finish_reason_states: dict[int, str],
-    finish_reason_reservations: dict[int, tuple[int, int]],
-    rejected_finish_reasons: set[int],
     output_budget: telemetry_dev.CaptureBudget,
-    finish_reason_budget: telemetry_dev.CaptureBudget,
     capture_output: bool,
     report_error: Callable[[BaseException], None] | None = None,
     unterminated_choices: set[int] | None = None,
 ) -> dict[str, Any]:
     chunk_has_output = False
+    finish_reasons_truncated = False
     field_read_failed = [False]
     choices = _own_field(chunk, "choices", output_budget, field_read_failed, report_error)
     choice_items = _sequence_items(choices)
@@ -1355,47 +1308,27 @@ def _record_chat_chunk(
             bool(content) or bool(refusal) or bool(audio_data) or bool(legacy_arguments)
         )
         finish_reason = _string(
-            _own_field(
-                choice,
-                "finish_reason",
-                finish_reason_budget,
-                field_read_failed,
-                report_error,
-            )
+            _own_field(choice, "finish_reason", None, field_read_failed, report_error)
         )
         if finish_reason is not None:
             finish_reason = finish_reason[:_FINISH_REASON_MAX_LENGTH]
             if unterminated_choices is not None:
                 unterminated_choices.discard(choice_index)
-            if _replace_finish_reason(
-                choice_index,
-                finish_reason,
-                finish_reason_budget,
-                finish_reason_reservations,
+            if (
+                choice_index in finish_reason_states
+                or len(finish_reason_states) < _CHAT_STREAM_CAPTURE_MAX_ITEMS
             ):
                 finish_reason_states[choice_index] = finish_reason
-                rejected_finish_reasons.discard(choice_index)
             else:
-                finish_reason_states.pop(choice_index, None)
-                if (
-                    choice_index in rejected_finish_reasons
-                    or len(rejected_finish_reasons) < _CHAT_STREAM_CAPTURE_MAX_ITEMS
-                ):
-                    rejected_finish_reasons.add(choice_index)
-                else:
-                    finish_reason_budget.truncated = True
-        elif (
-            unterminated_choices is not None
-            and choice_index not in finish_reason_states
-            and choice_index not in rejected_finish_reasons
-        ):
+                finish_reasons_truncated = True
+        elif unterminated_choices is not None and choice_index not in finish_reason_states:
             if (
                 choice_index in unterminated_choices
                 or len(unterminated_choices) < _CHAT_STREAM_CAPTURE_MAX_ITEMS
             ):
                 unterminated_choices.add(choice_index)
             else:
-                finish_reason_budget.truncated = True
+                finish_reasons_truncated = True
         had_state = choice_index in states
         retained_state = states.get(choice_index) if capture_output else None
         if retained_state is not None and finish_reason is not None:
@@ -1500,19 +1433,19 @@ def _record_chat_chunk(
         chunk_has_output = True
         if capture_output:
             output_budget.truncated = True
-        finish_reason_budget.truncated = True
+        finish_reasons_truncated = True
 
     response_id = _string(_own_field(chunk, "id", None, field_read_failed, report_error))
     response_model = _string(_own_field(chunk, "model", None, field_read_failed, report_error))
     usage = _chat_usage(_own_field(chunk, "usage", None, field_read_failed, report_error))
     if field_read_failed[0]:
         output_budget.truncated = True
-        finish_reason_budget.truncated = True
     return {
         "response_id": response_id,
         "response_model": response_model,
         "usage": usage,
         "has_output": chunk_has_output,
+        "finish_reasons_truncated": finish_reasons_truncated,
     }
 
 
@@ -1759,8 +1692,7 @@ class _InstrumentedStream:
         self._report_error = _chat_span_reporter(handle)
         self._states: dict[int, _ChatChoice] = {}
         self._finish_reason_states: dict[int, str] = {}
-        self._finish_reason_reservations: dict[int, tuple[int, int]] = {}
-        self._rejected_finish_reasons: set[int] = set()
+        self._finish_reasons_truncated = False
         self._unterminated_choices: set[int] = set()
         self._usage: dict[str, int | float] | None = None
         self._saw_first = False
@@ -1770,7 +1702,6 @@ class _InstrumentedStream:
         self._budget = _chat_capture_budget(reserve_output_list=self._capture_output)
         # Bound to the budget, not self, so the callback adds no reference cycle.
         self._end = _ending_stream(_end_once(handle), partial(_release_budget, self._budget))
-        self._finish_reason_budget = telemetry_dev.CaptureBudget(_FINISH_REASON_BUDGET_BYTES)
         _hook_response_close(inner, self._on_response_close)
 
     def _iterate(self) -> Iterator[Any]:
@@ -1839,10 +1770,7 @@ class _InstrumentedStream:
             and not (
                 self._mask_output_when_incomplete and (self._budget.truncated or output_incomplete)
             ),
-            self._budget.truncated
-            or output_incomplete
-            or self._finish_reason_budget.truncated
-            or bool(self._rejected_finish_reasons),
+            self._budget.truncated or output_incomplete or self._finish_reasons_truncated,
         )
 
     def _finish(self) -> None:
@@ -1866,7 +1794,6 @@ class _InstrumentedStream:
             self._record(chunk, received_at)
         except Exception as exc:
             self._budget.truncated = True
-            self._finish_reason_budget.truncated = True
             self._report_error(exc)
 
     def _is_synthetic_usage(self, chunk: Any) -> bool:
@@ -1874,7 +1801,6 @@ class _InstrumentedStream:
             return _synthetic_usage_chunk(chunk)
         except Exception as exc:
             self._budget.truncated = True
-            self._finish_reason_budget.truncated = True
             self._report_error(exc)
             return False
 
@@ -1883,14 +1809,13 @@ class _InstrumentedStream:
             chunk,
             self._states,
             self._finish_reason_states,
-            self._finish_reason_reservations,
-            self._rejected_finish_reasons,
             self._budget,
-            self._finish_reason_budget,
             self._capture_output,
             self._report_error,
             self._unterminated_choices,
         )
+        if update["finish_reasons_truncated"]:
+            self._finish_reasons_truncated = True
         if update["has_output"]:
             self._handle.record_output_chunk(received_at * 1000)
         if not self._saw_first:
@@ -1923,8 +1848,7 @@ class _InstrumentedAsyncStream:
         self._report_error = _chat_span_reporter(handle)
         self._states: dict[int, _ChatChoice] = {}
         self._finish_reason_states: dict[int, str] = {}
-        self._finish_reason_reservations: dict[int, tuple[int, int]] = {}
-        self._rejected_finish_reasons: set[int] = set()
+        self._finish_reasons_truncated = False
         self._unterminated_choices: set[int] = set()
         self._usage: dict[str, int | float] | None = None
         self._saw_first = False
@@ -1934,7 +1858,6 @@ class _InstrumentedAsyncStream:
         self._budget = _chat_capture_budget(reserve_output_list=self._capture_output)
         # Bound to the budget, not self, so the callback adds no reference cycle.
         self._end = _ending_stream(_end_once(handle), partial(_release_budget, self._budget))
-        self._finish_reason_budget = telemetry_dev.CaptureBudget(_FINISH_REASON_BUDGET_BYTES)
         _hook_response_close(inner, self._on_response_close)
 
     async def _aiterate(self) -> AsyncIterator[Any]:
@@ -2006,10 +1929,7 @@ class _InstrumentedAsyncStream:
             and not (
                 self._mask_output_when_incomplete and (self._budget.truncated or output_incomplete)
             ),
-            self._budget.truncated
-            or output_incomplete
-            or self._finish_reason_budget.truncated
-            or bool(self._rejected_finish_reasons),
+            self._budget.truncated or output_incomplete or self._finish_reasons_truncated,
         )
 
     def _finish(self) -> None:
@@ -2035,7 +1955,6 @@ class _InstrumentedAsyncStream:
             self._record(chunk, received_at)
         except Exception as exc:
             self._budget.truncated = True
-            self._finish_reason_budget.truncated = True
             self._report_error(exc)
 
     def _is_synthetic_usage(self, chunk: Any) -> bool:
@@ -2043,7 +1962,6 @@ class _InstrumentedAsyncStream:
             return _synthetic_usage_chunk(chunk)
         except Exception as exc:
             self._budget.truncated = True
-            self._finish_reason_budget.truncated = True
             self._report_error(exc)
             return False
 
@@ -2052,14 +1970,13 @@ class _InstrumentedAsyncStream:
             chunk,
             self._states,
             self._finish_reason_states,
-            self._finish_reason_reservations,
-            self._rejected_finish_reasons,
             self._budget,
-            self._finish_reason_budget,
             self._capture_output,
             self._report_error,
             self._unterminated_choices,
         )
+        if update["finish_reasons_truncated"]:
+            self._finish_reasons_truncated = True
         if update["has_output"]:
             self._handle.record_output_chunk(received_at * 1000)
         if not self._saw_first:
