@@ -317,10 +317,25 @@ function sanitizeOutputFile<T>(value: T, keepName: boolean): JsonValue {
   });
 }
 
+/** `record` without the image bytes that its `field` has under `bytesKey`. */
+function withoutImageBytes<T>(record: T, field: string, bytesKey: string): T | JsonRecord {
+  const raw: unknown = record;
+
+  if (!isRecord(raw)) return record;
+  const holder = raw[field];
+
+  if (!isRecord(holder)) return record;
+  const kept = Object.entries(holder).filter(([key]) => key !== bytesKey);
+
+  return { ...raw, [field]: Object.fromEntries(kept) };
+}
+
 export function retrieveRequestFields(input: JsonRecord): SpanFields {
   return omitUndefined({
     provider: PROVIDER,
-    input: isRecord(input.retrievalQuery) ? input.retrievalQuery : undefined,
+    input: isRecord(input.retrievalQuery)
+      ? withoutImageBytes(input.retrievalQuery, "image", "inlineContent")
+      : undefined,
     metadata: { knowledge_base_id: stringValue(input.knowledgeBaseId) },
   });
 }
@@ -331,7 +346,7 @@ export function retrieveResponseFields<T>(output: T): SpanFields {
   const retrievalResults = arrayValue<unknown>(result.retrievalResults);
 
   return mergeFields(awsMetadataFields(result.$metadata), {
-    output: retrievalResults,
+    output: retrievalResults?.map((entry) => withoutImageBytes(entry, "content", "byteContent")),
     metadata: omitUndefined({
       citation_count: retrievalResults?.length,
       guardrail_action: stringValue(result.guardrailAction),

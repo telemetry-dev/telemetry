@@ -3133,6 +3133,43 @@ def test_invoke_model_stream_keeps_streamed_tool_calls_next_to_the_text(
     ]
 
 
+def test_retrieve_records_images_without_their_bytes(
+    memory: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = _client("bedrock-agent-runtime")
+    data_uri = "data:image/png;base64,iVBORw0KGgo="
+    location = {"type": "S3", "s3Location": {"uri": "s3://docs/chart.png"}}
+    _stub_api_call(
+        client,
+        [
+            {
+                "retrievalResults": [
+                    {"content": {"type": "IMAGE", "byteContent": data_uri}, "location": location},
+                    {"content": {"type": "TEXT", "text": "doc"}},
+                ]
+            }
+        ],
+        monkeypatch,
+    )
+    wrap_bedrock(client)
+
+    response = client.retrieve(  # type: ignore[attr-defined]
+        knowledgeBaseId="kb-1",
+        retrievalQuery={"type": "IMAGE", "image": {"format": "png", "inlineContent": b"\x89P"}},
+    )
+
+    (span,) = memory.span_exporter.get_finished_spans()
+    assert _json_attr(span, "gen_ai.input.messages") == {
+        "type": "IMAGE",
+        "image": {"format": "png"},
+    }
+    assert _json_attr(span, "gen_ai.output.messages") == [
+        {"content": {"type": "IMAGE"}, "location": location},
+        {"content": {"type": "TEXT", "text": "doc"}},
+    ]
+    assert response["retrievalResults"][0]["content"]["byteContent"] == data_uri
+
+
 def test_agent_retrieve_rag_flow_and_global_instrument(
     memory: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
