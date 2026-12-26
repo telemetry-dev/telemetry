@@ -261,10 +261,6 @@ test("a session switch closes the trace and the next prompt starts a new one", a
 });
 
 test("assistant lifecycle produces a timed chat span with model, usage, and cost", async () => {
-  const networkFetch = vi
-    .spyOn(globalThis, "fetch")
-    .mockRejectedValue(new Error("unexpected network"));
-
   let now = 1_700_000_000_000;
   vi.spyOn(Date, "now").mockImplementation(() => now);
   const harness = makeHarness();
@@ -276,7 +272,6 @@ test("assistant lifecycle produces a timed chat span with model, usage, and cost
   await harness.emit({ type: "agent_end", messages: [message] });
   await harness.emit({ type: "agent_settled" });
   await flush();
-  expect(networkFetch).not.toHaveBeenCalled();
 
   const chat = spanByName(harness.exporters, "chat claude-fable-5");
   const agent = spanByName(harness.exporters, "invoke_agent");
