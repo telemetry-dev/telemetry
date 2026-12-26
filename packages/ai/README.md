@@ -193,10 +193,7 @@ records the masked error message as its status and exception message, or a gener
 mask omits it or throws, and no stack trace.
 
 The mask sees only error messages. Error names and error types (`error.type` and
-`exception.type`) are recorded unmasked. Without a mask, a wrapper records the original error,
-and OpenTelemetry uses its `code`, when it has one, as `exception.type`. With a mask, a wrapper
-records the exception as `{ name, message }`, so `code` is not used: a file-not-found error with
-code `ENOENT` is recorded with type `Error`.
+`exception.type`) are recorded unmasked. The type can be the error's `code`, such as `ENOENT`.
 
 `ai@7` still accepts `experimental_telemetry` as a deprecated alias for `telemetry`.
 
