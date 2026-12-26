@@ -1,4 +1,4 @@
-import { type Attributes, ROOT_CONTEXT, SpanKind, SpanStatusCode } from "@opentelemetry/api";
+import { ROOT_CONTEXT, SpanKind, SpanStatusCode } from "@opentelemetry/api";
 import { loggingErrorHandler, setGlobalErrorHandler } from "@opentelemetry/core";
 import {
   AlwaysOffSampler,
@@ -16,54 +16,45 @@ import { expect, test, vi } from "vitest";
 import { z } from "zod";
 
 import { telemetryDev } from "../src/v6.ts";
-
-interface MetricRecord {
-  metric: "duration" | "tokens";
-  tokenType?: "input" | "output";
-  value: number;
-  attributes: Attributes;
-}
+import {
+  baseOptions,
+  byOperation,
+  event,
+  makeCapture,
+  maskSecrets,
+  model,
+  spanId,
+  traceId,
+} from "./helpers.ts";
 
 const requestUrl = (input: string | Request | URL): string =>
   input instanceof Request ? input.url : input.toString();
 
-function makeCapture() {
-  const spanBatches: ReadableSpan[][] = [];
-  const metrics: MetricRecord[] = [];
-
-  const overrides = {
-    sendSpans: async (spans: ReadableSpan[]) => {
-      spanBatches.push(spans);
-    },
-    recordDuration: (value: number, attributes: Attributes) => {
-      metrics.push({ metric: "duration", value, attributes });
-    },
-    recordTokens: (tokenType: "input" | "output", value: number, attributes: Attributes) => {
-      metrics.push({ metric: "tokens", tokenType, value, attributes });
-    },
-  };
-
-  return { spanBatches, metrics, overrides };
-}
-
-const model = { provider: "openai", modelId: "gpt-4o" } as const;
-
-const spanId = (s: ReadableSpan) => s.spanContext().spanId;
-const traceId = (s: ReadableSpan) => s.spanContext().traceId;
-
-const byOperation = (spans: ReadableSpan[], operation: string) =>
-  spans.filter((s) => s.attributes["gen_ai.operation.name"] === operation);
-
 const eventNames = (s: ReadableSpan) => s.events.map((ev) => ev.name);
-const event = (s: ReadableSpan, name: string) => s.events.find((ev) => ev.name === name);
+
+// Sends the ai@6 events of a call with one step. `start` and `step` add to the fields of onStart
+// and onStepFinish or replace them.
+const runCall = async (
+  integ: ReturnType<typeof telemetryDev>,
+  { start, step }: { start?: object; step?: object } = {},
+) => {
+  integ.onStart?.({ model, prompt: "hi", ...start });
+  integ.onStepStart?.({ stepNumber: 0, model });
+  integ.onStepFinish?.({
+    stepNumber: 0,
+    model,
+    text: "ok",
+    finishReason: "stop",
+    response: { id: "r", modelId: "gpt-4o" },
+    usage: { inputTokens: 1, outputTokens: 1 },
+    ...step,
+  });
+  await integ.onFinish?.({ text: "ok", finishReason: "stop" });
+};
 
 test("single-step generateText emits a chat root + chat child with all five token kinds", async () => {
   const { spanBatches, metrics, overrides } = makeCapture();
-
-  const integ = telemetryDev(
-    { apiKey: "td_live_test", environment: "test", serviceName: "svc" },
-    overrides,
-  );
+  const integ = telemetryDev(baseOptions, overrides);
 
   integ.onStart?.({
     model,
@@ -158,12 +149,7 @@ test("single-step generateText emits a chat root + chat child with all five toke
 
 test("multi-step run with a tool yields invoke_agent root and parents the tool to its step", async () => {
   const { spanBatches, metrics, overrides } = makeCapture();
-
-  const integ = telemetryDev(
-    { apiKey: "td_live_test", environment: "test", serviceName: "svc" },
-    overrides,
-  );
-
+  const integ = telemetryDev(baseOptions, overrides);
   const toolCall = { toolCallId: "call_1", toolName: "getWeather", input: { city: "SF" } };
 
   integ.onStart?.({
@@ -237,11 +223,7 @@ test("multi-step run with a tool yields invoke_agent root and parents the tool t
 
 test("error finishReason marks root and step ERROR and emits an exception event", async () => {
   const { spanBatches, overrides } = makeCapture();
-
-  const integ = telemetryDev(
-    { apiKey: "td_live_test", environment: "test", serviceName: "svc" },
-    overrides,
-  );
+  const integ = telemetryDev(baseOptions, overrides);
 
   integ.onStart?.({ model, prompt: "boom" });
   integ.onStepStart?.({ stepNumber: 0, model });
@@ -271,12 +253,7 @@ test("error finishReason marks root and step ERROR and emits an exception event"
 
 test("a failed tool call records ERROR status and an exception event", async () => {
   const { spanBatches, overrides } = makeCapture();
-
-  const integ = telemetryDev(
-    { apiKey: "td_live_test", environment: "test", serviceName: "svc" },
-    overrides,
-  );
-
+  const integ = telemetryDev(baseOptions, overrides);
   const callA = { toolCallId: "a", toolName: "t1", input: { n: 1 } };
   const callB = { toolCallId: "b", toolName: "t2", input: { n: 2 } };
   const callC = { toolCallId: "c", toolName: "t3", input: { n: 3 } };
@@ -349,20 +326,9 @@ test("the mask rewrites every exported payload", async () => {
   const { spanBatches, overrides } = makeCapture();
   const keys = new Set<string>();
 
-  const maskSecrets = (value: unknown): unknown =>
-    typeof value === "string"
-      ? value.replaceAll("secret", "[masked]")
-      : Array.isArray(value)
-        ? value.map(maskSecrets)
-        : value !== null && typeof value === "object"
-          ? Object.fromEntries(Object.entries(value).map(([key, item]) => [key, maskSecrets(item)]))
-          : value;
-
   const integ = telemetryDev(
     {
-      apiKey: "td_live_test",
-      environment: "test",
-      serviceName: "svc",
+      ...baseOptions,
       mask: (value, { key }) => {
         keys.add(key);
 
@@ -437,12 +403,7 @@ test("the mask rewrites every exported payload", async () => {
 
 test("gateway provider is relabeled to Vercel AI Gateway on every span", async () => {
   const { spanBatches, overrides } = makeCapture();
-
-  const integ = telemetryDev(
-    { apiKey: "td_live_test", environment: "test", serviceName: "svc" },
-    overrides,
-  );
-
+  const integ = telemetryDev(baseOptions, overrides);
   const gatewayModel = { provider: "gateway", modelId: "openai/gpt-4o" } as const;
   const toolCall = { toolCallId: "c", toolName: "search", input: {} };
   integ.onStart?.({ model: gatewayModel, prompt: "hi", metadata: { sessionId: "g1" } });
@@ -481,29 +442,19 @@ test("gateway provider is relabeled to Vercel AI Gateway on every span", async (
 
 test("model warnings become model.warning events at severity 13", async () => {
   const { spanBatches, overrides } = makeCapture();
+  const integ = telemetryDev(baseOptions, overrides);
 
-  const integ = telemetryDev(
-    { apiKey: "td_live_test", environment: "test", serviceName: "svc" },
-    overrides,
-  );
-
-  integ.onStart?.({ model, prompt: "hi" });
-  integ.onStepStart?.({ stepNumber: 0, model });
-  integ.onStepFinish?.({
-    stepNumber: 0,
-    model,
-    text: "ok",
-    finishReason: "stop",
-    response: { id: "r", modelId: "gpt-4o" },
-    usage: { inputTokens: 1, outputTokens: 1 },
-    warnings: [{ type: "unsupported-setting", setting: "seed", message: "seed is not supported" }],
+  await runCall(integ, {
+    step: {
+      warnings: [
+        { type: "unsupported-setting", setting: "seed", message: "seed is not supported" },
+      ],
+    },
   });
-  await integ.onFinish?.({ text: "ok", finishReason: "stop" });
 
   const spans = spanBatches[0]!;
   const step = spans.find((s) => s.kind === SpanKind.CLIENT)!;
   const warning = event(step, "model.warning");
-  expect(warning).toBeDefined();
   expect(warning?.attributes?.["log.severity_number"]).toBe(13);
   expect(String(warning?.attributes?.["log.message"])).toContain("seed is not supported");
 });
@@ -525,17 +476,7 @@ test("no apiKey is a complete no-op (transport never invoked)", async () => {
       },
     });
 
-    integ.onStart?.({ model, prompt: "x" });
-    integ.onStepStart?.({ stepNumber: 0, model });
-    integ.onStepFinish?.({
-      stepNumber: 0,
-      model,
-      text: "y",
-      finishReason: "stop",
-      response: { id: "r", modelId: "gpt-4o" },
-      usage: {},
-    });
-    await integ.onFinish?.({ text: "y", finishReason: "stop" });
+    await runCall(integ);
 
     expect(calls).toBe(0);
   } finally {
@@ -545,23 +486,9 @@ test("no apiKey is a complete no-op (transport never invoked)", async () => {
 
 test("a step with missing usage records no token metric and no summary usage attrs", async () => {
   const { spanBatches, metrics, overrides } = makeCapture();
+  const integ = telemetryDev(baseOptions, overrides);
 
-  const integ = telemetryDev(
-    { apiKey: "td_live_test", environment: "test", serviceName: "svc" },
-    overrides,
-  );
-
-  integ.onStart?.({ model, prompt: "hi" });
-  integ.onStepStart?.({ stepNumber: 0, model });
-  integ.onStepFinish?.({
-    stepNumber: 0,
-    model,
-    text: "ok",
-    finishReason: "stop",
-    response: { id: "r", modelId: "gpt-4o" },
-    usage: {},
-  });
-  await integ.onFinish?.({ text: "ok", finishReason: "stop" });
+  await runCall(integ, { step: { usage: {} } });
 
   // Absent usage must never be reported as a 0-token observation: no token point on either side.
   expect(metrics.filter((m) => m.metric === "tokens")).toHaveLength(0);
@@ -581,9 +508,7 @@ test("export failure reaches onError even on the waitUntil path", async () => {
 
   const integ = telemetryDev(
     {
-      apiKey: "td_live_test",
-      environment: "test",
-      serviceName: "svc",
+      ...baseOptions,
       waitUntil: (p) => {
         handed = p;
       },
@@ -601,17 +526,7 @@ test("export failure reaches onError even on the waitUntil path", async () => {
     },
   );
 
-  integ.onStart?.({ model, prompt: "hi" });
-  integ.onStepStart?.({ stepNumber: 0, model });
-  integ.onStepFinish?.({
-    stepNumber: 0,
-    model,
-    text: "ok",
-    finishReason: "stop",
-    response: { id: "r", modelId: "gpt-4o" },
-    usage: { inputTokens: 1, outputTokens: 1 },
-  });
-  await integ.onFinish?.({ text: "ok", finishReason: "stop" });
+  await runCall(integ);
 
   // waitUntil received the handed-off flush promise, which never rejects.
   expect(handed).toBeDefined();
@@ -657,17 +572,7 @@ test("spans and metrics use each emitter's own transport (no cross-talk on a sha
 
   // Run a generation on the FIRST (older) emitter after the second was created: its spans and
   // metrics must still go through ITS OWN fetch (A), proving transport is per-call, not shared.
-  integA.onStart?.({ model, prompt: "hi" });
-  integA.onStepStart?.({ stepNumber: 0, model });
-  integA.onStepFinish?.({
-    stepNumber: 0,
-    model,
-    text: "ok",
-    finishReason: "stop",
-    response: { id: "r", modelId: "gpt-4o" },
-    usage: { inputTokens: 1, outputTokens: 1 },
-  });
-  await integA.onFinish?.({ text: "ok", finishReason: "stop" });
+  await runCall(integA);
 
   expect(traceCalls.length).toBeGreaterThan(0);
   expect(traceCalls.every((c) => c === "A")).toBe(true);
@@ -720,17 +625,7 @@ test.each([
     onError: (e) => errors.push(e),
   });
 
-  integ.onStart?.({ model, prompt: "hi" });
-  integ.onStepStart?.({ stepNumber: 0, model });
-  integ.onStepFinish?.({
-    stepNumber: 0,
-    model,
-    text: "ok",
-    finishReason: "stop",
-    response: { id: "r", modelId: "gpt-4o" },
-    usage: { inputTokens: 1, outputTokens: 1 },
-  });
-  await integ.onFinish?.({ text: "ok", finishReason: "stop" });
+  await runCall(integ);
 
   expect(traceCalls).toBe(3);
   expect(errors).toHaveLength(1);
@@ -739,12 +634,7 @@ test.each([
 
 test("step metrics attribute tokens and duration to each step's own model, not the root", async () => {
   const { metrics, overrides } = makeCapture();
-
-  const integ = telemetryDev(
-    { apiKey: "td_live_test", environment: "test", serviceName: "svc" },
-    overrides,
-  );
-
+  const integ = telemetryDev(baseOptions, overrides);
   const modelB = { provider: "anthropic", modelId: "claude-3-5-sonnet" } as const;
 
   // Root/step 0 run on openai/gpt-4o; step 1 falls back to anthropic/claude (mixed-model run).
@@ -772,8 +662,7 @@ test("step metrics attribute tokens and duration to each step's own model, not t
   const durations = metrics.filter((m) => m.metric === "duration");
   expect(durations).toHaveLength(2);
 
-  // Each step's metric carries the model/provider that actually ran it — not the root's. Before the
-  // fix every step inherited the root metricBase (gpt-4o), so the claude point below would not exist.
+  // Each step's metric carries the model/provider that actually ran it, not the root's.
   const openaiDur = durations.find((m) => m.attributes["gen_ai.request.model"] === "gpt-4o");
 
   const claudeDur = durations.find(
@@ -806,8 +695,7 @@ test("a non-OK /v1/metrics response is reported as a failed export, not a succes
   const errors: unknown[] = [];
   const exportErrors: unknown[] = [];
   let metricCalls = 0;
-  // Capture OTel's global error handler: the metric reader only routes here when the export result
-  // is FAILED (code 1). A success (code 0) report — the pre-fix behavior — never reaches it.
+  // The metric reader calls OTel's global error handler only when the export result is FAILED.
   setGlobalErrorHandler((e) => exportErrors.push(e));
 
   try {
@@ -825,17 +713,7 @@ test("a non-OK /v1/metrics response is reported as a failed export, not a succes
       onError: (e) => errors.push(e),
     });
 
-    integ.onStart?.({ model, prompt: "hi" });
-    integ.onStepStart?.({ stepNumber: 0, model });
-    integ.onStepFinish?.({
-      stepNumber: 0,
-      model,
-      text: "ok",
-      finishReason: "stop",
-      response: { id: "r", modelId: "gpt-4o" },
-      usage: { inputTokens: 1, outputTokens: 1 },
-    });
-    await integ.onFinish?.({ text: "ok", finishReason: "stop" });
+    await runCall(integ);
 
     // Our own callback sees the 503 once, after the retries are exhausted.
     expect(errors).toHaveLength(1);
@@ -843,8 +721,7 @@ test("a non-OK /v1/metrics response is reported as a failed export, not a succes
       "telemetry.dev metric ingest failed: 503",
     );
     expect(metricCalls).toBe(3);
-    // The export is marked FAILED, so OTel rethrows it to the global handler — this is the bit the
-    // fix changes (code 0 → code 1).
+    // The export is marked FAILED, so OTel passes it to the global handler.
     expect(
       exportErrors.some((e) => e instanceof Error && /metrics export failed/.test(e.message)),
     ).toBe(true);
@@ -855,12 +732,7 @@ test("a non-OK /v1/metrics response is reported as a failed export, not a succes
 
 test("each step span records its own per-step input messages, not the root input", async () => {
   const { spanBatches, overrides } = makeCapture();
-
-  const integ = telemetryDev(
-    { apiKey: "td_live_test", environment: "test", serviceName: "svc" },
-    overrides,
-  );
-
+  const integ = telemetryDev(baseOptions, overrides);
   const toolCall = { toolCallId: "call_1", toolName: "getWeather", input: { city: "SF" } };
   const step0Messages = [{ role: "user", content: "weather in SF?" }];
 
@@ -911,18 +783,11 @@ test("each step span records its own per-step input messages, not the root input
 
   expect(JSON.parse(String(step0.attributes["gen_ai.input.messages"]))).toEqual(step0Messages);
   expect(JSON.parse(String(step1.attributes["gen_ai.input.messages"]))).toEqual(step1Messages);
-  expect(step0.attributes["gen_ai.input.messages"]).not.toBe(
-    step1.attributes["gen_ai.input.messages"],
-  );
 });
 
 test("a step finishing without onStepStart omits input messages", async () => {
   const { spanBatches, overrides } = makeCapture();
-
-  const integ = telemetryDev(
-    { apiKey: "td_live_test", environment: "test", serviceName: "svc" },
-    overrides,
-  );
+  const integ = telemetryDev(baseOptions, overrides);
 
   integ.onStart?.({ model, messages: [{ role: "user", content: "hi" }] });
   // No onStepStart: the fallback step span has no per-step request to record.
@@ -942,29 +807,11 @@ test("a step finishing without onStepStart omits input messages", async () => {
 
 test("calls that share a sessionId share one trace under the session parent", async () => {
   const { spanBatches, overrides } = makeCapture();
+  const integ = telemetryDev(baseOptions, overrides);
 
-  const integ = telemetryDev(
-    { apiKey: "td_live_test", environment: "test", serviceName: "svc" },
-    overrides,
-  );
-
-  const run = async (sessionId?: string) => {
-    integ.onStart?.({ model, prompt: "hi", metadata: sessionId ? { sessionId } : undefined });
-    integ.onStepStart?.({ stepNumber: 0, model });
-    integ.onStepFinish?.({
-      stepNumber: 0,
-      model,
-      text: "ok",
-      finishReason: "stop",
-      response: { id: "r", modelId: "gpt-4o" },
-      usage: { inputTokens: 1, outputTokens: 1 },
-    });
-    await integ.onFinish?.({ text: "ok", finishReason: "stop" });
-  };
-
-  await run("s1");
-  await run("s1");
-  await run();
+  await runCall(integ, { start: { metadata: { sessionId: "s1" } } });
+  await runCall(integ, { start: { metadata: { sessionId: "s1" } } });
+  await runCall(integ);
 
   const session = sessionSpanContext("td_live_test", "s1");
   const [batch1, batch2, batch3] = spanBatches;
@@ -1013,16 +860,7 @@ test("v6 exports session spans only when the configured sampler selects them", a
         SamplingDecision.RECORD_AND_SAMPLED
       )
         expected.push(id, id);
-      integ.onStart?.({ model, prompt: "hi", metadata: { sessionId } });
-      integ.onStepStart?.({ stepNumber: 0, model });
-      integ.onStepFinish?.({
-        stepNumber: 0,
-        model,
-        text: "ok",
-        finishReason: "stop",
-        usage: { inputTokens: 1, outputTokens: 1 },
-      });
-      await integ.onFinish?.({ text: "ok", finishReason: "stop" });
+      await runCall(integ, { start: { metadata: { sessionId } }, step: { response: undefined } });
     }
 
     expect(spanBatches.flat().map(traceId)).toEqual(expected);
@@ -1090,12 +928,7 @@ test("a real ai@6 generateText run with a tool call records the root, both steps
     stopWhen: () => calls >= 2,
     experimental_telemetry: {
       isEnabled: true,
-      integrations: [
-        telemetryDev(
-          { apiKey: "td_live_test", environment: "test", serviceName: "svc" },
-          overrides,
-        ),
-      ],
+      integrations: [telemetryDev(baseOptions, overrides)],
     },
   });
 
