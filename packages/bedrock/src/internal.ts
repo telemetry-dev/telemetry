@@ -378,18 +378,12 @@ export function arrayValue<T, TValue = unknown>(value: TValue): T[] | undefined 
 }
 
 /** Decodes UTF-8 bytes; with `fatal`, bytes that are not UTF-8 throw instead of decoding lossily. */
-export function bytesToString<T>(value: T, fatal = false): string | undefined {
+function bytesToString<T>(value: T, fatal = false): string | undefined {
   const raw: unknown = value;
 
   if (String(raw) === raw) return raw;
 
-  const decoder = new TextDecoder("utf-8", { fatal });
-
-  if (raw instanceof Uint8Array) return decoder.decode(raw);
-
-  if (ArrayBuffer.isView(raw)) {
-    return decoder.decode(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength));
-  }
+  if (ArrayBuffer.isView(raw)) return new TextDecoder("utf-8", { fatal }).decode(raw);
 }
 
 /**
@@ -600,7 +594,7 @@ export function wrapAsyncIterable<T>(
         // Chunk timing must not reach the caller. A failure loses only the timing; when feed()
         // already failed, the fallback can fail the same way and the reporter drops the repeat.
         try {
-          if (trackOutputChunks && (stateHasOutput ?? bedrockEventHasOutput(event))) {
+          if (trackOutputChunks && (stateHasOutput ?? converseEventHasOutput(event))) {
             span.recordOutputChunk?.(receivedAt);
           }
         } catch (cause) {
@@ -649,68 +643,19 @@ export function wrapAsyncIterable<T>(
   return wrapped as T;
 }
 
-function bedrockEventHasOutput(event: unknown): boolean {
-  const record = isRecord(event) ? event : undefined;
-
-  if (!record) return false;
-  const output = isRecord(record.output) ? record.output : undefined;
-
-  if (typeof output?.text === "string" && output.text.length > 0) return true;
-  const block = isRecord(record.contentBlockDelta) ? record.contentBlockDelta : undefined;
+/** Whether a ConverseStream event carries output. */
+function converseEventHasOutput(event: unknown): boolean {
+  if (!isRecord(event)) return false;
+  const block = isRecord(event.contentBlockDelta) ? event.contentBlockDelta : undefined;
   const delta = isRecord(block?.delta) ? block.delta : undefined;
   const reasoning = isRecord(delta?.reasoningContent) ? delta.reasoningContent : undefined;
   const toolUse = isRecord(delta?.toolUse) ? delta.toolUse : undefined;
 
-  if (
+  return (
     (typeof delta?.text === "string" && delta.text.length > 0) ||
     (typeof reasoning?.text === "string" && reasoning.text.length > 0) ||
     (typeof toolUse?.input === "string" && toolUse.input.length > 0)
-  )
-    return true;
-  const chunk = isRecord(record.chunk) ? record.chunk : undefined;
-  const raw = chunk?.bytes;
-
-  if (raw === undefined) return false;
-
-  const text =
-    typeof raw === "string"
-      ? raw
-      : raw instanceof Uint8Array
-        ? new TextDecoder().decode(raw)
-        : undefined;
-
-  if (!text) return false;
-  const parsed = parseJson(text);
-
-  if (parsed === undefined) return text.length > 0;
-
-  if (!isRecord(parsed)) return false;
-  const parsedDelta = isRecord(parsed.delta) ? parsed.delta : undefined;
-
-  const contentDelta = isRecord(parsed.contentBlockDelta ?? parsed.content_block_delta)
-    ? (parsed.contentBlockDelta ?? parsed.content_block_delta)
-    : undefined;
-
-  const nested =
-    isRecord(contentDelta) && isRecord(contentDelta.delta) ? contentDelta.delta : undefined;
-
-  const generations = Array.isArray(parsed.generations) ? parsed.generations : [];
-  const generation = isRecord(generations[0]) ? generations[0] : undefined;
-  const outputs = Array.isArray(parsed.outputs) ? parsed.outputs : [];
-  const firstOutput = isRecord(outputs[0]) ? outputs[0] : undefined;
-
-  return [
-    parsed.outputText,
-    parsed.generation,
-    parsed.completion,
-    parsed.text,
-    parsedDelta?.text,
-    parsedDelta?.thinking,
-    parsedDelta?.partial_json,
-    nested?.text,
-    firstOutput?.text,
-    generation?.text,
-  ].some((value) => typeof value === "string" && value.length > 0);
+  );
 }
 
 function isAsyncIterable<T>(value: T): value is T & AsyncIterable<unknown> {
