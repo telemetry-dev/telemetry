@@ -1,4 +1,5 @@
 import {
+  activeContext,
   captureEnabled,
   MAX_RECORD_BYTES,
   startSpan,
@@ -8,7 +9,6 @@ import {
   StreamCapture,
 } from "@telemetry-dev/sdk";
 import * as telemetrySdk from "@telemetry-dev/sdk";
-import { activeContext } from "@telemetry-dev/otel";
 import { Chat } from "@openrouter/sdk/sdk/chat.js";
 import { Embeddings } from "@openrouter/sdk/sdk/embeddings.js";
 import { Responses } from "@openrouter/sdk/sdk/responses.js";
@@ -30,16 +30,9 @@ const TERMINAL_RESPONSE_EVENTS = new Set([
 ]);
 
 // Older cores enforce captureOutput and masking when the span ends but expose no policy, so
-// withhold incomplete output from their mask. Retention uses the fixed stream bounds either way;
-// maxAttributeLength is only here to satisfy the policy type.
-const LEGACY_CAPTURE_POLICY: NonNullable<SpanHandle["capturePolicy"]> = {
-  output: true,
-  mask: true,
-  maxAttributeLength: 65_536,
-};
-
+// withhold incomplete output from their mask.
 function maskOutputWhenIncomplete(span: SpanHandle): boolean {
-  return (span.capturePolicy ?? LEGACY_CAPTURE_POLICY).mask;
+  return span.capturePolicy?.mask ?? true;
 }
 
 function markCaptureIncomplete(fields: SpanFields, maskOutput: boolean): SpanFields {
@@ -82,11 +75,7 @@ class OutputBudget {
     private readonly fixedLimit = MAX_RECORD_BYTES,
   ) {}
 
-  private get bytesUsed(): number {
-    return this.used;
-  }
-
-  private set bytesUsed(bytes: number) {
+  private hold(bytes: number): void {
     this.used = bytes;
     if (this.capture) this.capture.bytes = bytes;
   }
@@ -99,7 +88,7 @@ class OutputBudget {
     if (this.truncated) return false;
 
     try {
-      const measured = this.measure(value, this.limit - this.bytesUsed, 0, new Set());
+      const measured = this.measure(value, this.limit - this.used, 0, new Set());
 
       if (measured === undefined) {
         this.truncated = true;
@@ -107,7 +96,7 @@ class OutputBudget {
         return false;
       }
 
-      this.bytesUsed += measured;
+      this.hold(this.used + measured);
 
       return true;
     } catch {
@@ -144,7 +133,7 @@ class OutputBudget {
       return false;
     }
 
-    this.bytesUsed = replacement.used;
+    this.hold(replacement.used);
     this.truncated = false;
 
     return true;
@@ -313,14 +302,9 @@ function responseNative<T>(value: T, seen = new Map<object, JsonValue>()): JsonV
     return result;
   }
 
-  const raw = asRecord(record.raw);
+  const unwrapped = eventRecord(record);
 
-  if (
-    raw &&
-    (record.isUnknown === true || record.is_unknown === true || record.type === "UNKNOWN")
-  ) {
-    return responseNative(raw, seen);
-  }
+  if (unwrapped !== record) return responseNative(unwrapped, seen);
 
   const result: JsonRecord = {};
   seen.set(record, result);
@@ -349,12 +333,6 @@ function eventNumber(event: JsonRecord, camel: string, snake: string): number | 
 
 function eventString(event: JsonRecord, camel: string, snake: string): string | undefined {
   return readString(event[camel]) ?? readString(event[snake]);
-}
-
-function compactUsage(usage: SpanFields["usage"]): SpanFields["usage"] {
-  if (!usage) return undefined;
-
-  return Object.values(usage).some((value) => value !== undefined) ? usage : undefined;
 }
 
 function stopSequences<T>(value: T): string[] | undefined {
@@ -476,7 +454,7 @@ function chatUsage<T>(usage: T): SpanFields["usage"] {
   const promptDetails = asRecord(u?.promptTokensDetails);
   const completionDetails = asRecord(u?.completionTokensDetails);
 
-  return compactUsage({
+  return {
     inputTokens: readNumber(u?.promptTokens),
     outputTokens: readNumber(u?.completionTokens),
     totalTokens: readNumber(u?.totalTokens),
@@ -485,7 +463,7 @@ function chatUsage<T>(usage: T): SpanFields["usage"] {
     reasoningOutputTokens: readNumber(completionDetails?.reasoningTokens),
     audioInputTokens: readNumber(promptDetails?.audioTokens),
     audioOutputTokens: readNumber(completionDetails?.audioTokens),
-  });
+  };
 }
 
 function finishReasonFields(finishReasons: string[]): SpanFields {
@@ -546,7 +524,7 @@ function responsesUsage<T>(usage: T): SpanFields["usage"] {
   const inputDetails = asRecord(u?.inputTokensDetails) ?? asRecord(u?.input_tokens_details);
   const outputDetails = asRecord(u?.outputTokensDetails) ?? asRecord(u?.output_tokens_details);
 
-  return compactUsage({
+  return {
     inputTokens: readNumber(u?.inputTokens) ?? readNumber(u?.input_tokens),
     outputTokens: readNumber(u?.outputTokens) ?? readNumber(u?.output_tokens),
     totalTokens: readNumber(u?.totalTokens) ?? readNumber(u?.total_tokens),
@@ -556,7 +534,7 @@ function responsesUsage<T>(usage: T): SpanFields["usage"] {
       readNumber(inputDetails?.cacheWriteTokens) ?? readNumber(inputDetails?.cache_write_tokens),
     reasoningOutputTokens:
       readNumber(outputDetails?.reasoningTokens) ?? readNumber(outputDetails?.reasoning_tokens),
-  });
+  };
 }
 
 function responsesResponse<T>(response: T, includeOutput = true): SpanFields {
@@ -641,13 +619,13 @@ function embeddingsResponse<T>(response: T): SpanFields {
   return {
     responseModel: readString(r.model),
     responseId: readString(r.id),
-    usage: compactUsage({
+    usage: {
       inputTokens: readNumber(usage?.promptTokens),
       totalTokens: readNumber(usage?.totalTokens),
       textInputTokens: readNumber(promptDetails?.textTokens),
       imageInputTokens: readNumber(promptDetails?.imageTokens),
       audioInputTokens: readNumber(promptDetails?.audioTokens),
-    }),
+    },
     costUsd: usageCost(usage),
   };
 }
@@ -661,16 +639,6 @@ function markWrapped<T extends WrappedFunction>(fn: T, original: Method): T {
   Object.defineProperty(fn, ORIGINAL, { value: original });
 
   return fn;
-}
-
-function endOnce(span: SpanHandle): (fields?: SpanFields) => void {
-  let ended = false;
-
-  return (fields?: SpanFields) => {
-    if (ended) return;
-    ended = true;
-    span.end(fields);
-  };
 }
 
 function getChoiceState(
@@ -724,33 +692,31 @@ function mergeToolCall(state: ChatChoiceState, delta: JsonRecord): void {
   state.toolCalls.set(index, current);
 }
 
+function inIndexOrder<T>(values: Map<number, T>): T[] {
+  return [...values].sort(([left], [right]) => left - right).map(([, value]) => value);
+}
+
 function chatOutput(states: Map<number, ChatChoiceState>): JsonRecord[] {
-  return [...states.entries()]
-    .sort(([left], [right]) => left - right)
-    .map(([, state]) => {
-      const message = { role: state.role ?? "assistant" };
+  return inIndexOrder(states).map((state) => {
+    const message = { role: state.role ?? "assistant" };
 
-      if (state.content.length > 0) Object.assign(message, { content: state.content });
-      else if (state.toolCalls.size > 0) Object.assign(message, { content: null });
+    if (state.content.length > 0) Object.assign(message, { content: state.content });
+    else if (state.toolCalls.size > 0) Object.assign(message, { content: null });
 
-      if (state.reasoning.length > 0) Object.assign(message, { reasoning: state.reasoning });
+    if (state.reasoning.length > 0) Object.assign(message, { reasoning: state.reasoning });
 
-      if (state.reasoningDetails.length > 0) {
-        Object.assign(message, { reasoningDetails: state.reasoningDetails });
-      }
+    if (state.reasoningDetails.length > 0) {
+      Object.assign(message, { reasoningDetails: state.reasoningDetails });
+    }
 
-      if (state.refusal.length > 0) Object.assign(message, { refusal: state.refusal });
+    if (state.refusal.length > 0) Object.assign(message, { refusal: state.refusal });
 
-      if (state.toolCalls.size > 0) {
-        Object.assign(message, {
-          tool_calls: [...state.toolCalls.entries()]
-            .sort(([left], [right]) => left - right)
-            .map(([, toolCall]) => toolCall),
-        });
-      }
+    if (state.toolCalls.size > 0) {
+      Object.assign(message, { tool_calls: inIndexOrder(state.toolCalls) });
+    }
 
-      return message;
-    });
+    return message;
+  });
 }
 
 function chatPartialFields(
@@ -760,9 +726,8 @@ function chatPartialFields(
   budget: OutputBudget,
   capture: { completed: boolean; maskOutput: boolean } = { completed: true, maskOutput: false },
 ): SpanFields {
-  const finishReasons = [...states.entries()]
-    .sort(([left], [right]) => left - right)
-    .map(([, state]) => state.finishReason)
+  const finishReasons = inIndexOrder(states)
+    .map((state) => state.finishReason)
     .filter((reason): reason is string => reason !== undefined);
 
   const fields: SpanFields = {
@@ -826,19 +791,13 @@ function recordChatChunk<T>(chunk: T, states: Map<number, ChatChoiceState>, budg
   const code = readNumber(error?.code) ?? readString(error?.code);
   const message = readString(error?.message);
 
-  const update = {
+  return {
     responseId: readString(c.id),
     responseModel: readString(c.model),
     usagePresent: c.usage !== undefined,
     usage: chatUsage(c.usage),
     costUsd: usageCost(c.usage),
-  };
-
-  if (!error) return update;
-
-  return {
-    ...update,
-    error: providerFailure("chat stream error", code, message, "stream error"),
+    error: error && providerFailure("chat stream error", code, message, "stream error"),
   };
 }
 
@@ -931,7 +890,6 @@ function createObservedChatStream(
   let costUsd: number | undefined;
   let responseId: string | undefined;
   let responseModel: string | undefined;
-  let streamError: Error | undefined;
   let sawFirst = false;
 
   return observeStream(
@@ -945,18 +903,13 @@ function createObservedChatStream(
             const delta = asRecord(asRecord(choice)?.delta);
             const audio = asRecord(delta?.audio);
 
-            const reasoningDetails = [
-              ...(asArray(delta?.reasoningDetails) ?? []),
-              ...(asArray(delta?.reasoning_details) ?? []),
-            ];
-
             return (
               delta &&
               ((typeof delta.content === "string" && delta.content.length > 0) ||
                 (typeof delta.reasoning === "string" && delta.reasoning.length > 0) ||
                 (typeof delta.refusal === "string" && delta.refusal.length > 0) ||
                 (typeof audio?.data === "string" && audio.data.length > 0) ||
-                reasoningDetails.some((detail) => {
+                (asArray(delta.reasoningDetails) ?? []).some((detail) => {
                   const record = asRecord(detail);
 
                   return (
@@ -992,35 +945,19 @@ function createObservedChatStream(
           costUsd = update.costUsd;
         }
 
-        if ("error" in update && update.error) {
-          streamError = update.error;
-
-          return {
-            ...chatPartialFields(states, usage, costUsd, budget, {
-              completed: false,
-              maskOutput: maskOutputWhenIncomplete(span()),
-            }),
-            responseId,
-            responseModel,
-            error: update.error,
-          };
-        }
-
-        return undefined;
+        return update.error && this.finish(update.error);
       },
       finish(cause, completed = false) {
         const fields: SpanFields = {
           ...chatPartialFields(states, usage, costUsd, budget, {
-            completed: completed && cause === undefined && streamError === undefined,
+            completed,
             maskOutput: maskOutputWhenIncomplete(span()),
           }),
           responseId,
           responseModel,
         };
 
-        if (cause !== undefined || streamError !== undefined) {
-          fields.error = (cause ?? streamError) as Error;
-        }
+        if (cause !== undefined) fields.error = cause as Error;
 
         return fields;
       },
@@ -1036,31 +973,10 @@ function createObservedChatStream(
 }
 
 function responsesStreamOutput(
-  states: Map<number, ResponsesOutputItemState>,
+  states: Map<number, { item: JsonRecord }>,
   syntheticEvents: JsonRecord[],
 ): JsonRecord[] {
-  return [
-    ...[...states.entries()].sort(([left], [right]) => left - right).map(([, state]) => state.item),
-    ...syntheticEvents,
-  ];
-}
-
-function responsesStreamOutputWithItem(
-  states: Map<number, ResponsesOutputItemState>,
-  syntheticEvents: JsonRecord[],
-  outputIndex: number,
-  item: JsonRecord,
-): JsonRecord[] {
-  const items = [...states.entries()].map(([index, state]) => [index, state.item] as const);
-  const position = items.findIndex(([index]) => index === outputIndex);
-
-  if (position === -1) items.push([outputIndex, item]);
-  else items[position] = [outputIndex, item];
-
-  return [
-    ...items.sort(([left], [right]) => left - right).map(([, value]) => value),
-    ...syntheticEvents,
-  ];
+  return [...inIndexOrder(states).map((state) => state.item), ...syntheticEvents];
 }
 
 function hydrateResponsesItem(
@@ -1114,55 +1030,17 @@ function getResponsesItem(
 
 function responsesItemCandidate(
   state: ResponsesOutputItemState,
-  contentIndex?: number,
-  content?: JsonRecord,
-  summaryIndex?: number,
-  summary?: JsonRecord,
-) {
-  const item = { ...state.item };
-
-  if (contentIndex !== undefined && content !== undefined) {
-    const values = new Map(state.content);
-    values.set(contentIndex, content);
-    item.content = [...values.entries()]
-      .sort(([left], [right]) => left - right)
-      .map(([, value]) => value);
-  }
-
-  if (summaryIndex !== undefined && summary !== undefined) {
-    const values = new Map(state.summary);
-    values.set(summaryIndex, summary);
-    item.summary = [...values.entries()]
-      .sort(([left], [right]) => left - right)
-      .map(([, value]) => value);
-  }
-
-  return item;
+  field: "content" | "summary",
+  index: number,
+  part: JsonRecord,
+): JsonRecord {
+  return { ...state.item, [field]: inIndexOrder(new Map(state[field]).set(index, part)) };
 }
 
 function syncResponsesItem(state: ResponsesOutputItemState): void {
-  if (state.content.size > 0) {
-    state.item.content = [...state.content.entries()]
-      .sort(([left], [right]) => left - right)
-      .map(([, content]) => content);
-  }
+  if (state.content.size > 0) state.item.content = inIndexOrder(state.content);
 
-  if (state.summary.size > 0) {
-    state.item.summary = [...state.summary.entries()]
-      .sort(([left], [right]) => left - right)
-      .map(([, summary]) => summary);
-  }
-}
-
-function replaceResponsesOutput<T>(
-  budget: OutputBudget,
-  output: T,
-  providerCapture: { truncated: boolean },
-): boolean {
-  if (!budget.replace(output)) return false;
-  budget.truncated = providerCapture.truncated;
-
-  return true;
+  if (state.summary.size > 0) state.item.summary = inIndexOrder(state.summary);
 }
 
 function responsesProviderEventPayload(event: JsonRecord, type: string) {
@@ -1188,6 +1066,22 @@ function recordResponsesEvent(
 
   if (!type) return false;
   const outputIndex = eventNumber(event, "outputIndex", "output_index") ?? 0;
+  const existing = states.get(outputIndex);
+
+  const replaceItem = (item: JsonRecord): boolean => {
+    const items = new Map<number, { item: JsonRecord }>(states).set(outputIndex, { item });
+
+    if (!budget.replace(responsesStreamOutput(items, syntheticEvents))) {
+      // Drop the empty item that a refused event added.
+      if (!existing) states.delete(outputIndex);
+
+      return false;
+    }
+
+    budget.truncated = providerCapture.truncated;
+
+    return true;
+  };
 
   if (type === "response.output_item.added" || type === "response.output_item.done") {
     const replacement = type.endsWith(".done");
@@ -1203,23 +1097,21 @@ function recordResponsesEvent(
 
     if (!item) return false;
 
-    if (replacement) {
-      if (
-        !replaceResponsesOutput(
-          budget,
-          responsesStreamOutputWithItem(states, syntheticEvents, outputIndex, item),
-          providerCapture,
-        )
-      ) {
-        return false;
-      }
-    } else if (!budget.accept(item)) return false;
+    const kept = replacement ? replaceItem(item) : budget.accept(item);
+
+    if (!kept) return false;
     hydrateResponsesItem(states, outputIndex, item);
 
     return true;
   }
 
-  if (type === "response.content_part.added" || type === "response.content_part.done") {
+  if (
+    type === "response.content_part.added" ||
+    type === "response.content_part.done" ||
+    type === "response.reasoning_summary_part.added" ||
+    type === "response.reasoning_summary_part.done"
+  ) {
+    const field = type.startsWith("response.content_part.") ? "content" : "summary";
     const replacement = type.endsWith(".done");
     const preflight = replacement ? budget.preflight() : budget;
 
@@ -1232,26 +1124,15 @@ function recordResponsesEvent(
     const part = asRecord(responseNative(event.part));
 
     if (!part) return false;
-    const existing = states.get(outputIndex);
     const state = getResponsesItem(states, outputIndex, event, type);
-    const contentIndex = eventNumber(event, "contentIndex", "content_index") ?? 0;
+    const index = eventNumber(event, `${field}Index`, `${field}_index`) ?? 0;
 
-    if (replacement) {
-      const item = responsesItemCandidate(state, contentIndex, part);
+    const kept = replacement
+      ? replaceItem(responsesItemCandidate(state, field, index, part))
+      : budget.accept(part);
 
-      if (
-        !replaceResponsesOutput(
-          budget,
-          responsesStreamOutputWithItem(states, syntheticEvents, outputIndex, item),
-          providerCapture,
-        )
-      ) {
-        if (!existing) states.delete(outputIndex);
-
-        return false;
-      }
-    } else if (!budget.accept(part)) return false;
-    state.content.set(contentIndex, part);
+    if (!kept) return false;
+    state[field].set(index, part);
     syncResponsesItem(state);
 
     return true;
@@ -1259,7 +1140,7 @@ function recordResponsesEvent(
 
   if (type === "response.output_text.annotation.added") {
     const contentIndex = eventNumber(event, "contentIndex", "content_index") ?? 0;
-    const existingPart = states.get(outputIndex)?.content.get(contentIndex);
+    const existingPart = existing?.content.get(contentIndex);
     const annotations = asArray(existingPart?.annotations) ?? [];
     const annotationIndex = eventNumber(event, "annotationIndex", "annotation_index");
 
@@ -1306,7 +1187,6 @@ function recordResponsesEvent(
     type === "response.custom_tool_call_input.done"
   ) {
     const functionCall = type.startsWith("response.function_call_arguments");
-    const existing = states.get(outputIndex);
 
     const state =
       existing ??
@@ -1332,18 +1212,7 @@ function recordResponsesEvent(
       if (event.name !== undefined) item.name = event.name;
       item.status = "completed";
 
-      if (
-        !replaceResponsesOutput(
-          budget,
-          responsesStreamOutputWithItem(states, syntheticEvents, outputIndex, item),
-          providerCapture,
-        )
-      ) {
-        if (!existing) states.delete(outputIndex);
-
-        return false;
-      }
-
+      if (!replaceItem(item)) return false;
       state.item = item;
     } else {
       if (!budget.accept(value)) return false;
@@ -1351,47 +1220,6 @@ function recordResponsesEvent(
 
       if (event.name !== undefined) state.item.name = event.name;
     }
-
-    return true;
-  }
-
-  if (
-    type === "response.reasoning_summary_part.added" ||
-    type === "response.reasoning_summary_part.done"
-  ) {
-    const replacement = type.endsWith(".done");
-    const preflight = replacement ? budget.preflight() : budget;
-
-    if (!preflight.canAccept(event.part)) {
-      budget.truncated = true;
-
-      return false;
-    }
-
-    const part = asRecord(responseNative(event.part));
-
-    if (!part) return false;
-    const existing = states.get(outputIndex);
-    const state = getResponsesItem(states, outputIndex, event, type);
-    const summaryIndex = eventNumber(event, "summaryIndex", "summary_index") ?? 0;
-
-    if (replacement) {
-      const item = responsesItemCandidate(state, undefined, undefined, summaryIndex, part);
-
-      if (
-        !replaceResponsesOutput(
-          budget,
-          responsesStreamOutputWithItem(states, syntheticEvents, outputIndex, item),
-          providerCapture,
-        )
-      ) {
-        if (!existing) states.delete(outputIndex);
-
-        return false;
-      }
-    } else if (!budget.accept(part)) return false;
-    state.summary.set(summaryIndex, part);
-    syncResponsesItem(state);
 
     return true;
   }
@@ -1424,7 +1252,6 @@ function recordResponsesEvent(
     };
 
     if (!budget.accept(synthetic)) {
-      budget.truncated = true;
       providerCapture.truncated = true;
 
       return false;
@@ -1456,7 +1283,6 @@ function recordResponsesEvent(
 
   if (value === undefined || (!done && !budget.accept(value))) return false;
   const summaryText = type.startsWith("response.reasoning_summary_text.");
-  const existing = states.get(outputIndex);
   const state = getResponsesItem(states, outputIndex, event, type);
 
   if (summaryText) {
@@ -1474,20 +1300,8 @@ function recordResponsesEvent(
 
     if (done) {
       const part = { ...summary, text: value };
-      const item = responsesItemCandidate(state, undefined, undefined, summaryIndex, part);
 
-      if (
-        !replaceResponsesOutput(
-          budget,
-          responsesStreamOutputWithItem(states, syntheticEvents, outputIndex, item),
-          providerCapture,
-        )
-      ) {
-        if (!existing) states.delete(outputIndex);
-
-        return false;
-      }
-
+      if (!replaceItem(responsesItemCandidate(state, "summary", summaryIndex, part))) return false;
       state.summary.set(summaryIndex, part);
       syncResponsesItem(state);
     } else {
@@ -1524,17 +1338,7 @@ function recordResponsesEvent(
       [refusal ? "refusal" : "text"]: value,
     };
 
-    const item = responsesItemCandidate(state, contentIndex, replacement);
-
-    if (
-      !replaceResponsesOutput(
-        budget,
-        responsesStreamOutputWithItem(states, syntheticEvents, outputIndex, item),
-        providerCapture,
-      )
-    ) {
-      if (!existing) states.delete(outputIndex);
-
+    if (!replaceItem(responsesItemCandidate(state, "content", contentIndex, replacement))) {
       return false;
     }
 
@@ -1757,19 +1561,15 @@ function wrapMethod<Fn extends Method>(
     const startedAt = Date.now();
     const parent = activeContext();
     let span: SpanHandle | undefined;
-    let finish: ((fields?: SpanFields) => void) | undefined;
+    let ended = false;
 
-    const getSpan = () => {
-      if (span) return span;
-      span = startSpan(mapped.name, { ...mapped.fields, parent, startTime: startedAt });
-      finish = endOnce(span);
-
-      return span;
-    };
+    const getSpan = () =>
+      (span ??= startSpan(mapped.name, { ...mapped.fields, parent, startTime: startedAt }));
 
     const end = (fields?: SpanFields) => {
-      getSpan();
-      finish?.(fields);
+      if (ended) return;
+      ended = true;
+      getSpan().end(fields);
     };
 
     if (!streaming) getSpan();
@@ -1804,14 +1604,14 @@ function wrapMethod<Fn extends Method>(
   return marked as Fn;
 }
 
-function patchInstanceMethod<T extends CallableRecord>(
-  target: T,
-  key: keyof T,
+function patchInstanceMethod(
+  target: object,
+  key: string,
   operation: Operation,
   request: (value: JsonRecord) => RequestMapping,
   response: <R>(value: R) => SpanFields,
 ): void {
-  const current = target[key];
+  const current = (target as CallableRecord)[key];
 
   if (isWrapped(current) && Object.prototype.hasOwnProperty.call(target, key)) return;
   const original = isWrapped(current) ? current[ORIGINAL] : current;
@@ -1847,12 +1647,7 @@ let restorePatches: Array<() => void> = [];
 
 export function wrapOpenRouter<T extends OpenRouterClient>(client: T): T {
   if (wrappedClients.has(client)) return client;
-  const rawChat: unknown = client.chat;
-  const chat = rawChat as CallableRecord & { send?: WrappedFunction };
-  const rawResponses: unknown = client.responses;
-  const responses = rawResponses as CallableRecord & { send?: WrappedFunction };
-  const rawEmbeddings: unknown = client.embeddings;
-  const embeddings = rawEmbeddings as CallableRecord & { generate?: WrappedFunction };
+  const { chat, responses, embeddings } = client;
   patchInstanceMethod(chat, "send", "chat", chatRequest, chatResponse);
   patchInstanceMethod(responses, "send", "responses", responsesRequest, responsesResponse);
   patchInstanceMethod(embeddings, "generate", "embeddings", embeddingsRequest, embeddingsResponse);
