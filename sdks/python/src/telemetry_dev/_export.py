@@ -9,7 +9,6 @@ import math
 import os
 import threading
 import time
-import weakref
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import timezone
@@ -399,15 +398,7 @@ class ExportQueueBudget:
         self._label = label
         self._on_error = on_error
         self._lock = ProcessLock(threading.Lock)
-        self._count = 0
-        self._size = 0
-        self._reported = False
-        if hasattr(os, "register_at_fork"):
-            # The batch processor clears its queue in a forked child, so the budget starts over.
-            reset = weakref.WeakMethod(self._reset)
-            os.register_at_fork(after_in_child=lambda: (method := reset()) and method())
-
-    def _reset(self) -> None:
+        self._counts_pid = os.getpid()
         self._count = 0
         self._size = 0
         self._reported = False
@@ -415,6 +406,15 @@ class ExportQueueBudget:
     def admit(self, record: Any) -> bool:
         size = _record_size(record)
         with self._lock():
+            pid = os.getpid()
+            if self._counts_pid != pid:
+                # The batch processor drops the parent's queue in a forked process before it
+                # queues this record, also after a fork that runs no hooks, so the budget starts
+                # over.
+                self._counts_pid = pid
+                self._count = 0
+                self._size = 0
+                self._reported = False
             full = self._count >= self._max_count or (
                 self._count > 0 and self._size + size > self._max_size
             )
