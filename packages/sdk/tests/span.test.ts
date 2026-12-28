@@ -198,12 +198,8 @@ test("an agent or a tool span without a name field takes the name of the span, a
   // A span named after its operation names no agent or tool.
   startSpan("invoke_agent", { type: "agent" }).end();
   startSpan("execute_tool lookup", { type: "tool" }).end();
-  // Nor does the span of a flow, which is an agent span.
-  startSpan("invoke_flow", { type: "agent" }).end();
-  startSpan("invoke_flow FLOW123", { type: "agent", agentId: "FLOW123" }).end();
   await flush();
-
-  const [agent, tool, step, unnamedAgent, unnamedTool, flow, flowWithId] = spans.getFinishedSpans();
+  const [agent, tool, step, unnamedAgent, unnamedTool] = spans.getFinishedSpans();
   expect(agent!.attributes["gen_ai.agent.name"]).toBe("turn");
   expect(tool!.attributes["gen_ai.tool.name"]).toBe("lookup");
   expect(tool!.attributes["gen_ai.agent.name"]).toBeUndefined();
@@ -211,9 +207,25 @@ test("an agent or a tool span without a name field takes the name of the span, a
   expect(step!.attributes["gen_ai.tool.name"]).toBeUndefined();
   expect(unnamedAgent!.attributes["gen_ai.agent.name"]).toBeUndefined();
   expect(unnamedTool!.attributes["gen_ai.tool.name"]).toBeUndefined();
+});
+
+test("a flow span named after its operation names no agent, as in Python", async () => {
+  const { spans } = setup();
+  startSpan("invoke_flow", { type: "agent" }).end();
+  startSpan("invoke_flow FLOW123", { type: "agent", agentId: "FLOW123" }).end();
+  startSpan("invoke_flow FLOW123", { type: "agent", agentName: "router" }).end();
+  startSpan("invoke_flowchart", { type: "agent" }).end();
+  startSpan("invoke_flow x", { type: "tool" }).end();
+  await flush();
+  const [flow, flowWithId, namedFlow, otherAgent, tool] = spans.getFinishedSpans();
   expect(flow!.attributes["gen_ai.agent.name"]).toBeUndefined();
   expect(flowWithId!.attributes["gen_ai.agent.name"]).toBeUndefined();
   expect(flowWithId!.attributes["gen_ai.agent.id"]).toBe("FLOW123");
+  expect(namedFlow!.attributes["gen_ai.agent.name"]).toBe("router");
+  // Only the operation itself, or the operation and a space, counts.
+  expect(otherAgent!.attributes["gen_ai.agent.name"]).toBe("invoke_flowchart");
+  // The rule is for agent spans, so a tool keeps its name.
+  expect(tool!.attributes["gen_ai.tool.name"]).toBe("invoke_flow x");
 });
 
 test("agent fields map and update() applies later fields", async () => {
