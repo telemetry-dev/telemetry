@@ -92,6 +92,15 @@ def test_a_span_named_after_its_operation_names_no_agent_or_tool(memory: SimpleN
     assert "gen_ai.tool.name" not in tool
 
 
+def test_a_flow_span_named_after_its_operation_names_no_agent(memory: SimpleNamespace) -> None:
+    telemetry_dev.start_span("invoke_flow", type="agent").end()
+    telemetry_dev.start_span("invoke_flow FLOW123", type="agent", agent_id="FLOW123").end()
+    flow, flow_with_id = (attrs(span) for span in memory.span_exporter.get_finished_spans())
+    assert "gen_ai.agent.name" not in flow
+    assert "gen_ai.agent.name" not in flow_with_id
+    assert flow_with_id["gen_ai.agent.id"] == "FLOW123"
+
+
 def test_full_field_mapping(memory: SimpleNamespace) -> None:
     telemetry_dev.start_span(
         "gen",

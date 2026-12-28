@@ -198,8 +198,12 @@ test("an agent or a tool span without a name field takes the name of the span, a
   // A span named after its operation names no agent or tool.
   startSpan("invoke_agent", { type: "agent" }).end();
   startSpan("execute_tool lookup", { type: "tool" }).end();
+  // Nor does the span of a flow, which is an agent span.
+  startSpan("invoke_flow", { type: "agent" }).end();
+  startSpan("invoke_flow FLOW123", { type: "agent", agentId: "FLOW123" }).end();
   await flush();
-  const [agent, tool, step, unnamedAgent, unnamedTool] = spans.getFinishedSpans();
+
+  const [agent, tool, step, unnamedAgent, unnamedTool, flow, flowWithId] = spans.getFinishedSpans();
   expect(agent!.attributes["gen_ai.agent.name"]).toBe("turn");
   expect(tool!.attributes["gen_ai.tool.name"]).toBe("lookup");
   expect(tool!.attributes["gen_ai.agent.name"]).toBeUndefined();
@@ -207,6 +211,9 @@ test("an agent or a tool span without a name field takes the name of the span, a
   expect(step!.attributes["gen_ai.tool.name"]).toBeUndefined();
   expect(unnamedAgent!.attributes["gen_ai.agent.name"]).toBeUndefined();
   expect(unnamedTool!.attributes["gen_ai.tool.name"]).toBeUndefined();
+  expect(flow!.attributes["gen_ai.agent.name"]).toBeUndefined();
+  expect(flowWithId!.attributes["gen_ai.agent.name"]).toBeUndefined();
+  expect(flowWithId!.attributes["gen_ai.agent.id"]).toBe("FLOW123");
 });
 
 test("agent fields map and update() applies later fields", async () => {
