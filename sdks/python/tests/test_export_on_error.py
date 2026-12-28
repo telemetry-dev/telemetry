@@ -1384,7 +1384,8 @@ def test_spans_past_max_queue_size_are_dropped_and_reported_without_evicting_que
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
 @pytest.mark.filterwarnings("ignore:This process .* is multi-threaded:DeprecationWarning")
-def test_a_forked_child_starts_with_an_empty_export_queue() -> None:
+@pytest.mark.parametrize("hooks", [True, False], ids=["hooks", "no hooks"])
+def test_a_forked_child_starts_with_an_empty_export_queue(hooks: bool) -> None:
     errors: list[BaseException] = []
     exporter = InMemorySpanExporter()
     processor = TelemetrySpanProcessor(
@@ -1399,7 +1400,7 @@ def test_a_forked_child_starts_with_an_empty_export_queue() -> None:
     tracer = provider.get_tracer("test")
     # The parent's queue is full by size when it forks.
     tracer.start_span("parent", attributes={"input": "i" * 1_000}).end()
-    pid = os.fork()
+    pid = os.fork() if hooks else _fork_without_hooks()
     if pid == 0:
         code = 1
         try:
