@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.1.8](https://github.com/telemetry-dev/telemetry/compare/langchain-v0.1.7...langchain-v0.1.8) (2026-12-29)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * devDependencies
+    * @telemetry-dev/sdk bumped to 0.2.14
+  * peerDependencies
+    * @telemetry-dev/sdk bumped to 0.2.14
+
 ## [0.1.7](https://github.com/telemetry-dev/telemetry/compare/langchain-v0.1.6...langchain-v0.1.7) (2026-12-08)
 
 
