@@ -3213,6 +3213,9 @@ def test_agent_retrieve_rag_flow_and_global_instrument(
     assert spans[2].attributes["td.metadata.citation_count"] == "1"
     assert spans[3].attributes["td.metadata.citation_count"] == "1"
     assert spans[3].attributes["td.metadata.bedrock_session_id"] == "sess-stream"
+    assert spans[4].name == "invoke_flow flow-1"
+    assert spans[4].attributes["gen_ai.agent.id"] == "flow-1"
+    assert "gen_ai.agent.name" not in spans[4].attributes
     assert _json_attr(spans[4], "gen_ai.output.messages") == [
         {"document": {"value": 1}},
         {"document": {"prompt": "more"}},

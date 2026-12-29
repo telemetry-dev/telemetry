@@ -882,8 +882,12 @@ def start_span(
         attrs = _fields_to_attributes(client, state, fields)
         initial: dict[str, otel_types.AttributeValue] = {ATTR_OPERATION: operation}
         # A span named after its operation, such as "invoke_agent" or "invoke_agent AGENT123" from
-        # an integration that names it by id, names no agent or tool.
-        named = name != operation and not name.startswith(f"{operation} ")
+        # an integration that names it by id, names no agent or tool. The span of a Bedrock flow is
+        # an agent span named "invoke_flow FLOW123".
+        name_operations = (
+            (operation, "invoke_flow") if operation == "invoke_agent" else (operation,)
+        )
+        named = not any(name == value or name.startswith(f"{value} ") for value in name_operations)
         if operation == "execute_tool" and named:
             initial[ATTR_TOOL_NAME] = name
         elif operation == "invoke_agent" and named:

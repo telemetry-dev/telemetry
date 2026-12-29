@@ -245,11 +245,17 @@ export function createSpanHandle(
 
   // An agent or a tool is named after its span unless a field names it, as in the Python SDK. A
   // span named after its operation, such as "invoke_agent" or "invoke_agent AGENT123" from an
-  // integration that names it by id, names no agent or tool.
+  // integration that names it by id, names no agent or tool. The span of a Bedrock flow is an
+  // agent span named "invoke_flow FLOW123".
   const spanName = options.name || name;
   const typeOperation = SPAN_TYPE_OPERATIONS[meta.type];
-  const defaultName =
-    spanName === typeOperation || spanName.startsWith(`${typeOperation} `) ? undefined : spanName;
+  const nameOperations = meta.type === "agent" ? [typeOperation, "invoke_flow"] : [typeOperation];
+
+  const defaultName = nameOperations.some(
+    (value) => spanName === value || spanName.startsWith(`${value} `),
+  )
+    ? undefined
+    : spanName;
 
   const span = core.tracer.startSpan(
     name,

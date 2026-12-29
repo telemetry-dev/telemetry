@@ -1215,6 +1215,8 @@ test("RetrieveAndGenerateStream and InvokeFlow finish from streams", async () =>
   expect(ragSpan.attributes["td.metadata.citation_count"]).toBe("1");
   expect(ragSpan.attributes["td.metadata.bedrock_session_id"]).toBe("sess-stream");
   expect(flowSpan.name).toBe("invoke_flow flow-1");
+  expect(flowSpan.attributes["gen_ai.agent.id"]).toBe("flow-1");
+  expect(flowSpan.attributes["gen_ai.agent.name"]).toBeUndefined();
   expect(flowSpan.attributes["gen_ai.provider.name"]).toBe("amazon-bedrock");
   expect(jsonAttr(flowSpan, "gen_ai.output.messages")).toEqual([
     { document: { value: 1 } },

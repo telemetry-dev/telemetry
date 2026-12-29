@@ -92,6 +92,25 @@ def test_a_span_named_after_its_operation_names_no_agent_or_tool(memory: SimpleN
     assert "gen_ai.tool.name" not in tool
 
 
+def test_a_flow_span_named_after_its_operation_names_no_agent(memory: SimpleNamespace) -> None:
+    telemetry_dev.start_span("invoke_flow", type="agent").end()
+    telemetry_dev.start_span("invoke_flow FLOW123", type="agent", agent_id="FLOW123").end()
+    telemetry_dev.start_span("invoke_flow FLOW123", type="agent", agent_name="router").end()
+    telemetry_dev.start_span("invoke_flowchart", type="agent").end()
+    telemetry_dev.start_span("invoke_flow x", type="tool").end()
+    flow, flow_with_id, named_flow, other_agent, tool = (
+        attrs(span) for span in memory.span_exporter.get_finished_spans()
+    )
+    assert "gen_ai.agent.name" not in flow
+    assert "gen_ai.agent.name" not in flow_with_id
+    assert flow_with_id["gen_ai.agent.id"] == "FLOW123"
+    assert named_flow["gen_ai.agent.name"] == "router"
+    # Only the operation itself, or the operation and a space, counts.
+    assert other_agent["gen_ai.agent.name"] == "invoke_flowchart"
+    # The rule is for agent spans, so a tool keeps its name.
+    assert tool["gen_ai.tool.name"] == "invoke_flow x"
+
+
 def test_full_field_mapping(memory: SimpleNamespace) -> None:
     telemetry_dev.start_span(
         "gen",
