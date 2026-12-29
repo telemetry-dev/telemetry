@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.2.16](https://github.com/telemetry-dev/telemetry/compare/openai-v0.2.15...openai-v0.2.16) (2026-12-29)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * devDependencies
+    * @telemetry-dev/sdk bumped to 0.2.14
+  * peerDependencies
+    * @telemetry-dev/sdk bumped to 0.2.14
+
 ## [0.2.15](https://github.com/telemetry-dev/telemetry/compare/openai-v0.2.14...openai-v0.2.15) (2026-12-20)
 
 

@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.1.1](https://github.com/telemetry-dev/telemetry/compare/claude-agent-sdk-v0.1.0...claude-agent-sdk-v0.1.1) (2026-12-29)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @telemetry-dev/sdk bumped to 0.2.14
+
 ## 0.1.0 (2026-12-20)
 
 

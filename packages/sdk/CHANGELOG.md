@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.14](https://github.com/telemetry-dev/telemetry/compare/sdk-v0.2.13...sdk-v0.2.14) (2026-12-29)
+
+
+### Bug Fixes
+
+* **sdk:** stop naming the agent after the flow id on InvokeFlow spans ([#313](https://github.com/telemetry-dev/telemetry/issues/313)) ([8af61a9](https://github.com/telemetry-dev/telemetry/commit/8af61a9b779264e3139c4e2f0ce878c9c010fa40))
+
 ## [0.2.13](https://github.com/telemetry-dev/telemetry/compare/sdk-v0.2.12...sdk-v0.2.13) (2026-12-08)
 
 

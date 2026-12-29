@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.2.14](https://github.com/telemetry-dev/telemetry/compare/pi-v0.2.13...pi-v0.2.14) (2026-12-29)
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * @telemetry-dev/sdk bumped to 0.2.14
+
 ## [0.2.13](https://github.com/telemetry-dev/telemetry/compare/pi-v0.2.12...pi-v0.2.13) (2026-12-08)
 
 

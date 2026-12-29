@@ -1538,7 +1538,7 @@ wheels = [
 
 [[package]]
 name = "telemetry-dev"
-version = "0.3.13"
+version = "0.3.14"
 source = { editable = "../python" }
 dependencies = [
     { name = "googleapis-common-protos" },
