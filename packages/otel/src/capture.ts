@@ -79,10 +79,9 @@ export interface CapturePolicy {
    * Reads the answer of an OTLP response to the request of order `sent`. An answer to a request
    * sent before the one whose answer applies is stale and is ignored. A success without the
    * header comes from an ingest that does not send it and applies capture itself, so content may
-   * go. So does the probe's empty payload 400 from such an ingest, which `olderIngestProbe`
-   * marks; any other 400 to the probe leaves the answer unknown.
+   * go. A failure without the header leaves the answer unknown.
    */
-  observe(res: Response, sent: number, olderIngestProbe?: boolean): void;
+  observe(res: Response, sent: number): void;
   /**
    * Whether an export may carry content. The first export runs `probe` and the exports that
    * start meanwhile wait for it too. A failed probe is not repeated: content stays out until the
@@ -100,14 +99,10 @@ export function createCapturePolicy(): CapturePolicy {
 
   return {
     sent: () => sentCount++,
-    observe(res, sent, olderIngestProbe = false) {
+    observe(res, sent) {
       const header = res.headers.get(CAPTURE_HEADER)?.trim().toLowerCase();
       const answer =
-        header === "on" || header === "off"
-          ? header === "on"
-          : res.ok || olderIngestProbe
-            ? true
-            : undefined;
+        header === "on" || header === "off" ? header === "on" : res.ok ? true : undefined;
 
       if (answer === undefined || sent < answeredBy) return;
       capture = answer;

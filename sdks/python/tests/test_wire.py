@@ -169,9 +169,8 @@ def test_capture_on_sends_content(server: CaptureServer) -> None:
 @pytest.mark.parametrize(
     ("reply", "content_sent"),
     [
-        # An ingest without the probe: its empty payload 400 counts as on.
-        ((400, {"message": "Request contains no spans"}), True),
-        # Any other 400 says nothing about capture.
+        # An ingest that does not send the header applies capture itself.
+        ((200, {}), True),
         ((400, {"message": "Failed to decompress gzip body"}), False),
         ((503, {}), False),
     ],

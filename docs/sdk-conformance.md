@@ -222,12 +222,9 @@ such as `log.message`, log bodies, metadata, status messages, and other attribut
 recorded, and the ingest's capture rules drop the rest of what it
 recognizes as content. Each later span or log response updates the answer, unless a response to a
 request sent later already did; a metric response does not, because the metrics resource can
-name another environment. A 2xx without the header counts as `on`. So does the
-empty-payload 400 (`Request contains no …`) that an older ingest gives the probe; that ingest also
-records the probe as an `empty_payload` ingestion error. Any other 400 to the probe leaves the
-answer unknown. Exporters that
-an application builds itself with `createTraceExporter` or `createLogExporter` without a
-`capture` policy, and exporter overrides, send records as recorded.
+name another environment. A 2xx without the header counts as `on`, and a failure without it leaves
+the answer unknown. Exporters that an application builds itself with `createTraceExporter` or
+`createLogExporter` without a `capture` policy, and exporter overrides, send records as recorded.
 
 Auto-metrics: `gen_ai.client.operation.duration` (unit `s`) for operations
 {chat, invoke_agent, embeddings, execute_tool}; `gen_ai.client.token.usage` (unit `{token}`,
