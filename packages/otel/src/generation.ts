@@ -5,7 +5,6 @@ import {
   TraceFlags,
   type Tracer,
 } from "@opentelemetry/api";
-import { ExportResultCode } from "@opentelemetry/core";
 import { resourceFromAttributes } from "@opentelemetry/resources";
 import { MeterProvider, PeriodicExportingMetricReader } from "@opentelemetry/sdk-metrics";
 import {
@@ -18,6 +17,7 @@ import { createCapturePolicy } from "./capture.ts";
 import { DORMANT_INTERVAL_MS, DURATION_BUCKETS, TOKEN_BUCKETS } from "./metrics.ts";
 import { sessionSampler } from "./session.ts";
 import {
+  createExportFailures,
   createMetricExporter,
   createTraceExporter,
   otlpHeaders,
@@ -64,8 +64,12 @@ export function createGenerationEmitter(
   overrides?: GenerationEmitterOverrides,
 ): GenerationEmitter {
   const core = coreFor(config);
-  const transport: Transport = { fetchImpl: config.fetchImpl, onError: config.onError };
   const onError = config.onError;
+  const transport: Transport = {
+    fetchImpl: config.fetchImpl,
+    onError,
+    failures: createExportFailures(onError),
+  };
 
   const sendSpans =
     overrides?.sendSpans ?? ((spans: ReadableSpan[]) => core.sendSpans(spans, transport));
@@ -167,15 +171,13 @@ function buildCore(config: GenerationEmitterConfig): EmitterCore {
   // One answer for the emitter, so that each send does not probe again.
   const capture = createCapturePolicy();
 
+  // Resolves for a failed export too: the exporter reports it, and a rejection would report it again.
   const sendSpans = (spans: ReadableSpan[], transport: Transport): Promise<void> =>
-    new Promise((resolve, reject) => {
+    new Promise((resolve) => {
       createTraceExporter(
         { url: `${baseUrl}/v1/traces`, headers },
-        { fetchImpl: transport.fetchImpl, capture },
-      ).export(spans, (result) => {
-        if (result.code === ExportResultCode.SUCCESS) resolve();
-        else reject(result.error ?? new Error("telemetry.dev trace export failed"));
-      });
+        { ...transport, capture },
+      ).export(spans, () => resolve());
     });
 
   const buildMetrics = (transport: Transport): MetricsPipeline => {

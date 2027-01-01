@@ -366,7 +366,8 @@ function initInner(options?: TelemetryOptions, overrides?: ClientOverrides): Tel
 
       logs = {
         logger: loggerProvider.getLogger(SCOPE_NAME, SCOPE_VERSION),
-        forceFlush: () => loggerProvider.forceFlush(),
+        // The simple processor of OpenTelemetry does not wait for the exports it started.
+        forceFlush: () => loggerProvider.forceFlush().then(() => logExporter.forceFlush()),
         shutdown: () => loggerProvider.shutdown(),
       };
     }
