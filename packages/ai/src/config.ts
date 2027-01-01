@@ -1,16 +1,7 @@
 import type { Sampler } from "@opentelemetry/sdk-trace-base";
-import { warnMissingApiKey } from "@telemetry-dev/otel";
+import { DEFAULT_BASE_URL, warnMissingApiKey } from "@telemetry-dev/otel";
 
-export type TelemetryError =
-  | Error
-  | string
-  | number
-  | boolean
-  | bigint
-  | null
-  | undefined
-  | { [key: string]: TelemetryError }
-  | TelemetryError[];
+export type TelemetryError = Error | string;
 
 export interface TelemetryDevOptions {
   /** telemetry.dev ingest key (`td_live_…`). Falls back to `TELEMETRY_DEV_API_KEY`. When absent the integration is a no-op that warns once per process. */
@@ -51,8 +42,6 @@ export interface ResolvedConfig {
   mask?: TelemetryDevOptions["mask"];
   onError?: (error: TelemetryError) => void;
 }
-
-const DEFAULT_BASE_URL = "https://api.telemetry.dev";
 
 const MISSING_KEY_ADVICE =
   'Use the integration and its wrappers only when telemetry is on, or call setLogLevel("error") from @telemetry-dev/ai-sdk before you create them, and after any init(), to hide this message.';

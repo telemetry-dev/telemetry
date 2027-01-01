@@ -1,5 +1,5 @@
 import type { Sampler } from "@opentelemetry/sdk-trace-base";
-import { warnMissingApiKey } from "@telemetry-dev/otel";
+import { DEFAULT_BASE_URL, warnMissingApiKey } from "@telemetry-dev/otel";
 
 export interface TelemetryDevOptions {
   /** telemetry.dev ingest key (`td_live_…`). Falls back to `TELEMETRY_DEV_API_KEY`. When absent the integration is a no-op that warns once per process. */
@@ -30,8 +30,6 @@ export interface ResolvedConfig {
   waitUntil?: (p: Promise<unknown>) => void;
   onError?: (cause: unknown) => void;
 }
-
-const DEFAULT_BASE_URL = "https://api.telemetry.dev";
 
 const MISSING_KEY_ADVICE =
   'Add the middleware only when telemetry is on, or call setLogLevel("error") from @telemetry-dev/tanstack-ai before you create it, and after any init(), to hide this message.';
