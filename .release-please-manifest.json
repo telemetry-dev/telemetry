@@ -16,7 +16,7 @@
   "packages/tanstack-ai": "0.2.7",
   "sdks/python": "0.3.14",
   "sdks/python-anthropic": "0.2.10",
-  "sdks/python-bedrock": "0.3.3",
+  "sdks/python-bedrock": "0.3.4",
   "sdks/python-google-genai": "0.2.8",
   "sdks/python-litellm": "0.2.10",
   "sdks/python-openai": "0.2.10",
