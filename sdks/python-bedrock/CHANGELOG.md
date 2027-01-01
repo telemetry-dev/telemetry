@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.4](https://github.com/telemetry-dev/telemetry/compare/python-bedrock-v0.3.3...python-bedrock-v0.3.4) (2027-01-01)
+
+
+### Bug Fixes
+
+* **sdk-python:** require telemetry-dev 0.3.14 in python-bedrock ([#316](https://github.com/telemetry-dev/telemetry/issues/316)) ([4a6fd20](https://github.com/telemetry-dev/telemetry/commit/4a6fd20d572c1928a784b139f926c970d0e2e0fc))
+
 ## [0.3.3](https://github.com/telemetry-dev/telemetry/compare/python-bedrock-v0.3.2...python-bedrock-v0.3.3) (2026-12-29)
 
 
