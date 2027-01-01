@@ -672,7 +672,7 @@ def _run_items(api: Api, run: _Run, created: _Created, runs: _Runs) -> None:
             try:
                 _check_key(api)
                 item = runs.next()
-                if item is None:
+                if item is None or failures:
                     return
                 # A copy for each item: one Context cannot run in two threads at the same time.
                 batch.add(caller.copy().run(_run_item, run, created, item, api.on_error))
@@ -701,7 +701,7 @@ async def _run_items_async(api: Api, run: _Run, created: _Created, runs: _Runs) 
                 try:
                     _check_key(api)
                     item = await asyncio.to_thread(runs.next)
-                    if item is None:
+                    if item is None or failures:
                         return
                     result = await _run_item_async(run, created, item, api.on_error)
                     add = asyncio.ensure_future(asyncio.to_thread(batch.add, result))

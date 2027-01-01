@@ -589,7 +589,8 @@ async function runItems(
         return { done: true as const, value: undefined };
       });
 
-      if (next.done) return;
+      // The run can stop while the worker waits for a page.
+      if (next.done || failure !== undefined) return;
 
       await runItem(run, experiment, next.value, api.onError)
         .then((result) => batch.add(result))
@@ -734,13 +735,11 @@ async function runItem(
         span.update({ output });
 
         return { output, traceId: traceIdOf(span) };
-      } catch (error) {
+      } catch (thrown) {
+        const error = thrown ?? new Error("The task threw a nullish value");
         span.update({ error });
 
-        return {
-          error: error ?? new Error("The task threw a nullish value"),
-          traceId: traceIdOf(span),
-        };
+        return { error, traceId: traceIdOf(span) };
       }
     },
   );

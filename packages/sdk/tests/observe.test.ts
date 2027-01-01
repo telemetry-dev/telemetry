@@ -86,6 +86,35 @@ test("async rejection is recorded and rethrown", async () => {
   expect(spans.getFinishedSpans()[0]!.status.code).toBe(SpanStatusCode.ERROR);
 });
 
+test("a thrown value with no string form is rethrown and its span ends as failed", async () => {
+  const { spans } = setup();
+  const thrown: unknown = Object.create(null);
+
+  const boom = observe(function boom() {
+    throw thrown;
+  });
+
+  const asyncBoom = observe(function asyncBoom() {
+    return Promise.reject(thrown);
+  });
+
+  let caught: unknown;
+
+  try {
+    boom();
+  } catch (error) {
+    caught = error;
+  }
+
+  expect(caught).toBe(thrown);
+  await expect(asyncBoom()).rejects.toBe(thrown);
+  await flush();
+  expect(spans.getFinishedSpans().map((span) => [span.name, span.status.code])).toEqual([
+    ["boom", SpanStatusCode.ERROR],
+    ["asyncBoom", SpanStatusCode.ERROR],
+  ]);
+});
+
 test("nested observes parent correctly across await", async () => {
   const { spans } = setup();
 

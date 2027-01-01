@@ -2,6 +2,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { SpanStatusCode } from "@opentelemetry/api";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import {
@@ -413,6 +414,18 @@ test("a task that throws fails only its item", async () => {
   expect(passed).not.toHaveProperty("error");
 });
 
+test("a task that rejects with undefined marks its span as failed", async () => {
+  const { spans } = setup({ environment: "experiment" });
+  const api = fakeApi({ items: [datasetItem(1)] });
+
+  await experiment(api, { task: () => Promise.reject() });
+
+  expect(api.posts()[0]![0].error).toBe("Error: The task threw a nullish value");
+  const span = spans.getFinishedSpans()[0]!;
+  expect(span.status.code).toBe(SpanStatusCode.ERROR);
+  expect(span.events[0]!.attributes!["exception.message"]).toBe("The task threw a nullish value");
+});
+
 test("an output or an error that cannot be encoded does not stop the run", async () => {
   const api = fakeApi({ items: [1, 2, 3, 4, 5].map((number) => datasetItem(number)) });
   const cycle: Record<string, unknown> = {};
@@ -547,6 +560,44 @@ test("a failed post of items stops new items, completes the experiment, and reje
     `POST /v1/experiments/${EXPERIMENT_ID}/items`,
     `POST /v1/experiments/${EXPERIMENT_ID}/complete`,
   ]);
+});
+
+test("after a failed post of items, the workers that wait for the next page start no item", async () => {
+  const api = fakeApi({
+    items: Array.from({ length: 200 }, (_, index) => datasetItem(index + 1)),
+    override: (request) => {
+      if (request.url.pathname.endsWith("/items")) {
+        return Response.json(
+          { error: { code: "item_not_found", message: "support-golden v3 has no item" } },
+          { status: 422 },
+        );
+      }
+
+      if (!request.url.searchParams.has("cursor")) return undefined;
+
+      const page = Response.json({
+        dataset: { id: "dataset-1", name: "support-golden", version: 3 },
+        items: Array.from({ length: 100 }, (_, index) => datasetItem(index + 101)),
+        nextCursor: null,
+      });
+
+      // The post of the first 100 fails before the page arrives.
+      return new Promise((resolve) => setTimeout(() => resolve(page), 50));
+    },
+  });
+  let started = 0;
+
+  const error = await experiment(api, {
+    concurrency: 4,
+    task: () => {
+      started += 1;
+
+      return "ok";
+    },
+  }).catch((caught: unknown) => caught);
+
+  expect(error).toMatchObject({ code: "item_not_found", status: 422 });
+  expect(started).toBe(100);
 });
 
 test("after a failed post of items, the runs that finish later are still posted before the complete", async () => {
@@ -848,6 +899,10 @@ test.each([
   ["an item post", `POST /v1/experiments/${EXPERIMENT_ID}/items`, "network", 2, undefined],
   ["the create", "POST /v1/experiments", "timeout", 1, "timeout"],
   ["the create", "POST /v1/experiments", "network", 1, "network_error"],
+  ["a dataset page", "GET /v1/datasets/support-golden", "stalled body", 2, undefined],
+  ["the result", `GET /v1/experiments/${EXPERIMENT_ID}`, "dropped body", 2, undefined],
+  ["the create", "POST /v1/experiments", "stalled body", 1, "timeout"],
+  ["the create", "POST /v1/experiments", "dropped body", 1, "network_error"],
 ])("a %s %s, after a %s, sends %i times in all", async (_, route, failure, sends, code) => {
   vi.useFakeTimers();
 
@@ -860,6 +915,23 @@ test.each([
         }
 
         if (failure === "network") return Promise.reject(new TypeError("fetch failed"));
+
+        if (failure.endsWith("body")) {
+          return new Response(
+            new ReadableStream({
+              start(body) {
+                body.enqueue(new TextEncoder().encode('{"id":'));
+
+                if (failure === "dropped body") body.error(new TypeError("terminated"));
+                else {
+                  request.signal!.addEventListener("abort", () =>
+                    body.error(request.signal!.reason),
+                  );
+                }
+              },
+            }),
+          );
+        }
 
         // A server that never answers: the request ends when its timeout aborts it.
         return new Promise<Response>((_, reject) =>

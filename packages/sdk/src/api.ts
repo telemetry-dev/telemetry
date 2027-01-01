@@ -111,6 +111,16 @@ export async function request<E extends ApiError>(
   }
 }
 
+/**
+ * The JSON of a response, or undefined when its body is not JSON. Rejects when the body of a 2xx
+ * stops before its end; any other status is a failure of its own, with or without a body.
+ */
+export function readJson(res: Response): Promise<unknown> {
+  return res.json().catch((error: Error) => {
+    if (res.ok && error.name !== "SyntaxError") throw error;
+  });
+}
+
 /** The wait that the Retry-After of a 429 or a 503 asks for, in seconds or as an HTTP date. */
 export function retryAfterMs(res: Response): number | undefined {
   if (res.status !== 429 && res.status !== 503) return undefined;
@@ -166,7 +176,7 @@ async function send<E extends ApiError>(
       redirect: "manual",
     });
 
-    const json: unknown = await res.json().catch(() => undefined);
+    const json = await readJson(res);
 
     if (res.ok) return { ok: true, body: json };
 
@@ -183,7 +193,6 @@ async function send<E extends ApiError>(
       ),
     };
   } catch (error) {
-    // The timeout can also cut the body, which then reads as an invalid response.
     if (controller.signal.aborted) {
       return {
         ok: false,

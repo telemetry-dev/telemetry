@@ -349,6 +349,35 @@ def test_a_failed_post_of_items_stops_new_items_completes_the_experiment_and_rai
     ]
 
 
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_after_a_failed_post_the_workers_that_wait_for_the_next_page_start_no_item(
+    asynchronous: bool,
+) -> None:
+    started: list[int] = []
+
+    def slow_page(request: ApiRequest) -> Reply | Late | None:
+        if "cursor" not in request.query:
+            return unknown_item(request)
+        # The post of the first 100 fails before the page arrives.
+        page = {
+            "dataset": {"id": "dataset-1", "name": "support-golden", "version": 3},
+            "items": [dataset_item(n) for n in range(101, 201)],
+            "nextCursor": None,
+        }
+        return Late(1.0, answer_with(200, page))
+
+    def task(item: ExperimentItem) -> str:
+        started.append(item.number)
+        return "ok"
+
+    with fake_api(items=[dataset_item(n) for n in range(1, 201)], override=slow_page) as api:
+        with pytest.raises(ExperimentError) as caught:
+            run_both(api, asynchronous, concurrency=4, task=task)
+
+    assert caught.value.code == "item_not_found"
+    assert sorted(started) == list(range(1, 101))
+
+
 @pytest.mark.parametrize(
     ("status", "key", "expected", "client_path"),
     [

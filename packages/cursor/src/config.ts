@@ -56,7 +56,8 @@ export function fileConfig(): TelemetryDevCursorOptions {
 
   return {
     apiKey: pick("apiKey", "TELEMETRY_DEV_API_KEY"),
-    baseUrl: pick("baseUrl", "TELEMETRY_DEV_BASE_URL"),
+    // The SDK reads an empty base URL as unset.
+    baseUrl: process.env.TELEMETRY_DEV_BASE_URL ? undefined : readString(record.baseUrl),
     environment: pick("environment", "TELEMETRY_DEV_ENVIRONMENT"),
     serviceName: pick("serviceName", "OTEL_SERVICE_NAME"),
     enabled: bool("enabled"),

@@ -39,7 +39,7 @@ const MISSING_KEY_ADVICE =
 export function resolveConfig(options: TelemetryDevOptions = {}): ResolvedConfig {
   const env = globalThis.process?.env ?? {};
 
-  const baseUrl = (options.baseUrl ?? env.TELEMETRY_DEV_BASE_URL ?? DEFAULT_BASE_URL).replace(
+  const baseUrl = (options.baseUrl || env.TELEMETRY_DEV_BASE_URL || DEFAULT_BASE_URL).replace(
     /\/+$/,
     "",
   );

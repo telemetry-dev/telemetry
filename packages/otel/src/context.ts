@@ -107,9 +107,9 @@ const RESERVED_METADATA_KEYS = new Set(["userId", "sessionId", "user_id", "sessi
 export function buildPropagatedAttributes(attrs: PropagatedAttributes): Attributes {
   const out: Attributes = {};
 
-  if (attrs.userId !== undefined) out["user.id"] = attrs.userId;
+  if (attrs.userId != null) out["user.id"] = attrs.userId;
 
-  if (attrs.sessionId !== undefined) out["gen_ai.conversation.id"] = attrs.sessionId;
+  if (attrs.sessionId != null) out["gen_ai.conversation.id"] = attrs.sessionId;
 
   if (attrs.metadata) {
     for (const [key, value] of Object.entries(attrs.metadata)) {

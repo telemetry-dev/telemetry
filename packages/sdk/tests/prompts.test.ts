@@ -372,6 +372,17 @@ test("with no copy and no fallback, getPrompt rejects with a PromptError", async
     getPrompt("support/reply", { ...options, baseUrl: newBaseUrl(), fetch: offline }),
   ).rejects.toMatchObject({ code: "network_error" });
 
+  const dropped = new ReadableStream({
+    start: (body) => body.error(new TypeError("terminated")),
+  });
+  await expect(
+    getPrompt("support/reply", {
+      ...options,
+      baseUrl: newBaseUrl(),
+      fetch: async () => new Response(dropped),
+    }),
+  ).rejects.toMatchObject({ code: "network_error" });
+
   const { fetch: invalid } = fakeFetch({ name: "support/reply", type: "chat" });
   await expect(
     getPrompt("support/reply", { ...options, baseUrl: newBaseUrl(), fetch: invalid }),

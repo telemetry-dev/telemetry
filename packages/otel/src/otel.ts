@@ -81,7 +81,7 @@ export class TelemetrySpanProcessor implements SpanProcessor {
     const env = resolveEnv();
     const apiKey = options.apiKey ?? env.TELEMETRY_DEV_API_KEY;
 
-    const baseUrl = (options.baseUrl ?? env.TELEMETRY_DEV_BASE_URL ?? DEFAULT_BASE_URL).replace(
+    const baseUrl = (options.baseUrl || env.TELEMETRY_DEV_BASE_URL || DEFAULT_BASE_URL).replace(
       /\/+$/,
       "",
     );
@@ -173,7 +173,7 @@ export function createTelemetrySpanExporter(
   const env = resolveEnv();
   const apiKey = options.apiKey ?? env.TELEMETRY_DEV_API_KEY;
 
-  const baseUrl = (options.baseUrl ?? env.TELEMETRY_DEV_BASE_URL ?? DEFAULT_BASE_URL).replace(
+  const baseUrl = (options.baseUrl || env.TELEMETRY_DEV_BASE_URL || DEFAULT_BASE_URL).replace(
     /\/+$/,
     "",
   );
