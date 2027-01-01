@@ -110,6 +110,7 @@ interface IterationState {
   span: Span;
   otelCtx: Context;
   startedAt: Date;
+  finishedAt: Date | null;
   structured: boolean;
   usage: TokenUsage | null;
   finishReason: string | null;
@@ -140,6 +141,7 @@ interface RunState {
     durationSec: number;
     inputTokens: number | null;
     outputTokens: number | null;
+    responseModel: string | null;
   }>;
   toolMetrics: Array<{ durationSec: number }>;
 }
@@ -208,10 +210,13 @@ export function chatTelemetryDev(
     );
     iteration.span.end(endedAt);
     state.childSpans.push(iteration.span);
+    // The span covers the tools too; the metric covers only the model call.
+    const finishedAt = iteration.finishedAt ?? endedAt;
     state.iterationMetrics.push({
-      durationSec: Math.max(endedAt.getTime() - iteration.startedAt.getTime(), 0) / 1000,
+      durationSec: Math.max(finishedAt.getTime() - iteration.startedAt.getTime(), 0) / 1000,
       inputTokens: inputTokens(state.provider, usage) ?? null,
       outputTokens: usage?.completionTokens ?? null,
+      responseModel: iteration.responseModel,
     });
 
     if (iteration.structured && iteration.outputText !== null) {
@@ -273,7 +278,11 @@ export function chatTelemetryDev(
     });
 
     for (const m of state.iterationMetrics) {
-      const attrs: Attributes = { ...metricBase, "gen_ai.operation.name": "chat" };
+      const attrs: Attributes = omitUndefined({
+        ...metricBase,
+        "gen_ai.response.model": m.responseModel ?? undefined,
+        "gen_ai.operation.name": "chat",
+      });
       emitter.recordDuration(m.durationSec, attrs);
 
       if (m.inputTokens !== null) emitter.recordTokens("input", m.inputTokens, attrs);
@@ -384,7 +393,12 @@ export function chatTelemetryDev(
         // spans nest under it and usage lands on it. Close it just before the next model call.
         closeIteration(state);
 
-        const inputMessages: Array<{ role: string; content: unknown }> = [];
+        const inputMessages: Array<{
+          role: string;
+          content: unknown;
+          tool_calls?: unknown;
+          tool_call_id?: string;
+        }> = [];
 
         for (const prompt of chatConfig.systemPrompts) {
           inputMessages.push({
@@ -394,7 +408,12 @@ export function chatTelemetryDev(
         }
 
         for (const message of chatConfig.messages) {
-          inputMessages.push({ role: message.role, content: message.content });
+          inputMessages.push({
+            role: message.role,
+            content: message.content,
+            tool_calls: message.toolCalls,
+            tool_call_id: message.toolCallId,
+          });
         }
 
         const inputJson = jsonAttr(inputMessages);
@@ -432,6 +451,7 @@ export function chatTelemetryDev(
           span,
           otelCtx: trace.setSpan(state.rootCtx, span),
           startedAt,
+          finishedAt: null,
           usage: null,
           finishReason: null,
           responseModel: null,
@@ -475,6 +495,8 @@ export function chatTelemetryDev(
           return undefined;
         }
 
+        // An interrupt after the tools sends a second RUN_FINISHED for the same model call.
+        iteration.finishedAt ??= new Date();
         iteration.finishReason = event.finishReason ?? null;
 
         if (event.model) {

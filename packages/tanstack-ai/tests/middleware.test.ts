@@ -880,6 +880,115 @@ test("a real chat() run opens one iteration span per model call", async () => {
   expect(metrics.filter((m) => m.metric === "duration")).toHaveLength(1);
 });
 
+test("chat metrics hold each model call's own time and response model", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+
+  try {
+    const { metrics, overrides } = makeCapture();
+    const toolCallId = "call_1";
+    let modelCalls = 0;
+
+    const adapter = {
+      kind: "text",
+      name: "openrouter",
+      model: "openrouter/auto",
+      "~types": {},
+      async *chatStream() {
+        modelCalls += 1;
+        yield { type: "RUN_STARTED", runId: "run_real", threadId: "thread_real" };
+
+        if (modelCalls === 1) {
+          yield { type: "TOOL_CALL_START", toolCallId, toolCallName: "search", index: 0 };
+          yield { type: "TOOL_CALL_ARGS", toolCallId, delta: "{}" };
+          yield { type: "TOOL_CALL_END", toolCallId };
+        }
+
+        vi.advanceTimersByTime(modelCalls * 1000);
+        yield {
+          type: "RUN_FINISHED",
+          runId: "run_real",
+          threadId: "thread_real",
+          finishReason: modelCalls === 1 ? "tool_calls" : "stop",
+          model: `model-${modelCalls}`,
+          usage: { promptTokens: 8, completionTokens: 2, totalTokens: 10 },
+        };
+      },
+      structuredOutput: async () => ({ data: {}, rawText: "{}" }),
+    };
+
+    const search = {
+      name: "search",
+      description: "Search",
+      execute: async () => {
+        vi.advanceTimersByTime(30_000);
+
+        return "found";
+      },
+    };
+
+    const stream = chat({
+      adapter: adapter as never,
+      messages: [{ role: "user", content: "hi" }],
+      tools: [search],
+      middleware: [middleware(overrides)],
+    });
+
+    for await (const _chunk of stream);
+
+    const chatMetrics = metrics.filter((m) => m.attributes["gen_ai.operation.name"] === "chat");
+
+    expect(
+      chatMetrics.map((m) => [
+        m.tokenType ?? m.metric,
+        m.value,
+        m.attributes["gen_ai.response.model"],
+      ]),
+    ).toEqual([
+      ["duration", 1, "model-1"],
+      ["input", 8, "model-1"],
+      ["output", 2, "model-1"],
+      ["duration", 2, "model-2"],
+      ["input", 8, "model-2"],
+      ["output", 2, "model-2"],
+    ]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("input messages keep tool calls and the call id of tool results", async () => {
+  const { spanBatches, overrides } = makeCapture();
+  const mw = middleware(overrides);
+  const ctx = makeCtx();
+
+  const call = {
+    id: "call_1",
+    type: "function",
+    function: { name: "getWeather", arguments: '{"city":"SF"}' },
+  };
+
+  await mw.onStart?.(ctx);
+  await mw.onConfig?.(
+    ctx,
+    chatConfig({
+      messages: [
+        { role: "user", content: "weather?" },
+        { role: "assistant", content: null, toolCalls: [call] },
+        { role: "tool", content: "70F", toolCallId: "call_1" },
+      ],
+    }),
+  );
+  await mw.onFinish?.(ctx, { finishReason: "stop", duration: 5, content: "ok" } as never);
+
+  for (const span of spanBatches[0]!) {
+    expect(JSON.parse(String(span.attributes["gen_ai.input.messages"]))).toEqual([
+      { role: "user", content: "weather?" },
+      { role: "assistant", content: null, tool_calls: [call] },
+      { role: "tool", content: "70F", tool_call_id: "call_1" },
+    ]);
+  }
+});
+
 // Supported engines call onConfig after onStart only before a model call, so no engine run reaches
 // the phase guard; this calls it directly.
 test.each(["init", "afterModel", "modelStream", "beforeTools", "afterTools"] as const)(

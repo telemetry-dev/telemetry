@@ -489,6 +489,39 @@ test("chat maps request, response, usage, primary cost, provider, and sampling f
   expect(span.attributes["gen_ai.request.presence_penalty"]).toBe(0.2);
 });
 
+test("chat records the tool calls of requests and responses as tool_calls", async () => {
+  const spans = setupSpans();
+  const functionCall = { name: "weather", arguments: '{"city":"Paris"}' };
+  const askedCall = { id: "call_1", type: "function" as const, function: functionCall };
+  const answeredCall = { ...askedCall, id: "call_2" };
+  const body = chatBody("chat_tools");
+
+  Object.assign(body.choices[0]!, {
+    message: { role: "assistant", content: null, tool_calls: [answeredCall] },
+    finish_reason: "tool_calls",
+  });
+
+  const fake = createFakeFetcher(jsonResponse(body));
+  const user = { role: "user" as const, content: "Weather" };
+  const asked = { role: "assistant" as const, content: null, toolCalls: [askedCall] };
+  const result = { role: "tool" as const, content: "Sunny", toolCallId: "call_1" };
+
+  await clientWith(fake.fetcher).chat.send({
+    chatRequest: { model: "openai/gpt-4o", messages: [user, asked, result] },
+  });
+
+  const span = await exportedSpan(spans);
+  expect(jsonAttr(span, "gen_ai.input.messages")).toEqual([
+    user,
+    { role: "assistant", content: null, tool_calls: [askedCall] },
+    result,
+  ]);
+  expect(jsonAttr(span, "gen_ai.output.messages")).toEqual([
+    { role: "assistant", content: null, tool_calls: [answeredCall] },
+  ]);
+  expect(asked).toEqual({ role: "assistant", content: null, toolCalls: [askedCall] });
+});
+
 // For a request with the user's own provider key (BYOK), the provider bills the inference,
 // and `cost` is only OpenRouter's fee.
 test.each([
@@ -2471,6 +2504,88 @@ test("final Responses text replaces delta-truncated output using a fresh budget"
   // The done event replaces the cut deltas; the flag remains because no terminal response arrived.
   expect(span.attributes["telemetry.dev.capture.truncated"]).toBe(true);
 });
+
+const summaryDone = (outputIndex: number, summaryIndex: number) => ({
+  type: "response.reasoning_summary_text.done",
+  item_id: `rs_${outputIndex}`,
+  output_index: outputIndex,
+  summary_index: summaryIndex,
+  text: "Final",
+});
+
+test.each([
+  { done: "another item", events: [summaryDone(1, 0)], texts: ["Start", "Final"], truncated: true },
+  { done: "another part", events: [summaryDone(0, 1)], texts: ["Start", "Final"], truncated: true },
+  {
+    done: "the cut part",
+    events: [summaryDone(1, 0), summaryDone(0, 0)],
+    texts: ["Final", "Final"],
+    truncated: undefined,
+  },
+  {
+    done: "the cut item",
+    events: [
+      summaryDone(1, 0),
+      {
+        type: "response.output_item.done",
+        output_index: 0,
+        item: { id: "rs_0", type: "reasoning", summary: [{ type: "summary_text", text: "Final" }] },
+      },
+    ],
+    texts: ["Final", "Final"],
+    truncated: undefined,
+  },
+])(
+  "a done event of $done after a dropped delta sets truncated=$truncated",
+  async ({ events: [first, ...rest], texts, truncated }) => {
+    const spans = setupSpans();
+
+    const delta = (text: string) => ({
+      type: "response.reasoning_summary_text.delta",
+      item_id: "rs_0",
+      output_index: 0,
+      summary_index: 0,
+      delta: text,
+    });
+
+    const events = [
+      delta("Start"),
+      delta("y".repeat(70 * 1024)),
+      // The integration does not record this event, so it cuts nothing.
+      { type: "response.mcp_call_arguments.delta", item_id: "mcp_2", output_index: 2, delta: "{}" },
+      first,
+      delta("end"),
+      { type: "response.web_search_call.completed", item_id: "ws_3", output_index: 3 },
+      ...rest,
+      {
+        type: "response.completed",
+        response: { id: "resp_cut", model: "openai/gpt-4o", status: "completed" },
+      },
+    ];
+
+    const fake = createFakeFetcher(
+      sseResponse(events.map((event, index) => ({ ...event, sequence_number: index }))),
+    );
+
+    const stream = await clientWith(fake.fetcher).responses.send({
+      responsesRequest: { model: "openai/gpt-4o", input: "Long answer", stream: true },
+    });
+
+    if (!(stream instanceof ReadableStream)) throw new Error("expected a readable stream");
+    await collectStream(stream);
+
+    const span = await exportedSpan(spans);
+
+    const output = jsonAttr<Array<{ summary?: Array<{ text: string }>; event_type?: string }>>(
+      span,
+      "gen_ai.output.messages",
+    );
+
+    expect(output.flatMap((item) => item.summary?.map((part) => part.text) ?? [])).toEqual(texts);
+    expect(output.at(-1)?.event_type).toBe("response.web_search_call.completed");
+    expect(span.attributes["telemetry.dev.capture.truncated"]).toBe(truncated);
+  },
+);
 
 test("final Responses text preserves provider event truncation", async () => {
   const spans = setupSpans();

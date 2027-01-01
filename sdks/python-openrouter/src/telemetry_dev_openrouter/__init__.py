@@ -31,6 +31,16 @@ _FINISH_REASON_MAX_LENGTH = 128
 _TERMINAL_RESPONSE_EVENTS = frozenset(
     {"response.completed", "response.failed", "response.incomplete"}
 )
+# The events that build the output items of a Responses stream.
+_OUTPUT_ITEM_EVENTS = (
+    "response.output_item",
+    "response.content_part",
+    "response.output_text",
+    "response.refusal",
+    "response.reasoning_",
+    "response.function_call_arguments",
+    "response.custom_tool_call_input",
+)
 _ORIGINALS: list[tuple[type[Any], str, Any]] = []
 _installed = False
 _install_lock = threading.Lock()
@@ -797,17 +807,15 @@ def _chat_partial(
                 else None
             ),
         },
-        budget,
+        budget.truncated,
     )
     if budget.truncated or not completed:
         _mark_capture_incomplete(fields, mask_output)
     return fields
 
 
-def _mark_capture_truncated(
-    fields: dict[str, Any], budget: telemetry_dev.CaptureBudget
-) -> dict[str, Any]:
-    if budget.truncated:
+def _mark_capture_truncated(fields: dict[str, Any], truncated: bool) -> dict[str, Any]:
+    if truncated:
         attributes = dict(fields.get("attributes") or {})
         attributes[_CAPTURE_TRUNCATED_ATTRIBUTE] = True
         fields["attributes"] = attributes
@@ -1145,6 +1153,9 @@ class _ResponsesStreamState:
         self._summary: dict[tuple[int, int], dict[str, Any]] = {}
         self._synthetic_events: list[dict[str, Any]] = []
         self._provider_events_truncated = False
+        # The parts that lost an event, as (output index, content index, summary index). A
+        # ``.done`` event resets ``_budget.truncated``, but it replaces only its own part or item.
+        self._cut_parts: set[tuple[int, int | float | None, int | float | None]] = set()
 
     def _output_index(self, event: Any) -> int:
         return self._event_index(event, "output_index", "outputIndex")
@@ -1185,6 +1196,9 @@ class _ResponsesStreamState:
             self._budget.truncated = True
             return False
         return True
+
+    def _is_cut(self) -> bool:
+        return self._budget.truncated or bool(self._cut_parts)
 
     def release(self) -> None:
         _release_budget(self._budget)
@@ -1564,6 +1578,29 @@ class _ResponsesStreamState:
             _write_fragment(part, "text", value)
         return True
 
+    def _record_and_track_cuts(self, event: Any) -> bool:
+        event_type = _string(_field(event, "type")) or ""
+        if not event_type.startswith(_OUTPUT_ITEM_EVENTS):
+            return self._record_event(event)
+        output_index = self._output_index(event)
+        part = (
+            output_index,
+            _number(_event_field(event, "content_index", "contentIndex")),
+            _number(_event_field(event, "summary_index", "summaryIndex")),
+        )
+        # A later delta would continue the text after the gap.
+        if part in self._cut_parts and not event_type.endswith(".done"):
+            return False
+        recorded = self._record_event(event)
+        if not recorded:
+            if self._budget.truncated:
+                self._cut_parts.add(part)
+        elif event_type == "response.output_item.done":
+            self._cut_parts = {cut for cut in self._cut_parts if cut[0] != output_index}
+        else:
+            self._cut_parts.discard(part)
+        return recorded
+
     def record(self, event: Any) -> None:
         event = _response_event(event)
         response = _field(event, "response")
@@ -1589,6 +1626,7 @@ class _ResponsesStreamState:
                             self._items.clear()
                             self._content.clear()
                             self._summary.clear()
+                            self._cut_parts.clear()
                             for index, item in enumerate(response_items):
                                 if isinstance(item, dict):
                                     self._hydrate_item(index, cast(dict[str, Any], item))
@@ -1600,16 +1638,16 @@ class _ResponsesStreamState:
                 self.partial["output"] = self.retained_output
             if _field(event, "type") in _TERMINAL_RESPONSE_EVENTS:
                 self.saw_terminal_snapshot = True
-        elif self._record_event(event):
+        elif self._record_and_track_cuts(event):
             self._sync_output()
-        _mark_capture_truncated(self.partial, self._budget)
+        _mark_capture_truncated(self.partial, self._is_cut())
 
     def fields(self, mask_output: bool, *, failed: bool = False) -> dict[str, Any]:
         fields = dict(self.partial)
         output = fields.get("output")
         if isinstance(output, list):
             fields["output"] = [_joined_item(item) for item in cast(list[Any], output)]
-        if failed or self._budget.truncated or not self.saw_terminal_snapshot:
+        if failed or self._is_cut() or not self.saw_terminal_snapshot:
             _mark_capture_incomplete(fields, mask_output)
         return fields
 
