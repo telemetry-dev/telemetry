@@ -40,16 +40,25 @@ function dataProperty(value: unknown, key: PropertyKey): unknown {
   return undefined;
 }
 
+/** Reads a model's field, also when its class defines the field as a getter. */
+function modelProperty(model: unknown, key: "provider" | "modelId"): unknown {
+  try {
+    return (model as Record<string, unknown> | null | undefined)?.[key];
+  } catch {
+    return undefined;
+  }
+}
+
 function modelAttributes(args: readonly unknown[]): Attributes {
   const input = args[0];
   const modelValue = dataProperty(input, "model");
 
   const provider =
-    text(dataProperty(modelValue, "provider")) ?? text(dataProperty(input, "provider"));
+    text(modelProperty(modelValue, "provider")) ?? text(dataProperty(input, "provider"));
 
   const modelId =
     text(modelValue) ??
-    text(dataProperty(modelValue, "modelId")) ??
+    text(modelProperty(modelValue, "modelId")) ??
     text(dataProperty(modelValue, "model")) ??
     text(dataProperty(input, "modelId"));
 

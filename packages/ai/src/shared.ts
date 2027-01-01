@@ -121,13 +121,7 @@ export function failureRecord(
     return { errorType, message, exception };
   }
 
-  let detail: string | undefined;
-
-  try {
-    detail = error instanceof Error ? error.message : unknownErrorMessage(error);
-  } catch {
-    detail = undefined;
-  }
+  const detail = errorDetail(error);
 
   const message =
     (detail ? contentAttr(config, "exception.message", detail) : undefined) || fallback;
@@ -155,7 +149,16 @@ export function reportTelemetryError(
   }
 }
 
-export function unknownErrorMessage(value: unknown): string {
+/** The error's message, or undefined for an error whose string conversion throws. */
+export function errorDetail(error: unknown): string | undefined {
+  try {
+    return error instanceof Error ? error.message : unknownErrorMessage(error);
+  } catch {
+    return undefined;
+  }
+}
+
+function unknownErrorMessage(value: unknown): string {
   // oxlint-disable-next-line typescript/no-base-to-string -- error payloads must not be JSON-emitted.
   return String(value);
 }

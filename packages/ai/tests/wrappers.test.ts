@@ -1,5 +1,6 @@
 import { type Attributes, SpanStatusCode } from "@opentelemetry/api";
 import type { ReadableSpan } from "@opentelemetry/sdk-trace-base";
+import { createGateway } from "ai";
 import { expect, test, vi } from "vitest";
 
 import {
@@ -25,6 +26,7 @@ function capture() {
         spans.push(...batch);
       },
       recordDuration: (_seconds: number, attributes: Attributes) => durations.push(attributes),
+      recordTokens: () => {},
     },
   };
 }
@@ -510,6 +512,67 @@ test("batch result stream own iterator cancels once on early for-await exit", as
   expect(cancellations).toBe(1);
 });
 
+test.each([
+  ["has the next item ready", () => ReadableStream.from(["a", "b"])],
+  [
+    "still waits for the next item",
+    () => new ReadableStream<string>({ start: (controller) => controller.enqueue("a") }),
+  ],
+])(
+  "a reader that stops after one item counts one item when the stream %s",
+  async (_case, source) => {
+    const { spans, overrides } = capture();
+    const results = wrapGetBatchResults(source, config, overrides)();
+    await new Promise((resolve) => setTimeout(resolve));
+
+    for await (const _item of results) {
+      await new Promise((resolve) => setTimeout(resolve));
+      break;
+    }
+
+    expect(spans[0]!.attributes["td.ai.batch.item_count"]).toBe(1);
+    expect(spans[0]!.attributes["td.ai.batch.completed"]).toBe(false);
+  },
+);
+
+test("a batch results span ends when the reader takes the last item", async () => {
+  const { spans, overrides } = capture();
+  const results = wrapGetBatchResults(() => ReadableStream.from(["a"]), config, overrides)();
+
+  await results.getReader().read();
+  await new Promise((resolve) => setTimeout(resolve));
+
+  expect(spans[0]!.attributes["td.ai.batch.item_count"]).toBe(1);
+  expect(spans[0]!.attributes["td.ai.batch.completed"]).toBe(true);
+});
+
+test("batch results wait for a function that returns a promise", async () => {
+  const { spans, overrides } = capture();
+
+  const results = await wrapGetBatchResults(
+    async () => ReadableStream.from(["a", "b"]),
+    config,
+    overrides,
+  )();
+
+  expect(spans).toHaveLength(0);
+  const items = [];
+
+  for await (const item of results) items.push(item);
+  expect(items).toEqual(["a", "b"]);
+  expect(spans).toHaveLength(1);
+  expect(spans[0]!.attributes["td.ai.batch.item_count"]).toBe(2);
+  expect(spans[0]!.attributes["td.ai.batch.completed"]).toBe(true);
+
+  const failure = new Error("results failed");
+  await expect(
+    wrapGetBatchResults(() => Promise.reject(failure), config, overrides)(),
+  ).rejects.toBe(failure);
+  expect(spans).toHaveLength(2);
+  expect(spans[1]!.status.code).toBe(SpanStatusCode.ERROR);
+  expect(spans[1]!.attributes["td.ai.batch.completed"]).toBe(false);
+});
+
 test("media and batch failures pass error text through the mask", async () => {
   const masks = [
     { name: "rewriting", mask: (value: unknown) => String(value).replaceAll("secret", "[masked]") },
@@ -697,15 +760,17 @@ test.each([
 test("media wrappers relabel the gateway provider", async () => {
   const { spans, overrides } = capture();
 
+  // The model classes of AI SDK providers define `provider` as a getter.
   await wrapGenerateImage(
     async (_options: { model: { provider: string; modelId: string }; prompt: string }) => ({
       images: [],
     }),
     config,
     overrides,
-  )({ model: { provider: "gateway", modelId: "openai/gpt-image-1" }, prompt: "x" });
+  )({ model: createGateway().imageModel("openai/gpt-image-1"), prompt: "x" });
 
   expect(spans[0]!.attributes["gen_ai.provider.name"]).toBe("Vercel AI Gateway");
+  expect(spans[0]!.attributes["gen_ai.request.model"]).toBe("openai/gpt-image-1");
 });
 
 test.each([

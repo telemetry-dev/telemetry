@@ -260,168 +260,186 @@ export const wrapGetBatchResults = <F extends Callable>(
       throw error;
     }
 
-    try {
-      if (value instanceof ReadableStream) {
-        const reader = value.getReader();
-        let cancelling = false;
-        let released = false;
+    const observe = (results: unknown): unknown => {
+      try {
+        if (results instanceof ReadableStream) {
+          const reader = results.getReader();
+          let cancelling = false;
+          let queued = false;
+          let released = false;
 
-        const release = () => {
-          if (released) return;
-          released = true;
-          reader.releaseLock();
-        };
+          const release = () => {
+            if (released) return;
+            released = true;
+            reader.releaseLock();
+          };
 
-        const stream = new ReadableStream({
-          async pull(controller) {
-            try {
-              const next = await reader.read();
+          const stream = new ReadableStream({
+            async pull(controller) {
+              queued = false;
 
-              if (cancelling) return;
+              try {
+                const next = await reader.read();
 
-              if (next.done) {
-                controller.close();
-                finish(false, true);
+                if (cancelling) return;
+
+                if (next.done) {
+                  controller.close();
+                  finish(false, true);
+                  release();
+                } else {
+                  count += 1;
+                  controller.enqueue(next.value);
+                  queued = controller.desiredSize === 0;
+                }
+              } catch (error) {
+                if (cancelling) return;
+                controller.error(error);
+                finish(true, false, error);
                 release();
-              } else {
-                count += 1;
-                controller.enqueue(next.value);
               }
-            } catch (error) {
-              if (cancelling) return;
-              controller.error(error);
-              finish(true, false, error);
-              release();
-            }
-          },
-          async cancel(reason) {
-            cancelling = true;
+            },
+            async cancel(reason) {
+              cancelling = true;
 
-            try {
-              await reader.cancel(reason);
-              finish(false, false);
-            } catch (error) {
-              finish(true, false, error);
-              throw error;
-            } finally {
-              release();
-            }
-          },
-        });
+              // The stream reads one item ahead, so the app may not have the last item.
+              if (queued) count -= 1;
 
-        Object.defineProperty(stream, Symbol.asyncIterator, {
-          configurable: true,
-          value: () => {
-            const streamReader = stream.getReader();
-            let released = false;
-            let terminal = false;
+              try {
+                await reader.cancel(reason);
+                finish(false, false);
+              } catch (error) {
+                finish(true, false, error);
+                throw error;
+              } finally {
+                release();
+              }
+            },
+          });
 
-            const release = () => {
-              if (released) return;
-              released = true;
-              streamReader.releaseLock();
-            };
+          Object.defineProperty(stream, Symbol.asyncIterator, {
+            configurable: true,
+            value: () => {
+              const streamReader = stream.getReader();
+              let released = false;
+              let terminal = false;
 
-            return {
-              async next() {
-                if (terminal) return { done: true as const, value: undefined };
+              const release = () => {
+                if (released) return;
+                released = true;
+                streamReader.releaseLock();
+              };
 
-                try {
-                  const next = await streamReader.read();
+              return {
+                async next() {
+                  if (terminal) return { done: true as const, value: undefined };
 
-                  if (next.done) {
+                  try {
+                    const next = await streamReader.read();
+
+                    if (next.done) {
+                      terminal = true;
+                      release();
+                    }
+
+                    return next;
+                  } catch (error) {
                     terminal = true;
+                    release();
+                    throw error;
+                  }
+                },
+                async return(reason?: unknown) {
+                  if (terminal) return { done: true as const, value: reason };
+                  terminal = true;
+
+                  try {
+                    await streamReader.cancel(reason);
+                  } finally {
                     release();
                   }
 
-                  return next;
-                } catch (error) {
+                  return { done: true as const, value: reason };
+                },
+                async throw(error?: unknown) {
+                  if (terminal) throw error;
                   terminal = true;
-                  release();
+
+                  try {
+                    await streamReader.cancel(error);
+                  } finally {
+                    release();
+                  }
+
                   throw error;
+                },
+                [Symbol.asyncIterator]() {
+                  return this;
+                },
+              };
+            },
+          });
+
+          return stream;
+        }
+
+        const iterable = dataProperty(results, Symbol.asyncIterator);
+
+        if (typeof iterable === "function") {
+          let claimed = false;
+
+          const facade = {
+            [Symbol.asyncIterator]() {
+              return iterable.call(results) as AsyncIterator<unknown>;
+            },
+          };
+
+          const wrapped = {
+            async *[Symbol.asyncIterator]() {
+              if (claimed) throw new Error("Batch results can only be iterated once");
+              claimed = true;
+              let failed = false;
+              let completed = false;
+              let error: unknown;
+
+              try {
+                for await (const item of facade) {
+                  count += 1;
+                  yield item;
                 }
-              },
-              async return(reason?: unknown) {
-                if (terminal) return { done: true as const, value: reason };
-                terminal = true;
 
-                try {
-                  await streamReader.cancel(reason);
-                } finally {
-                  release();
-                }
-
-                return { done: true as const, value: reason };
-              },
-              async throw(error?: unknown) {
-                if (terminal) throw error;
-                terminal = true;
-
-                try {
-                  await streamReader.cancel(error);
-                } finally {
-                  release();
-                }
-
-                throw error;
-              },
-              [Symbol.asyncIterator]() {
-                return this;
-              },
-            };
-          },
-        });
-
-        return stream as ReturnType<F>;
-      }
-
-      const iterable = dataProperty(value, Symbol.asyncIterator);
-
-      if (typeof iterable === "function") {
-        let claimed = false;
-
-        const facade = {
-          [Symbol.asyncIterator]() {
-            return iterable.call(value) as AsyncIterator<unknown>;
-          },
-        };
-
-        const wrapped = {
-          async *[Symbol.asyncIterator]() {
-            if (claimed) throw new Error("Batch results can only be iterated once");
-            claimed = true;
-            let failed = false;
-            let completed = false;
-            let error: unknown;
-
-            try {
-              for await (const item of facade) {
-                count += 1;
-                yield item;
+                completed = true;
+              } catch (cause) {
+                failed = true;
+                error = cause;
+                throw cause;
+              } finally {
+                finish(failed, completed, error);
               }
+            },
+          };
 
-              completed = true;
-            } catch (cause) {
-              failed = true;
-              error = cause;
-              throw cause;
-            } finally {
-              finish(failed, completed, error);
-            }
-          },
-        };
+          return wrapped;
+        }
 
-        return wrapped as ReturnType<F>;
+        if (typeof dataProperty(results, "then") === "function") {
+          return Promise.resolve(results).then(observe, (error) => {
+            finish(true, false, error);
+            throw error;
+          });
+        }
+
+        finish(false, true);
+
+        return results;
+      } catch (error) {
+        reportTelemetryError(config.onError, error);
+        finish(false, false);
+
+        return results;
       }
+    };
 
-      finish(false, true);
-
-      return value;
-    } catch (error) {
-      reportTelemetryError(config.onError, error);
-      finish(false, false);
-
-      return value;
-    }
+    return observe(value) as ReturnType<F>;
   }) as F;
 };

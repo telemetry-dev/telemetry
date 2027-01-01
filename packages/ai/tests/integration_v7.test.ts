@@ -2,11 +2,13 @@ import {
   type Attributes,
   type Context,
   context,
+  propagation,
   ROOT_CONTEXT,
   SpanKind,
   SpanStatusCode,
   trace,
 } from "@opentelemetry/api";
+import { suppressTracing } from "@opentelemetry/core";
 import {
   AlwaysOffSampler,
   AlwaysOnSampler,
@@ -4224,6 +4226,140 @@ test("executeTool runs the tool inside its span and the tool end finishes that s
     vi.useRealTimers();
     context.disable();
   }
+});
+
+test("model calls and tools run in the context of the caller", async () => {
+  context.setGlobalContextManager(new AlsContextManager(new AsyncLocalStorage<Context>()));
+
+  try {
+    const integ = telemetryDev(baseOptions, makeCapture().overrides);
+    const callId = "call-caller-context";
+    const toolCall = { toolCallId: "t-context", toolName: "lookup", input: {} };
+    const tenant = async () => propagation.getActiveBaggage()?.getEntry("tenant")?.value;
+
+    const caller = propagation.setBaggage(
+      ROOT_CONTEXT,
+      propagation.createBaggage({ tenant: { value: "acme" } }),
+    );
+
+    context.with(caller, () =>
+      integ.onStart?.({
+        callId,
+        operationId: "ai.generateText",
+        provider: "openai",
+        modelId: "gpt-4o",
+      }),
+    );
+    integ.onStepStart?.({ callId, stepNumber: 0 });
+    integ.onToolExecutionStart?.({ callId, toolCall });
+
+    expect(await integ.executeLanguageModelCall?.({ callId, execute: tenant })).toBe("acme");
+    expect(await integ.executeTool?.({ callId, toolCallId: "t-context", execute: tenant })).toBe(
+      "acme",
+    );
+  } finally {
+    context.disable();
+  }
+});
+
+test("a caller that suppresses tracing sends no spans", async () => {
+  context.setGlobalContextManager(new AlsContextManager(new AsyncLocalStorage<Context>()));
+
+  try {
+    const { spanBatches, overrides } = makeCapture();
+    const integ = telemetryDev(baseOptions, overrides);
+    const call = { callId: "call-suppressed", provider: "openai", modelId: "gpt-4o" };
+
+    await context.with(suppressTracing(ROOT_CONTEXT), async () => {
+      integ.onStart?.({ ...call, operationId: "ai.streamText" });
+      integ.onStepStart?.({ ...call, stepNumber: 0 });
+      await integ.onAbort?.(call);
+
+      integ.experimental_onEvaluateStart?.({ ...call, operationId: "ai.evaluate" });
+      integ.experimental_onEvaluationModelCallStart?.(call);
+      integ.experimental_onEvaluationModelCallEnd?.(call);
+      await integ.experimental_onEvaluateEnd?.(call);
+    });
+
+    expect(spanBatches).toEqual([]);
+  } finally {
+    context.disable();
+  }
+});
+
+test.each([
+  [
+    "aborts",
+    (integ: V7Integration, callId: string) => integ.onAbort?.({ callId }),
+    SpanStatusCode.UNSET,
+  ],
+  [
+    "fails",
+    (integ: V7Integration, callId: string) => integ.onError?.({ callId, error: new Error("boom") }),
+    SpanStatusCode.ERROR,
+  ],
+])("a tool that still runs when the call %s keeps its attributes", async (_case, end, status) => {
+  const { spanBatches, overrides } = makeCapture();
+  const integ = telemetryDev(baseOptions, overrides);
+  const callId = "call-running-tool";
+
+  integ.onStart?.({
+    callId,
+    operationId: "ai.streamText",
+    provider: "openai",
+    modelId: "gpt-4o",
+    runtimeContext: { sessionId: "s-running-tool" },
+  });
+  integ.onStepStart?.({ callId, stepNumber: 0 });
+  integ.onToolExecutionStart?.({
+    callId,
+    toolCall: { toolCallId: "t-running", toolName: "lookup", input: { q: "x" } },
+  });
+  void integ.executeTool?.({
+    callId,
+    toolCallId: "t-running",
+    execute: () => new Promise(() => {}),
+  });
+  await end(integ, callId);
+
+  const tool = spanBatches[0]!.find((s) => s.name === "execute_tool")!;
+  expect(tool.status.code).toBe(status);
+  expect(tool.attributes).toMatchObject({
+    "gen_ai.operation.name": "execute_tool",
+    "gen_ai.tool.name": "lookup",
+    "gen_ai.tool.call.id": "t-running",
+    "gen_ai.tool.call.arguments": '{"q":"x"}',
+    "gen_ai.conversation.id": "s-running-tool",
+  });
+});
+
+test("a call ends once when its export fails and onError throws", async () => {
+  const sendSpans = vi.fn(async () => {
+    throw new Error("export failed");
+  });
+
+  const integ = telemetryDev(
+    {
+      ...baseOptions,
+      onError: () => {
+        throw new Error("onError failed");
+      },
+    },
+    { ...makeCapture().overrides, sendSpans },
+  );
+
+  const callId = "call-failed-export";
+
+  integ.onStart?.({
+    callId,
+    operationId: "ai.generateText",
+    provider: "openai",
+    modelId: "gpt-4o",
+  });
+  await integ.onEnd?.({ callId, text: "hello", finishReason: "stop", usage: {} });
+  await integ.onEnd?.({ callId, text: "hello", finishReason: "stop", usage: {} });
+
+  expect(sendSpans).toHaveBeenCalledTimes(1);
 });
 
 test("a step that ends without onStepStart gets a span that starts with the trace", async () => {
