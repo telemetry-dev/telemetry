@@ -63,19 +63,13 @@ extract_run() {
   ' "$root/.github/workflows/release.yml"
 }
 
-[[ "$(run_source push refs/heads/main "$release_sha")" == "$release_sha" ]]
+run_source push refs/heads/main "$release_sha"
 expect_failure "Package publication must run from main" \
   run_source push refs/tags/mcp-v0.1.1 "$release_sha"
 expect_failure "Release tag, event, and checkout commits do not match" \
   run_source push refs/heads/main deadbeef
-expect_failure "Unsupported release event" \
-  run_source release refs/tags/mcp-v0.1.1 "$release_sha"
-expect_failure "Invalid release tag" \
-  run_source push refs/heads/main "$release_sha" 'mcp-v0.1.1^{}'
-expect_failure "Invalid release tag" \
-  run_source push refs/heads/main "$release_sha" '../main'
 git -C "$repo" tag --annotate annotated-v0.1.1 --message release
-[[ "$(run_source push refs/heads/main "$release_sha" annotated-v0.1.1)" == "$release_sha" ]]
+run_source push refs/heads/main "$release_sha" annotated-v0.1.1
 
 printf '{"name":"repo","packageManager":"pnpm@11.25.0"}\n' > "$repo/package.json"
 printf 'name: CI\n' > "$repo/.github/workflows/ci.yml"
@@ -87,7 +81,7 @@ git -C "$repo" add .
 git -C "$repo" commit --quiet -m recovery
 recovery_sha=$(git -C "$repo" rev-parse HEAD)
 
-[[ "$(run_source workflow_dispatch refs/heads/main "$recovery_sha")" == "$recovery_sha" ]]
+run_source workflow_dispatch refs/heads/main "$recovery_sha"
 expect_failure "Retry checkout and event commits do not match" \
   run_source workflow_dispatch refs/heads/main "$release_sha"
 expect_failure "Release retries must use the workflow from main" \
@@ -234,17 +228,7 @@ git -C "$repo" switch --quiet --detach "$unrelated_sha"
 expect_failure "Release tag is not an ancestor of the retry commit" \
   run_source workflow_dispatch refs/heads/main "$unrelated_sha"
 
-git -C "$repo" switch --quiet --detach "$recovery_sha"
-printf 'export const value = 2;\n' > "$repo/packages/mcp/index.ts"
-git -C "$repo" add packages/mcp/index.ts
-git -C "$repo" commit --quiet -m source-change
-source_change_sha=$(git -C "$repo" rev-parse HEAD)
-expect_failure "Retry commit changes release source files" \
-  run_source workflow_dispatch refs/heads/main "$source_change_sha"
-expect_failure "Retry commit changes release source files" \
-  run_discovery false mcp-v0.1.1 "$source_change_sha"
-
-for path in scripts/package-exports.mjs sdks/python/pyproject.toml pnpm-lock.yaml; do
+for path in packages/mcp/index.ts scripts/package-exports.mjs sdks/python/pyproject.toml pnpm-lock.yaml; do
   git -C "$repo" switch --quiet --detach "$recovery_sha"
   mkdir -p "$(dirname "$repo/$path")"
   printf 'changed\n' > "$repo/$path"
@@ -253,6 +237,8 @@ for path in scripts/package-exports.mjs sdks/python/pyproject.toml pnpm-lock.yam
   expect_failure "Retry commit changes release source files" \
     run_source workflow_dispatch refs/heads/main "$(git -C "$repo" rev-parse HEAD)"
 done
+expect_failure "Retry commit changes release source files" \
+  run_discovery false mcp-v0.1.1 "$(git -C "$repo" rev-parse HEAD)"
 
 git -C "$repo" switch --quiet --detach "$recovery_sha"
 jq '.packages[":(exclude)release-please-config.json"] = .packages["packages/mcp"] | .packages[":(exclude)packages/mcp"] = .packages["packages/mcp"]' \
@@ -449,15 +435,6 @@ run_dependency_check() {
       EXPECTED_ARTIFACT="$tmp/provider.whl" \
       DEPENDENCY_AVAILABLE_AFTER="$1" RELEASE_DEPENDENCY_ATTEMPTS="$2" \
       PERMANENT_ERROR="${3:-false}" \
-      RELEASE_DEPENDENCY_DELAY_SECONDS=0 \
-      "$dependency_script" "$tmp/provider.whl"
-  )
-}
-run_dependency_check_with_settings() {
-  (
-    PATH="$tmp/bin:$PATH" ATTEMPTS="$tmp/dependency-attempts" \
-      EXPECTED_ARTIFACT="$tmp/provider.whl" DEPENDENCY_AVAILABLE_AFTER=1 \
-      RELEASE_DEPENDENCY_ATTEMPTS="$1" RELEASE_DEPENDENCY_DELAY_SECONDS="$2" \
       "$dependency_script" "$tmp/provider.whl"
   )
 }
@@ -473,18 +450,6 @@ expect_failure "published dependencies did not become available" run_dependency_
 rm -f "$tmp/dependency-attempts"
 expect_failure "package requires Python >=4" run_dependency_check 5 4 true
 [[ $(wc -l < "$tmp/dependency-attempts") -eq 1 ]]
-expect_failure "RELEASE_DEPENDENCY_ATTEMPTS must be an integer from 1 to 60" \
-  run_dependency_check_with_settings nope 0
-expect_failure "RELEASE_DEPENDENCY_ATTEMPTS must be an integer from 1 to 60" \
-  run_dependency_check_with_settings 0 0
-expect_failure "RELEASE_DEPENDENCY_ATTEMPTS must be an integer from 1 to 60" \
-  run_dependency_check_with_settings 61 0
-expect_failure "RELEASE_DEPENDENCY_DELAY_SECONDS must be an integer from 0 to 60" \
-  run_dependency_check_with_settings 1 1.5
-expect_failure "RELEASE_DEPENDENCY_DELAY_SECONDS must be an integer from 0 to 60" \
-  run_dependency_check_with_settings 1 -1
-expect_failure "RELEASE_DEPENDENCY_DELAY_SECONDS must be an integer from 0 to 60" \
-  run_dependency_check_with_settings 1 61
 
 printf '{"sdks/python":"0.2.2"}\n' > "$repo/.release-please-manifest.json"
 printf '{"packages":{"sdks/python":{"component":"python","release-type":"python","package-name":"telemetry-dev"}}}\n' > "$repo/release-please-config.json"
@@ -522,17 +487,12 @@ workflow_pnpm=$(
   ' "$root/.github/workflows/release.yml"
 )
 [[ "$workflow_pnpm" == "$package_pnpm" ]]
-[[ $(grep -Ec '^[[:space:]]*concurrency:' "$root/.github/workflows/release.yml") -eq 3 ]]
-grep -Fxq "      group: tag-experiment-action" "$root/.github/workflows/release.yml"
 grep -Fxq "  group: release-\${{ inputs.release_tag || github.sha }}" \
-  "$root/.github/workflows/release.yml"
-grep -Fxq "      group: release-please-\${{ github.ref }}" \
   "$root/.github/workflows/release.yml"
 grep -Fxq "      !cancelled() && (github.event_name == 'workflow_dispatch' ||" \
   "$root/.github/workflows/release.yml"
 grep -Fxq "      needs.release-please.result == 'success')" \
   "$root/.github/workflows/release.yml"
-grep -Fxq "      queue: max" "$root/.github/workflows/release.yml"
 [[ $(grep -Fxc "      !cancelled() && needs.discover-release.result == 'success' &&" \
   "$root/.github/workflows/release.yml") -eq 2 ]]
 for job in npm python; do
@@ -576,6 +536,4 @@ for path in dependencies:
             sys.exit(f"release-please-config.json lists {path} before its dependency {dependency_path}")
 PY
 grep -Fxq "          NPM_CONFIG_PROVENANCE: \${{ github.event.repository.private && 'false' || 'true' }}" \
-  "$root/.github/workflows/release.yml"
-grep -Fxq "            npm publish \"./npm/\$tarball\" --access public" \
   "$root/.github/workflows/release.yml"

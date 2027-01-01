@@ -3,10 +3,8 @@ packages:
 allowBuilds:
   "@google/genai": false
   "@openrouter/sdk": false
-  "@parcel/watcher": false
   esbuild: true
   msgpackr-extract: false
-  msw: true
   onnxruntime-node: false
   protobufjs: true
   sharp: true
@@ -63,7 +61,6 @@ minimumReleaseAgeExclude:
   - eve@1.9.0
 overrides:
   fast-uri: ">=3.1.2"
-  shell-quote: ">=1.8.4"
   vite: "catalog:"
   vitest: "catalog:"
 peerDependencyRules:

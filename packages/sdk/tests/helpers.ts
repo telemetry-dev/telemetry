@@ -1,3 +1,6 @@
+import { createServer, type RequestListener } from "node:http";
+import type { AddressInfo } from "node:net";
+
 import { InMemoryLogRecordExporter } from "@opentelemetry/sdk-logs";
 import {
   AggregationTemporality,
@@ -59,4 +62,45 @@ export function makeMetricCapture() {
   };
 
   return { batches, exporter };
+}
+
+interface Call {
+  url: URL;
+  init: RequestInit | undefined;
+}
+
+type Reply = Record<string, unknown> | Response | Promise<Response> | Error;
+
+/** Answers each call with the next reply, and repeats the last one. */
+export function fakeFetch(...replies: Reply[]) {
+  const calls: Call[] = [];
+
+  const fetch = async (input: string | URL, init?: RequestInit) => {
+    calls.push({ url: new URL(input), init });
+    const reply = replies.length > 1 ? replies.shift()! : replies[0]!;
+
+    if (reply instanceof Error) throw reply;
+
+    if (reply instanceof Response) return reply.clone();
+
+    if (reply instanceof Promise) return (await reply).clone();
+
+    return Response.json(reply);
+  };
+
+  return { fetch: fetch as unknown as typeof globalThis.fetch, calls };
+}
+
+export async function serve(handler: RequestListener): Promise<{ url: string; close: () => void }> {
+  const server = createServer(handler);
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+
+  return {
+    url: `http://127.0.0.1:${port}`,
+    close: () => {
+      server.closeAllConnections();
+      server.close();
+    },
+  };
 }

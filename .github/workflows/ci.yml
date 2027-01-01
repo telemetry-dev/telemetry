@@ -23,8 +23,6 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: pnpm/action-setup@v6
-        with:
-          version: 11.25.0
       - uses: actions/setup-node@v5
         with:
           node-version: 24
@@ -55,8 +53,6 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: pnpm/action-setup@v6
-        with:
-          version: 11.25.0
       - uses: actions/setup-node@v5
         with:
           node-version: 24
@@ -64,11 +60,6 @@ jobs:
         with:
           enable-cache: true
           python-version: "3.13"
-      - name: Install locked Python dependencies
-        run: |
-          for package in sdks/python sdks/python-anthropic sdks/python-bedrock sdks/python-claude-agent-sdk sdks/python-google-genai sdks/python-litellm sdks/python-openai sdks/python-openai-agents sdks/python-openrouter; do
-            uv sync --frozen --directory "$package"
-          done
       - run: pnpm run py:check
       - run: pnpm run py:test
       - run: pnpm run py:build

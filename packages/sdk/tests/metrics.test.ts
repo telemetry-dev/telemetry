@@ -1,4 +1,4 @@
-import { DataPointType, type HistogramMetricData } from "@opentelemetry/sdk-metrics";
+import type { HistogramMetricData } from "@opentelemetry/sdk-metrics";
 import { afterEach, expect, test } from "vitest";
 
 import { flush, shutdown, startSpan } from "../src/index.ts";
@@ -205,16 +205,8 @@ test("histograms use the GenAI bucket boundaries", async () => {
   startSpan("gen", { type: "generation", usage: { inputTokens: 10 } }).end();
   await flush();
 
-  const metric = batches
-    .flatMap((rm) => rm.scopeMetrics)
-    .flatMap((sm) => sm.metrics)
-    .find((m) => m.descriptor.name === "gen_ai.client.token.usage")!;
-
-  expect(metric.dataPointType).toBe(DataPointType.HISTOGRAM);
-  const point = metric.dataPoints[0]!;
-  expect(
-    point.value instanceof Object && "buckets" in point.value ? point.value.buckets.boundaries : [],
-  ).toEqual([
+  const [point] = histogramPoints(batches, "gen_ai.client.token.usage");
+  expect(point!.value.buckets.boundaries).toEqual([
     1, 4, 16, 64, 256, 1024, 4096, 16384, 65536, 262144, 1048576, 4194304, 16777216, 67108864,
   ]);
 });

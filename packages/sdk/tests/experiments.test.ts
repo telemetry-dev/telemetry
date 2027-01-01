@@ -801,21 +801,6 @@ test("a post that fails after an earlier error goes to onError, and the run reje
   expect(errors.map((error) => (error as ExperimentError).code)).toEqual(["item_not_found"]);
 });
 
-test("an item post that fails with 500 goes again, and the server skips the runs it has", async () => {
-  let failures = 1;
-  const api = fakeApi({
-    override: (request) =>
-      request.url.pathname.endsWith("/items") && failures-- > 0
-        ? new Response("upstream", { status: 500 })
-        : undefined,
-  });
-
-  await experiment(api);
-
-  expect(api.posts()).toHaveLength(2);
-  expect(api.posts()[1]).toEqual(api.posts()[0]);
-});
-
 test("a post of items holds at most 4 MiB of JSON", async () => {
   const api = fakeApi({ items: Array.from({ length: 20 }, (_, index) => datasetItem(index + 1)) });
 
@@ -845,6 +830,7 @@ test.each([
 
 test.each([
   ["a dataset page", "GET /v1/datasets/support-golden", "timeout", 2, undefined],
+  ["an item post", `POST /v1/experiments/${EXPERIMENT_ID}/items`, "500", 2, undefined],
   ["an item post", `POST /v1/experiments/${EXPERIMENT_ID}/items`, "network", 2, undefined],
   ["the create", "POST /v1/experiments", "timeout", 1, "timeout"],
   ["the create", "POST /v1/experiments", "network", 1, "network_error"],
@@ -858,6 +844,8 @@ test.each([
         if (`${request.method} ${request.url.pathname}` !== route || failures-- <= 0) {
           return undefined;
         }
+
+        if (failure === "500") return new Response("upstream", { status: 500 });
 
         if (failure === "network") return Promise.reject(new TypeError("fetch failed"));
 
@@ -1107,7 +1095,12 @@ test("in CI mode a failed check rejects with the result", async () => {
   expect(error.result?.scores[1]?.kind).toBeNull();
 });
 
-function nearMark(name: string, kind: string | null, value: number | null, minScore: number) {
+function nearMark(
+  name: string,
+  kind: string | null,
+  value: number | null,
+  minScore: number | null,
+) {
   return {
     name,
     kind,
@@ -1133,56 +1126,12 @@ test("in CI mode a check that failed items failed names their count, and each sc
         itemsDone: 6,
         itemsFailed: 5,
         scores: [
-          {
-            name: "correctness",
-            kind: "pass_fail",
-            value: 1,
-            passCount: 1,
-            failCount: 0,
-            baselineValue: null,
-            delta: null,
-            minScore: 0.9,
-            passed: true,
-            itemsFailed: 5,
-          },
-          {
-            // toFixed(1) of the exact value, as in the comment of the action: the float 4.35 is just under 4.35.
-            name: "helpfulness",
-            kind: "number",
-            value: 4.35,
-            passCount: 0,
-            failCount: 0,
-            baselineValue: null,
-            delta: null,
-            minScore: 4.5,
-            passed: false,
-            itemsFailed: 5,
-          },
-          {
-            // An exact tie rounds away from zero.
-            name: "tone",
-            kind: "number",
-            value: 4.25,
-            passCount: 0,
-            failCount: 0,
-            baselineValue: null,
-            delta: null,
-            minScore: null,
-            passed: null,
-            itemsFailed: 5,
-          },
-          {
-            name: "length",
-            kind: "number",
-            value: 12,
-            passCount: 0,
-            failCount: 0,
-            baselineValue: null,
-            delta: null,
-            minScore: 10,
-            passed: true,
-            itemsFailed: 5,
-          },
+          { ...nearMark("correctness", "pass_fail", 1, 0.9), passCount: 1, passed: true },
+          // toFixed(1) of the exact value, as in the comment of the action: the float 4.35 is just under 4.35.
+          nearMark("helpfulness", "number", 4.35, 4.5),
+          // An exact tie rounds away from zero.
+          { ...nearMark("tone", "number", 4.25, null), passed: null },
+          { ...nearMark("length", "number", 12, 10), passed: true },
           // The error gives more decimals than the result lines, as the annotation of the action
           // does, and more again while the value reads as the mark.
           nearMark("accuracy", "pass_fail", 0.8958, 0.9),

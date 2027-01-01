@@ -382,15 +382,6 @@ describe("capture integration", () => {
   });
 
   test("serializeContent masks, stringifies and truncates integration content", () => {
-    const rewrite = (value: unknown): unknown =>
-      typeof value === "string"
-        ? value.replaceAll("secret", "[masked]")
-        : Array.isArray(value)
-          ? value.map(rewrite)
-          : value !== null && typeof value === "object"
-            ? Object.fromEntries(Object.entries(value).map(([key, item]) => [key, rewrite(item)]))
-            : value;
-
     const keys: string[] = [];
 
     setup({
@@ -398,7 +389,7 @@ describe("capture integration", () => {
       mask: (value, ctx) => {
         keys.push(ctx.key);
 
-        return rewrite(value);
+        return JSON.parse(JSON.stringify(value).replaceAll("secret", "[masked]"));
       },
     });
 

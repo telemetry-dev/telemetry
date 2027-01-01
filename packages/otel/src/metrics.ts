@@ -1,4 +1,4 @@
-import { ValueType, type Attributes } from "@opentelemetry/api";
+import { ValueType, type Attributes, type Meter } from "@opentelemetry/api";
 import { millisToHrTime } from "@opentelemetry/core";
 import type { Resource } from "@opentelemetry/resources";
 import {
@@ -125,15 +125,7 @@ export function createMetricsPipeline({
   const meterProvider = new MeterProvider({ resource, readers: [reader] });
   const meter = meterProvider.getMeter(SCOPE_NAME, SCOPE_VERSION);
 
-  const durationHistogram = meter.createHistogram("gen_ai.client.operation.duration", {
-    unit: "s",
-    advice: { explicitBucketBoundaries: DURATION_BUCKETS },
-  });
-
-  const tokenHistogram = meter.createHistogram("gen_ai.client.token.usage", {
-    unit: "{token}",
-    advice: { explicitBucketBoundaries: TOKEN_BUCKETS },
-  });
+  const { durationHistogram, tokenHistogram } = createClientHistograms(meter);
 
   const firstChunkHistogram = meter.createHistogram("gen_ai.client.operation.time_to_first_chunk", {
     unit: "s",
@@ -216,5 +208,19 @@ export function createMetricsPipeline({
     record,
     forceFlush: () => reader.forceFlush(),
     shutdown: () => meterProvider.shutdown(),
+  };
+}
+
+/** The histograms that the span processor and the generation emitter both record. */
+export function createClientHistograms(meter: Meter) {
+  return {
+    durationHistogram: meter.createHistogram("gen_ai.client.operation.duration", {
+      unit: "s",
+      advice: { explicitBucketBoundaries: DURATION_BUCKETS },
+    }),
+    tokenHistogram: meter.createHistogram("gen_ai.client.token.usage", {
+      unit: "{token}",
+      advice: { explicitBucketBoundaries: TOKEN_BUCKETS },
+    }),
   };
 }

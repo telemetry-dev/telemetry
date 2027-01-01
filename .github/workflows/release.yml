@@ -118,7 +118,7 @@ jobs:
           fi
 
           for tag in "${tags[@]}"; do
-            RELEASE_TAG="$tag" .github/scripts/release-source.sh > /dev/null
+            RELEASE_TAG="$tag" .github/scripts/release-source.sh
             draft=$(gh release view --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft' -- "$tag")
             if [[ "$draft" != "false" ]]; then
               echo "Release $tag is still a draft" >&2

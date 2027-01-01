@@ -1,39 +1,10 @@
-import { createServer, type RequestListener } from "node:http";
-import type { AddressInfo } from "node:net";
-
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import { score, ScoreError, type ScoreOptions, shutdown } from "../src/index.ts";
-import { setup } from "./helpers.ts";
+import { fakeFetch, serve, setup } from "./helpers.ts";
 
 const TRACE_ID = "4bf92f3577b34da6a3ce929d0e0e4736";
 const SPAN_ID = "00f067aa0ba902b7";
-
-function fakeFetch(reply: () => Response) {
-  const calls: { url: URL; init: RequestInit | undefined }[] = [];
-
-  const fetch = vi.fn(async (input: string | URL, init?: RequestInit) => {
-    calls.push({ url: new URL(input), init });
-
-    return reply();
-  });
-
-  return { fetch: fetch as unknown as typeof globalThis.fetch, calls };
-}
-
-async function serve(handler: RequestListener): Promise<{ url: string; close: () => void }> {
-  const server = createServer(handler);
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const { port } = server.address() as AddressInfo;
-
-  return {
-    url: `http://127.0.0.1:${port}`,
-    close: () => {
-      server.closeAllConnections();
-      server.close();
-    },
-  };
-}
 
 function errorsOf() {
   const errors: ScoreError[] = [];
@@ -54,7 +25,7 @@ afterEach(async () => {
 });
 
 test("posts the score with the key and base URL of init, and resolves with its id", async () => {
-  const { fetch, calls } = fakeFetch(() => Response.json({ id: "score-1" }, { status: 202 }));
+  const { fetch, calls } = fakeFetch(Response.json({ id: "score-1" }, { status: 202 }));
   setup({ apiKey: "td_live_key", baseUrl: "https://ingest.test/", fetch });
 
   const id = await score({
@@ -111,7 +82,7 @@ test("score with no options reports invalid_score and resolves undefined", async
 });
 
 test("a session score needs no trace, and a label goes trimmed", async () => {
-  const { fetch, calls } = fakeFetch(() => Response.json({ id: "score-2" }, { status: 202 }));
+  const { fetch, calls } = fakeFetch(Response.json({ id: "score-2" }, { status: 202 }));
 
   await expect(
     score({ apiKey: "td_live_key", fetch, name: "resolved", sessionId: "chat-9", label: " yes " }),
@@ -162,7 +133,7 @@ test.each<[string, Partial<ScoreOptions>, string]>([
   ],
 ])("reports invalid_score for %s and sends nothing", async (_, options, message) => {
   const errors = errorsOf();
-  const { fetch, calls } = fakeFetch(() => Response.json({ id: "never" }));
+  const { fetch, calls } = fakeFetch(Response.json({ id: "never" }));
 
   await expect(
     score({
@@ -192,7 +163,7 @@ test.each([
   ["a body with no id", () => Response.json({}, { status: 202 }), ["invalid_response", undefined]],
 ])("reports %s, tries once, and resolves undefined", async (_, reply, [code, status]) => {
   const errors = errorsOf();
-  const { fetch, calls } = fakeFetch(reply);
+  const { fetch, calls } = fakeFetch(reply());
 
   await expect(
     score({ apiKey: "td_live_key", fetch, name: "helpful", traceId: TRACE_ID, value: 1 }),
@@ -203,7 +174,7 @@ test.each([
 
 test("without an API key it reports missing_api_key", async () => {
   const errors = errorsOf();
-  const { fetch, calls } = fakeFetch(() => Response.json({ id: "never" }));
+  const { fetch, calls } = fakeFetch(Response.json({ id: "never" }));
 
   await score({ apiKey: "", fetch, name: "helpful", traceId: TRACE_ID, value: 1 });
 
