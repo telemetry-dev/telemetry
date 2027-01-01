@@ -1,19 +1,8 @@
 import { defineConfig } from "vite-plus";
-import { customExports } from "../../scripts/package-exports.mjs";
+import { lintConfig, packConfig } from "../../scripts/package-exports.mjs";
 
 export default defineConfig({
-  pack: {
-    dts: true,
-    exports: {
-      devExports: "bun",
-      customExports,
-    },
-  },
-  lint: {
-    options: {
-      typeAware: true,
-      typeCheck: true,
-    },
-  },
+  pack: packConfig(),
+  lint: lintConfig,
   fmt: {},
 });

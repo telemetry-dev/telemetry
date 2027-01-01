@@ -1,5 +1,5 @@
 import { defineConfig } from "vite-plus";
-import { customExports } from "../../scripts/package-exports.mjs";
+import { lintConfig, packConfig } from "../../scripts/package-exports.mjs";
 
 export default defineConfig({
   resolve: {
@@ -8,19 +8,7 @@ export default defineConfig({
       "@telemetry-dev/otel": new URL("../otel/src/index.ts", import.meta.url).pathname,
     },
   },
-  pack: {
-    entry: ["src/index.ts"],
-    dts: true,
-    exports: {
-      devExports: "bun",
-      customExports,
-    },
-  },
-  lint: {
-    options: {
-      typeAware: true,
-      typeCheck: true,
-    },
-  },
+  pack: packConfig(),
+  lint: lintConfig,
   fmt: {},
 });

@@ -205,6 +205,21 @@ async function exported(): Promise<ReadableSpan[]> {
   return exporter.getFinishedSpans();
 }
 
+type SpanData = ConstructorParameters<typeof Span>[0]["data"];
+
+/** The exported spans of a trace named "manual" that holds one span with `data`. */
+async function exportSpan(data: SpanData, parentId?: string): Promise<ReadableSpan[]> {
+  const processor = makeProcessor();
+  const trace = new Trace({ traceId: "trace_0123456789abcdef0123456789abcdef", name: "manual" });
+  await processor.onTraceStart(trace);
+  const span = new Span({ traceId: trace.traceId, parentId, data }, processor);
+  span.start();
+  span.end();
+  await processor.onTraceEnd(trace);
+
+  return exported();
+}
+
 const parentOf = (span: ReadableSpan): string | undefined => span.parentSpanContext?.spanId;
 
 function only(spans: ReadableSpan[], predicate: (span: ReadableSpan) => boolean): ReadableSpan {
@@ -313,16 +328,7 @@ test("an instrumented client's sandbox id reaches the agent's spans but not the 
 test("runs of one agent in one trace each keep their own sandbox id", async () => {
   makeProcessor();
   const run = (command: string, sandboxId: string) =>
-    new Runner().run(
-      new SandboxAgent({
-        name: "coder",
-        instructions: "Run the command.",
-        model: responsesModel(command),
-        capabilities: [shell()],
-      }),
-      "go",
-      { sandbox: { client: instrumentSandboxClient(new IdClient(sandboxId)) } },
-    );
+    runCommand(command, { client: instrumentSandboxClient(new IdClient(sandboxId)) });
 
   // The first command ends after the second run has opened its sandbox, so a sandbox kept per
   // agent name for the whole trace would give it the second run's id.
@@ -500,21 +506,10 @@ test("process sessions group the runs that have no session of their own", async 
 });
 
 test("a span whose parent is unknown nests under its trace root", async () => {
-  const processor = makeProcessor();
-  const trace = new Trace({ traceId: "trace_0123456789abcdef0123456789abcdef", name: "manual" });
-  await processor.onTraceStart(trace);
-  const span = new Span(
-    {
-      traceId: trace.traceId,
-      parentId: "span_missing",
-      data: { type: "custom", name: "step", data: { attempt: 2 } },
-    },
-    processor,
+  const spans = await exportSpan(
+    { type: "custom", name: "step", data: { attempt: 2 } },
+    "span_missing",
   );
-  span.start();
-  span.end();
-  await processor.onTraceEnd(trace);
-  const spans = await exported();
 
   const root = only(spans, named("manual"));
   const step = only(spans, named("step"));
@@ -523,25 +518,13 @@ test("a span whose parent is unknown nests under its trace root", async () => {
 });
 
 test("a resumed session's span records its provider", async () => {
-  const processor = makeProcessor();
-  const trace = new Trace({ traceId: "trace_77777777777777777777777777777777", name: "resume" });
-  await processor.onTraceStart(trace);
-  const span = new Span(
-    {
-      traceId: trace.traceId,
-      data: {
-        type: "custom",
-        name: "sandbox.resume_session",
-        data: { agent_name: "coder", backend_id: "unix_local" },
-      },
-    },
-    processor,
-  );
-  span.start();
-  span.end();
-  await processor.onTraceEnd(trace);
+  const spans = await exportSpan({
+    type: "custom",
+    name: "sandbox.resume_session",
+    data: { agent_name: "coder", backend_id: "unix_local" },
+  });
 
-  const resumed = only(await exported(), named("sandbox.resume_session"));
+  const resumed = only(spans, named("sandbox.resume_session"));
   expect(resumed.attributes).toMatchObject({
     "sandbox.operation": "resume_session",
     "sandbox.provider": "unix_local",
@@ -557,7 +540,7 @@ test("a model call that ran a hosted tool records its container, not the agent's
     processor,
   );
   agent.start();
-  const child = (data: ConstructorParameters<typeof Span>[0]["data"]) => {
+  const child = (data: SpanData) => {
     const span = new Span({ traceId: trace.traceId, parentId: agent.spanId, data }, processor);
     span.start();
     span.end();
@@ -577,7 +560,7 @@ test("a model call that ran a hosted tool records its container, not the agent's
         { type: "code_interpreter_call", id: "ci_1", container_id: "cntr_1" },
       ],
     },
-  } as ConstructorParameters<typeof Span>[0]["data"]);
+  } as SpanData);
   agent.end();
   await processor.onTraceEnd(trace);
 
@@ -713,32 +696,20 @@ test("spans that end after their trace still reach the root", async () => {
 });
 
 test("an exit line in the output of a running command is not an exit code", async () => {
-  const processor = makeProcessor();
-  const trace = new Trace({ traceId: "trace_fedcba9876543210fedcba9876543210", name: "manual" });
-  await processor.onTraceStart(trace);
-  const span = new Span(
-    {
-      traceId: trace.traceId,
-      data: {
-        type: "function",
-        name: "write_stdin",
-        input: "{}",
-        output: [
-          "Chunk ID: abc123",
-          "Wall time: 1.0000 seconds",
-          "Process running with session ID 3",
-          "Output:",
-          "Process exited with code 0",
-        ].join("\n"),
-      },
-    },
-    processor,
-  );
-  span.start();
-  span.end();
-  await processor.onTraceEnd(trace);
+  const spans = await exportSpan({
+    type: "function",
+    name: "write_stdin",
+    input: "{}",
+    output: [
+      "Chunk ID: abc123",
+      "Wall time: 1.0000 seconds",
+      "Process running with session ID 3",
+      "Output:",
+      "Process exited with code 0",
+    ].join("\n"),
+  });
 
-  const tool = only(await exported(), named("execute_tool write_stdin"));
+  const tool = only(spans, named("execute_tool write_stdin"));
   expect(tool.attributes["process.exit.code"]).toBeUndefined();
 });
 

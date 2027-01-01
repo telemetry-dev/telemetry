@@ -125,13 +125,10 @@ interface ToolDefinition {
 function toolDefinitions(tools: unknown): ToolDefinition[] {
   if (!Array.isArray(tools)) return [];
   const content = captureEnabled("input");
-  const definition = (
-    type: string,
-    name: string,
-    description: unknown,
-    parameters: unknown,
-  ): ToolDefinition =>
-    content ? { type, name, description: string(description), parameters } : { type, name };
+  const definition = (name: string, description: unknown, parameters: unknown): ToolDefinition =>
+    content
+      ? { type: "function", name, description: string(description), parameters }
+      : { type: "function", name };
 
   return tools.flatMap((item: unknown) => {
     const tool = record(item);
@@ -143,14 +140,7 @@ function toolDefinitions(tools: unknown): ToolDefinition[] {
         const name = string(declaration?.["name"]);
 
         return name
-          ? [
-              definition(
-                "function",
-                name,
-                declaration?.["description"],
-                declaration?.["parameters"],
-              ),
-            ]
+          ? [definition(name, declaration?.["description"], declaration?.["parameters"])]
           : [];
       });
     }
@@ -178,7 +168,6 @@ function toolDefinitions(tools: unknown): ToolDefinition[] {
 
     return [
       definition(
-        "function",
         name,
         source?.["description"],
         fn?.["parameters"] ??

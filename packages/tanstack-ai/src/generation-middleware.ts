@@ -15,7 +15,7 @@ import {
 
 import { resolveConfig, type TelemetryDevOptions } from "./config.ts";
 import { errorDetails } from "./errors.ts";
-import { inputTokens } from "./usage.ts";
+import { inputTokens, usageAttributes } from "./usage.ts";
 
 export interface GenerationMiddlewareContextCompat {
   requestId: string;
@@ -57,13 +57,9 @@ interface Operation {
 }
 
 // Keyed by TanStack AI's open `activity` string; activities without an entry get no span.
-interface OperationsByActivity {
-  [activity: string]: Operation | undefined;
-}
-
 // Operation names match the other TypeScript integrations: `embeddings` for embedding calls,
 // `generate_content` plus `gen_ai.output.type` for media, and `chat` for text generation.
-const OPERATIONS: OperationsByActivity = {
+const OPERATIONS: Partial<Record<string, Operation>> = {
   evaluate: { name: "evaluate", spanName: "evaluate" },
   embedding: { name: "embeddings", spanName: "embeddings" },
   summarize: { name: "chat", spanName: "summarize", outputType: "text" },
@@ -87,11 +83,8 @@ interface GenerationState {
 }
 
 function readString(value: unknown, key: string): string | undefined {
-  if (value === null || typeof value !== "object") return undefined;
-
   try {
-    const descriptor = Object.getOwnPropertyDescriptor(value, key);
-    const field = descriptor && "value" in descriptor ? descriptor.value : undefined;
+    const field = (value as Record<string, unknown> | null | undefined)?.[key];
 
     return typeof field === "string" && field.length > 0 ? field : undefined;
   } catch {
@@ -152,18 +145,7 @@ export function generationTelemetryDev(
       "gen_ai.output.type": state.operation.outputType,
       "gen_ai.response.id": state.responseId,
       "gen_ai.response.model": state.responseModel,
-      "gen_ai.usage.input_tokens": inputTokens(ctx.provider, usage),
-      "gen_ai.usage.output_tokens": usage?.completionTokens,
-      "gen_ai.usage.cache_read.input_tokens": usage?.promptTokensDetails?.cachedTokens,
-      "gen_ai.usage.cache_creation.input_tokens": usage?.promptTokensDetails?.cacheWriteTokens,
-      "gen_ai.usage.reasoning.output_tokens": usage?.completionTokensDetails?.reasoningTokens,
-      "gen_ai.usage.text.input_tokens": usage?.promptTokensDetails?.textTokens,
-      "gen_ai.usage.text.output_tokens": usage?.completionTokensDetails?.textTokens,
-      "gen_ai.usage.image.input_tokens": usage?.promptTokensDetails?.imageTokens,
-      "gen_ai.usage.image.output_tokens": usage?.completionTokensDetails?.imageTokens,
-      "gen_ai.usage.audio.input_tokens": usage?.promptTokensDetails?.audioTokens,
-      "gen_ai.usage.audio.output_tokens": usage?.completionTokensDetails?.audioTokens,
-      "gen_ai.usage.cost": usage?.cost,
+      ...usageAttributes(ctx.provider, usage),
     });
 
   const newState = (ctx: GenerationMiddlewareContextCompat): GenerationState | undefined => {

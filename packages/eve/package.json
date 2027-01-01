@@ -59,7 +59,6 @@
     "@opentelemetry/sdk-logs": "catalog:",
     "@opentelemetry/sdk-trace-base": "catalog:",
     "@types/node": "^25.5.0",
-    "@typescript/native-preview": "7.0.0-dev.20260328.1",
     "ai": "7.0.189",
     "eve": "1.9.0",
     "typescript": "^6.0.2",

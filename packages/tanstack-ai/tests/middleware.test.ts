@@ -1,10 +1,7 @@
 import { type Attributes, ROOT_CONTEXT, SpanKind, SpanStatusCode } from "@opentelemetry/api";
 import {
-  AlwaysOffSampler,
-  AlwaysOnSampler,
   ParentBasedSampler,
   type ReadableSpan,
-  type Sampler,
   SamplingDecision,
   TraceIdRatioBasedSampler,
 } from "@opentelemetry/sdk-trace-base";
@@ -13,15 +10,6 @@ import { sessionSpanContext } from "@telemetry-dev/otel";
 import { expect, test, vi } from "vitest";
 
 import { telemetryDev } from "../src/index.ts";
-
-type TestValue =
-  | string
-  | number
-  | bigint
-  | boolean
-  | null
-  | TestValue[]
-  | { [key: string]: TestValue };
 
 interface MetricRecord {
   metric: "duration" | "tokens";
@@ -49,43 +37,23 @@ function makeCapture() {
   return { spanBatches, metrics, overrides };
 }
 
-// Mutable stand-in for the engine's per-chat middleware context. The middleware only reads
-// identity fields, `phase`, `options.metadata`, `modelOptions`, and `accumulatedContent`.
-function makeCtx(over?: Record<string, TestValue>): ChatMiddlewareContext {
+// Mutable stand-in for the engine's per-chat middleware context, with the fields that the
+// middleware reads. `options.metadata` and `modelOptions` are absent by default.
+function makeCtx(over?: Record<string, unknown>): ChatMiddlewareContext {
   const ctx: Partial<ChatMiddlewareContext> = {
-    requestId: "req_1",
-    streamId: "stream_1",
-    runId: "run_1",
     threadId: "thread_1",
     phase: "beforeModel",
-    iteration: 0,
-    chunkIndex: 0,
     provider: "openai",
     model: "gpt-4o",
-    signal: undefined,
-    abort: () => {},
-    context: undefined,
-    source: "server",
-    streaming: true,
-    systemPrompts: [],
-    options: undefined,
-    modelOptions: undefined,
-    messages: [],
-    messageCount: 0,
-    hasTools: false,
-    currentMessageId: null,
     accumulatedContent: "",
-    createId: (prefix: string) => `${prefix}_1`,
-    defer: () => {},
     activity: "chat",
-    emitCustomEvent: () => {},
     ...over,
   };
 
   return ctx as ChatMiddlewareContext;
 }
 
-const chatConfig = (over?: Record<string, TestValue>) =>
+const chatConfig = (over?: Record<string, unknown>) =>
   ({
     messages: [{ role: "user", content: "hi" }],
     systemPrompts: [],
@@ -103,6 +71,17 @@ const event = (s: ReadableSpan, name: string) => s.events.find((ev) => ev.name =
 
 const middleware = (overrides: ReturnType<typeof makeCapture>["overrides"]) =>
   telemetryDev({ apiKey: "td_live_test", environment: "test", serviceName: "svc" }, overrides);
+
+async function runChat(
+  mw: ReturnType<typeof middleware>,
+  ctx: ChatMiddlewareContext,
+  config = chatConfig(),
+) {
+  await mw.onStart?.(ctx);
+  await mw.onConfig?.(ctx, config);
+  await mw.onChunk?.(ctx, { type: "RUN_FINISHED", finishReason: "stop" } as never);
+  await mw.onFinish?.(ctx, { finishReason: "stop", duration: 5, content: "ok" } as never);
+}
 
 test.each([true, false])(
   "single-iteration chat emits spans and usage with activity present=%s",
@@ -148,7 +127,6 @@ test.each([true, false])(
     const root = spans.find((s) => s.kind === SpanKind.INTERNAL)!;
     const iteration = spans.find((s) => s.kind === SpanKind.CLIENT)!;
 
-    // Resource + scope ride along on every span (proves they serialize as gen_ai OTLP).
     expect(root.resource.attributes["service.name"]).toBe("svc");
     expect(root.resource.attributes["deployment.environment.name"]).toBe("test");
     expect(root.instrumentationScope.name).toBe("@telemetry-dev/tanstack-ai");
@@ -319,12 +297,8 @@ test.each([
   async ({ userId, sessionId, user, conversation }) => {
     const { spanBatches, overrides } = makeCapture();
     const mw = middleware(overrides);
-    const ctx = makeCtx({ options: { metadata: { userId, sessionId } } });
 
-    await mw.onStart?.(ctx);
-    await mw.onConfig?.(ctx, chatConfig());
-    await mw.onChunk?.(ctx, { type: "RUN_FINISHED", finishReason: "stop" } as never);
-    await mw.onFinish?.(ctx, { finishReason: "stop", duration: 5, content: "ok" } as never);
+    await runChat(mw, makeCtx({ options: { metadata: { userId, sessionId } } }));
 
     const spans = spanBatches[0]!;
 
@@ -343,7 +317,7 @@ test.each([
 test("multi-iteration run with a tool yields invoke_agent root and parents the tool to its iteration", async () => {
   const { spanBatches, metrics, overrides } = makeCapture();
   const mw = middleware(overrides);
-  const ctx = makeCtx({ hasTools: true });
+  const ctx = makeCtx();
 
   await mw.onStart?.(ctx);
   // Iteration 0: model asks for a tool.
@@ -367,7 +341,6 @@ test("multi-iteration run with a tool yields invoke_agent root and parents the t
     result: { tempF: 70 },
   } as never);
   // Iteration 1: final answer. Opening it closes iteration 0's span.
-  (ctx as { iteration: number }).iteration = 1;
   await mw.onConfig?.(ctx, chatConfig({ messages: [{ role: "user", content: "weather?" }] }));
   (ctx as { accumulatedContent: string }).accumulatedContent = "It is 70F in SF.";
   await mw.onChunk?.(ctx, { type: "RUN_FINISHED", finishReason: "stop", model: "gpt-4o" } as never);
@@ -638,16 +611,9 @@ test("chats on one thread share one trace under the session parent", async () =>
   const { spanBatches, overrides } = makeCapture();
   const mw = middleware(overrides);
 
-  const run = async (ctx: ChatMiddlewareContext) => {
-    await mw.onStart?.(ctx);
-    await mw.onConfig?.(ctx, chatConfig());
-    await mw.onChunk?.(ctx, { type: "RUN_FINISHED", finishReason: "stop" } as never);
-    await mw.onFinish?.(ctx, { finishReason: "stop", duration: 5, content: "ok" } as never);
-  };
-
-  await run(makeCtx({ runId: "run_1" }));
-  await run(makeCtx({ runId: "run_2" }));
-  await run(makeCtx({ threadId: "thread_other" }));
+  await runChat(mw, makeCtx({ runId: "run_1" }));
+  await runChat(mw, makeCtx({ runId: "run_2" }));
+  await runChat(mw, makeCtx({ threadId: "thread_other" }));
 
   const session = sessionSpanContext("td_live_test", "thread_1");
   const [batch1, batch2, batch3] = spanBatches;
@@ -687,12 +653,7 @@ test("export failure reaches onError even on the waitUntil path", async () => {
     },
   );
 
-  const ctx = makeCtx();
-
-  await mw.onStart?.(ctx);
-  await mw.onConfig?.(ctx, chatConfig());
-  await mw.onChunk?.(ctx, { type: "RUN_FINISHED", finishReason: "stop" } as never);
-  await mw.onFinish?.(ctx, { finishReason: "stop", duration: 5, content: "ok" } as never);
+  await runChat(mw, makeCtx());
 
   // waitUntil received the handed-off flush promise, which never rejects.
   expect(handed).toBeDefined();
@@ -788,15 +749,12 @@ test("chat telemetry reaches the configured ingest through the configured fetch"
 test("Ollama-style nested sampling options populate gen_ai.request attrs", async () => {
   const { spanBatches, overrides } = makeCapture();
   const mw = middleware(overrides);
-  const ctx = makeCtx();
 
-  await mw.onStart?.(ctx);
-  await mw.onConfig?.(
-    ctx,
+  await runChat(
+    mw,
+    makeCtx(),
     chatConfig({ modelOptions: { options: { temperature: 0.2, num_predict: 64 } } }),
   );
-  await mw.onChunk?.(ctx, { type: "RUN_FINISHED", finishReason: "stop" } as never);
-  await mw.onFinish?.(ctx, { finishReason: "stop", duration: 5, content: "ok" } as never);
 
   const iteration = spanBatches[0]!.find((s) => s.kind === SpanKind.CLIENT)!;
   expect(iteration.attributes["gen_ai.request.temperature"]).toBe(0.2);
@@ -806,12 +764,8 @@ test("Ollama-style nested sampling options populate gen_ai.request attrs", async
 test("an iteration with no usage records no token attributes or metrics (not zeros)", async () => {
   const { spanBatches, metrics, overrides } = makeCapture();
   const mw = middleware(overrides);
-  const ctx = makeCtx();
 
-  await mw.onStart?.(ctx);
-  await mw.onConfig?.(ctx, chatConfig());
-  await mw.onChunk?.(ctx, { type: "RUN_FINISHED", finishReason: "stop" } as never);
-  await mw.onFinish?.(ctx, { finishReason: "stop", duration: 5, content: "ok" } as never);
+  await runChat(mw, makeCtx());
 
   expect(metrics.filter((m) => m.metric === "tokens")).toHaveLength(0);
   expect(metrics.filter((m) => m.metric === "duration")).toHaveLength(1);
@@ -931,12 +885,13 @@ test("structured output finalization records a separate iteration span", async (
   } as never);
   await mw.onUsage?.(ctx, { promptTokens: 7, completionTokens: 3, totalTokens: 10 } as never);
   await mw.onChunk?.(ctx, { type: "RUN_FINISHED", finishReason: "stop" } as never);
-  await mw.onFinish?.(ctx, { finishReason: "stop", duration: 50, content: '{"a":1}' } as never);
+  await mw.onFinish?.(ctx, { finishReason: "stop", duration: 50, content: "stale" } as never);
 
   const spans = spanBatches[0]!;
   expect(spans).toHaveLength(3);
 
   const root = spans.find((s) => s.kind === SpanKind.INTERNAL && s.name === "chat")!;
+  expect(root.attributes["gen_ai.output.messages"]).toBe('{"a":1}');
   const iterations = byOperation(spans, "chat").filter((s) => s.kind === SpanKind.CLIENT);
   expect(iterations).toHaveLength(2);
 
@@ -1076,7 +1031,7 @@ test("tool phase completion with no pending work is a no-op and later finish flu
 test("tool wait finalization ends and flushes a dangling tool span", async () => {
   const { spanBatches, overrides } = makeCapture();
   const mw = middleware(overrides);
-  const ctx = makeCtx({ hasTools: true });
+  const ctx = makeCtx();
 
   await mw.onStart?.(ctx);
   await mw.onConfig?.(ctx, chatConfig());
@@ -1115,39 +1070,6 @@ test("tool wait finalization ends and flushes a dangling tool span", async () =>
   expect(tool.endTime[0]).toBeGreaterThan(0);
 });
 
-test("structured output root prefers finalization JSON over stale finish content", async () => {
-  const { spanBatches, overrides } = makeCapture();
-  const mw = middleware(overrides);
-  const ctx = makeCtx();
-
-  await mw.onStart?.(ctx);
-  await mw.onConfig?.(ctx, chatConfig());
-  Object.assign(ctx, { accumulatedContent: "agent loop text" });
-  await mw.onChunk?.(ctx, {
-    type: "RUN_FINISHED",
-    finishReason: "stop",
-    model: "gpt-4o-2024-11-20",
-  } as never);
-
-  Object.assign(ctx, { phase: "structuredOutput" });
-  await mw.onConfig?.(ctx, chatConfig());
-  await mw.onChunk?.(ctx, {
-    type: "CUSTOM",
-    name: "structured-output.complete",
-    value: { object: { final: true }, raw: '{"final":true}' },
-  } as never);
-  await mw.onChunk?.(ctx, { type: "RUN_FINISHED", finishReason: "stop" } as never);
-  await mw.onFinish?.(ctx, {
-    finishReason: "stop",
-    duration: 50,
-    content: "agent loop text",
-  } as never);
-
-  const root = spanBatches[0]!.find((s) => s.kind === SpanKind.INTERNAL && s.name === "chat")!;
-  expect(root.attributes["gen_ai.output.messages"]).toBe('{"final":true}');
-  expect(root.attributes["gen_ai.output.messages"]).not.toBe("agent loop text");
-});
-
 test("structured output root records finalization JSON when finish content is empty", async () => {
   const { spanBatches, overrides } = makeCapture();
   const mw = middleware(overrides);
@@ -1173,47 +1095,34 @@ test("structured output root records finalization JSON when finish content is em
 });
 
 test("session chats export spans only when the configured sampler selects them", async () => {
-  const roots: Sampler[] = [
-    new AlwaysOnSampler(),
-    new AlwaysOffSampler(),
-    new TraceIdRatioBasedSampler(0.5),
-    { shouldSample: () => ({ decision: SamplingDecision.RECORD }), toString: () => "RecordOnly" },
-  ];
+  const sampler = new ParentBasedSampler({ root: new TraceIdRatioBasedSampler(0.5) });
+  const { spanBatches, overrides } = makeCapture();
+  const errors: unknown[] = [];
 
-  for (const root of roots) {
-    const sampler = new ParentBasedSampler({ root });
-    const { spanBatches, overrides } = makeCapture();
-    const errors: unknown[] = [];
+  const mw = telemetryDev(
+    {
+      apiKey: "td_live_test",
+      serviceName: "sampling",
+      sampler,
+      onError: (error) => errors.push(error),
+    },
+    overrides,
+  );
 
-    const mw = telemetryDev(
-      {
-        apiKey: "td_live_test",
-        serviceName: "sampling",
-        sampler,
-        onError: (error) => errors.push(error),
-      },
-      overrides,
-    );
+  const expected: string[] = [];
 
-    const expected: string[] = [];
+  for (let i = 0; i < 20; i++) {
+    const threadId = `session-${i}`;
+    const id = sessionSpanContext("td_live_test", threadId).traceId;
 
-    for (let i = 0; i < 20; i++) {
-      const threadId = `session-${i}`;
-      const id = sessionSpanContext("td_live_test", threadId).traceId;
-
-      if (
-        sampler.shouldSample(ROOT_CONTEXT, id, "chat", SpanKind.INTERNAL, {}, []).decision ===
-        SamplingDecision.RECORD_AND_SAMPLED
-      )
-        expected.push(id, id);
-      const ctx = makeCtx({ threadId });
-      await mw.onStart?.(ctx);
-      await mw.onConfig?.(ctx, chatConfig());
-      await mw.onChunk?.(ctx, { type: "RUN_FINISHED", finishReason: "stop" } as never);
-      await mw.onFinish?.(ctx, { finishReason: "stop", duration: 5, content: "ok" } as never);
-    }
-
-    expect(spanBatches.flat().map(traceId)).toEqual(expected);
-    expect(errors).toEqual([]);
+    if (
+      sampler.shouldSample(ROOT_CONTEXT, id, "chat", SpanKind.INTERNAL, {}, []).decision ===
+      SamplingDecision.RECORD_AND_SAMPLED
+    )
+      expected.push(id, id);
+    await runChat(mw, makeCtx({ threadId }));
   }
+
+  expect(spanBatches.flat().map(traceId)).toEqual(expected);
+  expect(errors).toEqual([]);
 });

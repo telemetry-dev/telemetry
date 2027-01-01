@@ -70,7 +70,6 @@
   "devDependencies": {
     "@opentelemetry/core": "catalog:",
     "@types/node": "^25.5.0",
-    "@typescript/native-preview": "7.0.0-dev.20260328.1",
     "ai": "catalog:",
     "ai-v6": "npm:ai@6.0.286",
     "typescript": "^6.0.2",
